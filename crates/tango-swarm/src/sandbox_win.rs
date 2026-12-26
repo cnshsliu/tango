@@ -36,7 +36,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     STARTUPINFOW,
 };
@@ -155,7 +156,6 @@ fn sid_to_string(sid: PSID) -> Result<String, String> {
 }
 
 pub(crate) fn probe() -> bool {
-    ensure_appcontainer_env();
     let suffix = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let name = format!("tango.swarm.probe.{suffix}");
     let root = std::env::temp_dir().join(format!("tango-swarm-probe-{suffix}"));
@@ -377,29 +377,88 @@ fn env_any(names: &[&str]) -> Option<String> {
     None
 }
 
-/// AppContainer process creation requires the profile-backed environment; supervisors pass
-/// a minimal allowlisted environment, so synthesize these standard locations when absent.
-fn ensure_appcontainer_env() {
-    let Some(user) = env_any(&["USERPROFILE"]) else {
-        return;
+/// Builds an explicit UTF-16 environment block for the AppContainer child.
+///
+/// Profile-backed tools (PowerShell CLR, Git for Windows/MSYS, cmd autostart)
+/// fail with `STATUS_DLL_INIT_FAILED` when their profile paths point into a
+/// deleted sandbox directory or a profile the container cannot read. Point
+/// those variables at the private scratch directory for the child only; never
+/// mutate the supervisor process environment (`probe()` runs in worker
+/// processes too, and deleting its scratch would poison later commands).
+fn container_environment(appdata: Option<&Path>) -> Vec<u16> {
+    let mut entries: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let value = value.to_string_lossy().into_owned();
+            if key.contains('\0') || value.contains('\0') {
+                return None;
+            }
+            Some((key, value))
+        })
+        .collect();
+    let set = |entries: &mut Vec<(String, String)>, key: &str, value: String| {
+        if let Some((_, existing)) = entries
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        {
+            *existing = value;
+        } else {
+            entries.push((key.to_string(), value));
+        }
     };
-    let home = PathBuf::from(user);
-    for (key, parts) in [
-        ("LOCALAPPDATA", ["AppData", "Local"]),
-        ("APPDATA", ["AppData", "Roaming"]),
-    ] {
-        if env_any(&[key]).is_none() {
-            let path = home.join(parts[0]).join(parts[1]);
-            std::env::set_var(key, path);
+    if let Some(appdata) = appdata {
+        let dir = appdata.to_string_lossy().into_owned();
+        for key in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "HOME",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+        ] {
+            set(&mut entries, key, dir.clone());
+        }
+    } else {
+        // Synthesize the standard profile locations when a caller supplied a
+        // minimal environment block.
+        let has = |entries: &[(String, String)], key: &str| {
+            entries
+                .iter()
+                .any(|(name, value)| name.eq_ignore_ascii_case(key) && !value.is_empty())
+        };
+        if let Some(user) = entries
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("USERPROFILE"))
+            .map(|(_, value)| PathBuf::from(value))
+        {
+            let local = user.join("AppData").join("Local");
+            let roaming = user.join("AppData").join("Roaming");
+            if !has(&entries, "LOCALAPPDATA") {
+                set(&mut entries, "LOCALAPPDATA", local.display().to_string());
+            }
+            if !has(&entries, "APPDATA") {
+                set(&mut entries, "APPDATA", roaming.display().to_string());
+            }
+            if !has(&entries, "TEMP") || !has(&entries, "TMP") {
+                let temp = local.join("Temp").display().to_string();
+                if !has(&entries, "TEMP") {
+                    set(&mut entries, "TEMP", temp.clone());
+                }
+                if !has(&entries, "TMP") {
+                    set(&mut entries, "TMP", temp);
+                }
+            }
         }
     }
-    if env_any(&["TEMP"]).is_none() && env_any(&["TMP"]).is_none() {
-        if let Some(local) = env_any(&["LOCALAPPDATA"]) {
-            let temp = PathBuf::from(local).join("Temp");
-            std::env::set_var("TEMP", &temp);
-            std::env::set_var("TMP", &temp);
-        }
+    entries.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    let mut block = Vec::new();
+    for (key, value) in entries {
+        block.extend(format!("{key}={value}").encode_utf16());
+        block.push(0);
     }
+    block.push(0);
+    block
 }
 
 fn system_root() -> Option<PathBuf> {
@@ -476,22 +535,13 @@ fn launch_in_container(
             grant_modify(path, sid_text)?;
         }
     }
-    // The AppContainer token cannot read the parent profile. Point profile-backed tools
-    // (PowerShell CLR, Git for Windows/MSYS) at the private writable scratch directory so
-    // their DLL/runtime initialization does not fail with STATUS_DLL_INIT_FAILED.
-    if let Some(appdata) = writable.iter().find(|path| path.as_path() != cwd && path.exists()) {
-        for key in [
-            "LOCALAPPDATA",
-            "APPDATA",
-            "USERPROFILE",
-            "HOME",
-            "TEMP",
-            "TMP",
-            "TMPDIR",
-        ] {
-            std::env::set_var(key, appdata);
-        }
-    }
+    // The AppContainer token cannot read the parent profile. Give the child an
+    // explicit environment whose profile paths point at the private writable
+    // scratch directory, without mutating this supervisor process's own vars.
+    let appdata = writable
+        .iter()
+        .find(|path| path.as_path() != cwd && path.exists());
+    let env_block = container_environment(appdata.map(|path| path.as_path()));
     grant_program_access(program, sid_text);
 
     let mut capabilities = SECURITY_CAPABILITIES {
@@ -558,8 +608,8 @@ fn launch_in_container(
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            env_block.as_ptr() as *const core::ffi::c_void,
             cwd_w.as_ptr(),
             &startup.StartupInfo as *const STARTUPINFOW,
             &mut process_info,
@@ -636,7 +686,6 @@ fn parse_args(args: &[String]) -> Result<(String, PathBuf, Vec<PathBuf>, PathBuf
 
 /// Internal entry point invoked by `tango-swarm-runtime __sandbox_exec`.
 pub fn run(args: &[String]) -> i32 {
-    ensure_appcontainer_env();
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -741,6 +790,33 @@ mod tests {
         );
         let text = utf16_text(&line);
         assert!(text.contains("\"C:\\tools\\tango.exe\" --format json \"Implement:\nline two\""));
+    }
+
+    #[test]
+    fn container_environment_redirects_profile_paths_without_mutating_parent() {
+        use std::sync::Mutex;
+        static ENV: Mutex<()> = Mutex::new(());
+        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let before_profile = std::env::var_os("USERPROFILE");
+        let before_temp = std::env::var_os("TEMP");
+        let scratch = std::env::temp_dir().join("tango-swarm-container-env-test");
+        let block = container_environment(Some(&scratch));
+        assert_eq!(std::env::var_os("USERPROFILE"), before_profile);
+        assert_eq!(std::env::var_os("TEMP"), before_temp);
+        let decoded = String::from_utf16_lossy(&block);
+        for key in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "HOME",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+        ] {
+            let expected = format!("{key}={}", scratch.display());
+            assert!(decoded.contains(&expected), "missing {expected}: {decoded}");
+        }
+        assert!(block.ends_with(&[0, 0]), "environment block needs double NUL");
     }
 
     #[test]

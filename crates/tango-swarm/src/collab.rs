@@ -8695,7 +8695,9 @@ pub(crate) fn begin_action(
             approval_status,
         )) = existing
         {
-            if action_kind == "broker.http" || existing_kind == "broker.http" {
+            if matches!(action_kind, "broker.http" | "model.request")
+                || matches!(existing_kind.as_str(), "broker.http" | "model.request")
+            {
                 let matches: bool = tx.query_row(
                     "SELECT action_kind=?2 AND actor=?3 AND swarm_id IS ?4 AND task_id IS ?5 \
                      AND risk=?6 AND target_service IS ?7 AND params_digest IS ?8 \

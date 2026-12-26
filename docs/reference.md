@@ -1984,7 +1984,7 @@ honoring capped `Retry-After` seconds with exponential small backoff; each retry
 redacted `broker.rate_limited` event and the final status/attempt count is recorded on the Action
 Ledger result, while the request never fails over to hosts outside the secret allowlist.
 
-`model.request {swarmId, memberId, taskId, leaseId, fencingToken, memberSessionToken, body}`
+`model.request {swarmId, memberId, taskId, leaseId, fencingToken, memberSessionToken, body, idempotencyKey?}`
 is the Runtime-arbitrated model path for native stdio-relay workers. Before any upstream contact it
 validates the active member session token, task capability coverage, explicit active lease/fencing
 token, Swarm/ancestor state, and the configured `modelProxy` URL plus `secret_refs` Swarm scope and
@@ -1995,6 +1995,12 @@ the upstream model to `modelProxy.model`, buffers the upstream SSE response up t
 raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
 or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
 Non-2xx upstream statuses are passed to the caller, which treats them as failure.
+When policy requires approval (`requireApprovalKinds` includes `model.request`, or a custom
+`action.begin` risk gate), the call returns an `intended` conflict with `approvalId`; the worker
+relay holds the same request and `idempotencyKey`, polls `approval.list` (up to 600 s while its
+lease guard renews separately), and after user approval re-sends the identical scope/digest to
+dispatch the already-approved intent exactly once. Denied or timed-out approvals fail closed;
+completed/failed model actions are not replayable because response bodies are never persisted.
 
 ### Acceptance drills
 

@@ -15,8 +15,8 @@ use crate::ipc::{self, PlatformStream, TransportError};
 use crate::lifecycle::{LockError, RootLock};
 use crate::paths::{Endpoint, SwarmRoot};
 use crate::protocol::{
-    read_frame, write_frame, ClientInfo, ErrorCode, EventFrame, Frame, Hello, HelloAck,
-    ReadError, Request, RpcError, StreamClosed, PROTOCOL_VERSION,
+    read_frame, write_frame, ClientInfo, ErrorCode, EventFrame, Frame, Hello, HelloAck, ReadError,
+    Request, RpcError, StreamClosed, PROTOCOL_VERSION,
 };
 
 /// Largest frame a client will accept or send (matches the maxFrameBytes cap).
@@ -247,7 +247,8 @@ impl Client {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
-        self.request_raw(method, params, timeout).map_err(|error| match error {
+        self.request_raw(method, params, timeout)
+            .map_err(|error| match error {
             ClientError::Rpc(rpc) => rpc,
             other => RpcError::new(ErrorCode::Internal, other.to_string()),
         })
@@ -284,7 +285,10 @@ impl Client {
             .get("replayThroughSeq")
             .and_then(Value::as_u64)
             .ok_or_else(|| ClientError::Io("malformed subscribe response".to_string()))?;
-        let reader = client.stream.into_inner().unwrap_or_else(|p| p.into_inner());
+        let reader = client
+            .stream
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner());
         Ok(EventStream {
             reader,
             subscription_id,
@@ -328,14 +332,10 @@ impl Client {
                     return Err(ClientError::Rpc(rpc_from_error_frame(error)));
                 }
                 Ok(Some(_)) => {
-                    return Err(ClientError::Io(
-                        "unexpected frame from runtime".to_string(),
-                    ));
+                    return Err(ClientError::Io("unexpected frame from runtime".to_string()));
                 }
                 Ok(None) => {
-                    return Err(ClientError::Io(
-                        "runtime closed the connection".to_string(),
-                    ));
+                    return Err(ClientError::Io("runtime closed the connection".to_string()));
                 }
                 Err(ReadError::Io(error)) => return Err(io_to_client(error)),
                 Err(ReadError::Oversize) => {
@@ -640,7 +640,7 @@ fn spawn_runtime_process(
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
-    {
+    let spawned = {
         use std::os::unix::process::CommandExt;
         unsafe {
             cmd.pre_exec(|| {
@@ -650,20 +650,90 @@ fn spawn_runtime_process(
                 Ok(())
             });
         }
-    }
+        cmd.spawn()
+    };
     #[cfg(windows)]
-    {
+    let spawned = {
         use std::os::windows::process::CommandExt;
         // CREATE_NO_WINDOW: detached, hidden console.
         cmd.creation_flags(0x0800_0000);
-    }
-    cmd.spawn().map_err(|e| {
+        // A CLI started with piped stdio has inheritable pipe handles as its
+        // own std handles. `CreateProcessW` otherwise lets the long-lived
+        // runtime inherit them, keeping the caller's pipes open until the
+        // runtime exits (for `Command::output()` that is a hang). Clear the
+        // inherit bit only around this spawn and restore it afterwards.
+        let _lock = STDIO_INHERIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let saved = clear_stdio_inheritance().map_err(|error| {
+            ClientError::StartFailed(format!(
+                "cannot isolate runtime stdio handles: {error}; see {}",
+                log_path.display()
+            ))
+        })?;
+        let result = cmd.spawn();
+        restore_stdio_inheritance(&saved);
+        result
+    };
+    #[cfg(not(any(unix, windows)))]
+    let spawned = cmd.spawn();
+    spawned.map_err(|e| {
         ClientError::StartFailed(format!(
             "failed to spawn {}: {e}; see {}",
             binary.display(),
             log_path.display()
         ))
     })
+}
+
+#[cfg(windows)]
+static STDIO_INHERIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+struct InheritedStdHandle {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    flags: u32,
+}
+
+#[cfg(windows)]
+fn clear_stdio_inheritance() -> std::io::Result<Vec<InheritedStdHandle>> {
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    let mut saved = Vec::new();
+    for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = unsafe { GetStdHandle(id) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        let mut flags = 0u32;
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            continue;
+        }
+        if flags & HANDLE_FLAG_INHERIT != 0 {
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                let error = std::io::Error::last_os_error();
+                restore_stdio_inheritance(&saved);
+                return Err(error);
+            }
+            saved.push(InheritedStdHandle { handle, flags });
+        }
+    }
+    Ok(saved)
+}
+
+#[cfg(windows)]
+fn restore_stdio_inheritance(saved: &[InheritedStdHandle]) {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    for item in saved {
+        let flags = item.flags & HANDLE_FLAG_INHERIT;
+        unsafe {
+            SetHandleInformation(item.handle, HANDLE_FLAG_INHERIT, flags);
+        }
+    }
 }
 
 /// Reaps a detached runtime process on a background thread so it never becomes

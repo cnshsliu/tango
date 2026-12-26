@@ -2091,10 +2091,8 @@ impl EngineCore {
                         {
                             let mut body = response;
                             body["actionId"] = json!(meta.action_id);
-                            let _ = conn.respond_by_id(
-                                request_id,
-                                Response::ok(request_id.clone(), body),
-                            );
+                            let _ = conn
+                                .respond_by_id(request_id, Response::ok(request_id.clone(), body));
                         }
                     }
                     Err(error) => {
@@ -2121,8 +2119,10 @@ impl EngineCore {
                         if let (Some(conn), Some(request_id)) =
                             (pending.conn.as_ref(), pending.request_id.as_ref())
                         {
-                            let _ = conn
-                                .respond_by_id(request_id, Response::err(request_id.clone(), error));
+                            let _ = conn.respond_by_id(
+                                request_id,
+                                Response::err(request_id.clone(), error),
+                            );
                         }
                     }
                 }
@@ -2156,7 +2156,11 @@ impl EngineCore {
                                 Ok(()) => {
                                     match crate::collab::sweep_stalled_tasks(tx, now, &mut events) {
                                         Ok(()) => {
-                                            match crate::collab::sweep_pending_pauses(tx, now, &mut events) {
+                                            match crate::collab::sweep_pending_pauses(
+                                                tx,
+                                                now,
+                                                &mut events,
+                                            ) {
                                                 Ok(()) => {
                                                     count = events
                                                         .iter()
@@ -2166,7 +2170,9 @@ impl EngineCore {
                                                 }
                                                 Err(error) => {
                                                     rpc_error = Some(error);
-                                                    Err(StoreError::Invalid("pause sweep rejected".into()))
+                                                    Err(StoreError::Invalid(
+                                                        "pause sweep rejected".into(),
+                                                    ))
                                                 }
                                             }
                                         }
@@ -2213,11 +2219,16 @@ impl EngineCore {
                  AND (s.state IN ('paused','cancelled','failed') OR
                  (s.state='pause_requested' AND COALESCE(s.pause_deadline_at_ms,0)<=?1))"
             ).map_err(|e| format!("pause worker scan: {e}"))?;
-            let rows = stmt.query_map(params![now_ms()], |r| r.get(0)).map_err(|e| format!("pause worker scan: {e}"))?
-                .collect::<Result<Vec<String>, _>>().map_err(|e| format!("pause worker scan: {e}"))?;
+            let rows = stmt
+                .query_map(params![now_ms()], |r| r.get(0))
+                .map_err(|e| format!("pause worker scan: {e}"))?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(|e| format!("pause worker scan: {e}"))?;
             rows
         };
-        let Some(supervisor) = &self.supervisor else { return Ok(()); };
+        let Some(supervisor) = &self.supervisor else {
+            return Ok(());
+        };
         for id in due {
             if let Err(error) = supervisor.force_stop_now(&id) {
                 eprintln!("tango-swarm: force-stop paused worker {id}: {error}");
@@ -2523,9 +2534,7 @@ impl EngineCore {
                     if let Ok((_, records)) = self.store_mut().write_tx_with_events(
                         Actor::runtime(),
                         now_ms(),
-                        move |_tx| {
-                            Ok(((), vec![NewEvent::new("agent.denied", payload)]))
-                        },
+                        move |_tx| Ok(((), vec![NewEvent::new("agent.denied", payload)])),
                     ) {
                         self.broadcast(&records);
                     }
@@ -2582,11 +2591,20 @@ impl EngineCore {
                 "member not found in swarm",
             ));
         };
-        let swarm_state: String = self.store().connection().query_row(
-            "SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0)
-        ).map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker swarm lookup: {e}")))?;
+        let swarm_state: String = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT state FROM swarms WHERE id=?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker swarm lookup: {e}")))?;
         if !matches!(swarm_state.as_str(), "running" | "created") {
-            return Err(RpcError::new(ErrorCode::Conflict, format!("cannot spawn worker while swarm is {swarm_state}")));
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("cannot spawn worker while swarm is {swarm_state}"),
+            ));
         }
         if matches!(member_status.as_str(), "stopped") {
             return Err(RpcError::new(ErrorCode::Conflict, "member is stopped"));
@@ -2979,8 +2997,20 @@ impl EngineCore {
 
         let target_service = parsed.host_header.clone();
         // Bind an approval to an unambiguous request and credential reference, not a key alone.
-        let params_digest_input = json!([method, url, body, secret_name, source, variable,
-            inject_header, inject_format, max_attempts, params.get("leaseId"), params.get("fencingToken")]).to_string();
+        let params_digest_input = json!([
+            method,
+            url,
+            body,
+            secret_name,
+            source,
+            variable,
+            inject_header,
+            inject_format,
+            max_attempts,
+            params.get("leaseId"),
+            params.get("fencingToken")
+        ])
+        .to_string();
         let params_digest = crate::objects::sha256_hex(params_digest_input.as_bytes());
         let idempotency = object
             .get("idempotencyKey")
@@ -3362,6 +3392,15 @@ impl EngineCore {
             .get("body")
             .cloned()
             .ok_or_else(|| RpcError::invalid_request("body is required"))?;
+        let idempotency_key = match object.get("idempotencyKey") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(key)) if !key.is_empty() => Some(key.clone()),
+            Some(_) => {
+                return Err(RpcError::invalid_request(
+                    "idempotencyKey must be a non-empty string",
+                ))
+            }
+        };
         let request = crate::model_proxy::RequestData::from_value(json!({
             "memberId": member_id,
             "swarmId": swarm_id,
@@ -3513,7 +3552,7 @@ impl EngineCore {
             "risk": "idempotent_write",
             "swarmId": swarm_id,
             "taskId": task_id,
-            "idempotencyKey": Value::Null,
+            "idempotencyKey": idempotency_key,
             "targetService": parsed.host_header,
             "paramsDigest": params_digest,
         });
@@ -3560,6 +3599,128 @@ impl EngineCore {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            if begin_value.get("duplicate").and_then(Value::as_bool) == Some(true) {
+                if begin_value.get("actionKind").and_then(Value::as_str) != Some("model.request") {
+                    rpc_error = Some(RpcError::new(
+                        ErrorCode::Conflict,
+                        "idempotency key already belongs to a different action",
+                    ));
+                    return Err(StoreError::Invalid("model action rejected".into()));
+                }
+                let state = begin_value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match state {
+                    "denied" => {
+                        let approval_id = begin_value
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let message = if approval_id.is_some() {
+                            "model request approval was denied"
+                        } else {
+                            "model request denied by risk policy"
+                        };
+                        let mut details = json!({
+                            "actionId": action_id,
+                            "state": "denied",
+                            "denied": true,
+                        });
+                        if let Some(approval_id) = approval_id {
+                            details["approvalId"] = json!(approval_id);
+                            details["approvalStatus"] = json!("denied");
+                        }
+                        rpc_error = Some(RpcError::with_details(
+                            ErrorCode::Conflict,
+                            message,
+                            details,
+                        ));
+                        model_rejected = true;
+                        return Ok((action_id, Vec::new()));
+                    }
+                    "intended" => {
+                        if let Some(approval_id) = begin_value
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        {
+                            let approval_status = begin_value
+                                .get("approvalStatus")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if approval_status != "approved" {
+                                rpc_error = Some(RpcError::with_details(
+                                    ErrorCode::Conflict,
+                                    if approval_status == "denied" {
+                                        "model request approval was denied"
+                                    } else {
+                                        "model request requires approval"
+                                    },
+                                    json!({
+                                        "actionId": action_id,
+                                        "state": "intended",
+                                        "requiresApproval": approval_status != "denied",
+                                        "approvalId": approval_id,
+                                        "approvalStatus": approval_status,
+                                    }),
+                                ));
+                                model_rejected = true;
+                                return Ok((action_id, Vec::new()));
+                            }
+                        } else if begin_value.get("authorization").and_then(Value::as_str)
+                            != Some("authorized")
+                        {
+                            rpc_error = Some(RpcError::new(
+                                ErrorCode::Conflict,
+                                "model request is not authorized",
+                            ));
+                            model_rejected = true;
+                            return Ok((action_id, Vec::new()));
+                        }
+                        if let Err(error) = crate::collab::validate_broker_lease(
+                            tx,
+                            params,
+                            &swarm_id,
+                            &member_id,
+                            Some(&task_id),
+                            now,
+                        ) {
+                            rpc_error = Some(error);
+                            return Err(StoreError::Invalid("model action rejected".into()));
+                        }
+                        tx.execute(
+                            "UPDATE action_ledger SET state='dispatched', updated_at_ms=?1 WHERE id=?2",
+                            params![now, action_id],
+                        )
+                        .map_err(|error| {
+                            StoreError::Invalid(format!("model action dispatch update: {error}"))
+                        })?;
+                        events.push(NewEvent::new(
+                            "model.request_dispatched",
+                            json!({
+                                "actionId": action_id,
+                                "swarmId": swarm_id,
+                                "taskId": task_id,
+                                "memberId": member_id,
+                                "host": parsed.host_header,
+                                "model": config.model,
+                                "approved": true,
+                            }),
+                        ));
+                        return Ok((action_id, events));
+                    }
+                    other => {
+                        rpc_error = Some(RpcError::with_details(
+                            ErrorCode::Conflict,
+                            format!("model action already ended in state {other}"),
+                            json!({ "actionId": action_id, "state": other, "duplicate": true }),
+                        ));
+                        model_rejected = true;
+                        return Ok((action_id, Vec::new()));
+                    }
+                }
+            }
             if begin_value.get("denied").and_then(Value::as_bool) == Some(true) {
                 let rule = begin_value.get("policyRule").cloned().unwrap_or(Value::Null);
                 rpc_error = Some(RpcError::with_details(
@@ -3704,10 +3865,7 @@ impl EngineCore {
                     let expected_member = upstream_request.member_id.clone();
                     let expected_task = upstream_request.task_id.clone();
                     let expected_lease = upstream_request.lease_id.clone();
-                    let reply = crate::model_proxy::proxy_sse(
-                        &upstream_request,
-                        &target,
-                        |seen| {
+                    let reply = crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
                             if seen.member_id == expected_member
                                 && seen.task_id == expected_task
                                 && seen.lease_id == expected_lease
@@ -3718,8 +3876,7 @@ impl EngineCore {
                                     "model identity mismatch",
                                 ))
                             }
-                        },
-                    )
+                    })
                     .map_err(|error| {
                         let code = match error.kind {
                                     crate::model_proxy::ProxyErrorKind::InvalidRequest => {
@@ -3728,9 +3885,7 @@ impl EngineCore {
                                     crate::model_proxy::ProxyErrorKind::Unauthorized => {
                                         ErrorCode::Forbidden
                                     }
-                                    crate::model_proxy::ProxyErrorKind::Cancelled => {
-                                        ErrorCode::Cancelled
-                                    }
+                            crate::model_proxy::ProxyErrorKind::Cancelled => ErrorCode::Cancelled,
                                     _ => ErrorCode::Conflict,
                                 };
                         RpcError::new(code, format!("model proxy failed: {}", error.kind))

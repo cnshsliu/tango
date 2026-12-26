@@ -894,3 +894,247 @@ exit 0
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
+
+#[cfg(unix)]
+#[test]
+fn native_agent_relay_waits_for_model_request_approval_and_dispatches_once() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tango_swarm::config::{ModelProxyConfig, RiskPolicy};
+
+    let t = TestRoot::new("worker-agent-relay-approval");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "app.txt"]);
+    git(&repo, &["commit", "-m", "initial"]);
+    std::fs::create_dir_all(t.config_home()).unwrap();
+    for file in [
+        "env",
+        "models.json",
+        "gateways.json",
+        "config.json",
+        "local-models.json",
+    ] {
+        std::fs::write(t.config_home().join(file), "{}\n").unwrap();
+    }
+    let fake_agent = t.path.join("fake-relay-agent");
+    std::fs::write(
+        &fake_agent,
+        r#"#!/bin/sh
+printf 'TANGO_MODEL_V1 %s\n' '{"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"approved-prompt"}]}'
+IFS= read -r reply
+printf '%s\n' "$reply" > relay-model-response.txt
+printf 'v-approved\n' > app.txt
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap = captured.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut end = None;
+        let mut len = 0usize;
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                    for line in head.lines() {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                len = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = end {
+                if raw.len() >= pos + len {
+                    break;
+                }
+            }
+        }
+        *cap.lock().unwrap() = String::from_utf8_lossy(&raw).into_owned();
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"approved-ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+        stream.flush().unwrap();
+    });
+    let var = format!("TANGO_E2E_APPROVAL_KEY_{}", std::process::id());
+    std::env::set_var(&var, "approval-secret-xyz");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        risk_policy: RiskPolicy {
+            forbidden_kinds: vec![],
+            require_approval_kinds: vec!["model.request".into()],
+        },
+        ..SwarmConfig::default()
+    };
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "relay approval", "autonomy": "autonomous", "budgetCny": 25,
+                "projectRoot": repo.display().to_string(), "baseRef": "main"
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c.request("member.add", json!({
+        "swarmId": swarm_id, "role": "implementer", "name": "relay-approval", "capabilities": ["code"]
+    })).unwrap()["memberId"].as_str().unwrap().to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id, "title": "approval task", "description": "needs approval",
+                "risk": "low", "requiredCapabilities": ["code"]
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wt = c
+        .request("worktree.create", json!({"taskId": task_id}))
+        .unwrap();
+    let worktree = root_path.join(wt["worktreePath"].as_str().unwrap());
+    c.request("secret.register", json!({
+        "name":"provider-key","source":"environment","variable":var,"swarmId":swarm_id,
+        "allowedHosts":[format!("127.0.0.1:{port}")],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
+    })).unwrap();
+
+    let mut child_process = Command::new(bin())
+        .args([
+            "worker",
+            "agent",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &swarm_id,
+            "--member",
+            &member_id,
+            "--program",
+            fake_agent.to_str().unwrap(),
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Approve the pending model action once the worker's relay creates it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut approval_id: Option<String> = None;
+    while Instant::now() < deadline {
+        let list = c
+            .request("approval.list", json!({"swarmId": swarm_id}))
+            .unwrap();
+        if let Some(item) = list["approvals"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["status"] == "pending"))
+        {
+            approval_id = item["approvalId"].as_str().map(str::to_string);
+            if approval_id.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let approval_id = approval_id.expect("worker must request model approval");
+    c.request("approval.decide", json!({
+        "approvalId": approval_id, "approved": true, "decidedBy": "local-user", "reason": "test approval"
+    })).unwrap();
+    let exited = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if child_process.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                let _ = child_process.kill();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let output = child_process.wait_with_output().unwrap();
+    assert!(exited, "worker did not finish after approval");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let delivered: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(delivered["status"], "completed", "{delivered}");
+    provider.join().unwrap();
+    let raw = captured.lock().unwrap().clone();
+    assert!(
+        raw.contains("Authorization: Bearer approval-secret-xyz"),
+        "{raw}"
+    );
+    assert!(raw.contains("\"model\":\"provider-model\""), "{raw}");
+    let reply = std::fs::read_to_string(worktree.join("relay-model-response.txt")).unwrap();
+    assert!(reply.contains("approved-ok"), "{reply}");
+    let actions = c
+        .request("action.list", json!({"swarmId": swarm_id}))
+        .unwrap();
+    assert_eq!(actions["actions"].as_array().unwrap().len(), 1, "{actions}");
+    assert_eq!(actions["actions"][0]["state"], "succeeded", "{actions}");
+    assert_eq!(
+        actions["actions"][0]["actionKind"], "model.request",
+        "{actions}"
+    );
+    let events = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "approval.decided"));
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "model.request_completed"));
+    assert!(!events.to_string().contains("approved-prompt"));
+    assert!(!events.to_string().contains("approval-secret-xyz"));
+    let _ = c.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}

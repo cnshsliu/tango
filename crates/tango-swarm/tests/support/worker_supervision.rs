@@ -205,7 +205,10 @@ fn runtime_spawns_supervises_and_stops_worker_loop_process() {
         .unwrap();
 
     let command = if cfg!(windows) {
-        "echo managed> work.txt && git add work.txt && git -c user.name=w -c user.email=w@local commit -m \"managed worker change\""
+        // MSYS2 git cannot initialize inside the Windows AppContainer
+        // (STATUS_DLL_INIT_FAILED); write with a cmd builtin and rely on the
+        // worker driver's automatic worktree snapshot/commit.
+        "echo managed> work.txt"
     } else {
         "printf 'managed\\n' > work.txt && git add work.txt && git -c user.name=w -c user.email=w@local commit -m 'managed worker change'"
     };
@@ -253,17 +256,19 @@ fn runtime_spawns_supervises_and_stops_worker_loop_process() {
         1
     );
 
-    assert!(
-        wait_until(
-            || {
-                c.request("task.get", json!({ "taskId": task_id }))
-                    .map(|d| d["task"]["status"] == "completed")
-                    .unwrap_or(false)
-            },
-            Duration::from_secs(10)
-        ),
-        "managed worker loop did not complete the task"
+    let completed = wait_until(
+        || {
+            c.request("task.get", json!({ "taskId": task_id }))
+                .map(|d| d["task"]["status"] == "completed")
+                .unwrap_or(false)
+        },
+        Duration::from_secs(10),
     );
+    if !completed {
+        let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+        let workers = c.request("worker.list", json!({ "swarmId": swarm_id })).unwrap();
+        panic!("managed worker loop did not complete the task: task={detail} workers={workers}");
+    }
     let processed = c
         .request("integration.process", json!({ "swarmId": swarm_id }))
         .unwrap();

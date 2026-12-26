@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tango_swarm::client::Client;
+use tango_swarm::protocol::{ErrorCode, RpcError};
 
 use crate::worker_guard::{LeaseGuard, ManagedChild};
 
@@ -38,6 +39,9 @@ pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
 pub const MAX_STDERR_BYTES: usize = 8 * 1024;
 /// Per-exchange RPC timeout for `model.request`.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(195);
+/// How long a relay waits for an operator to approve a model request.
+pub const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
+const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Grace period for a child to observe a relay error line and exit before it is killed.
 pub const RELAY_ERROR_GRACE: Duration = Duration::from_secs(5);
 /// Generic error line sent to the child on any relay failure.
@@ -121,6 +125,58 @@ pub struct RelayResult {
     /// Generic relay failure description when any exchange failed or the protocol was
     /// violated. When set, the caller must fail the task even if the child exited 0.
     pub relay_error: Option<String>,
+}
+
+fn pending_approval_id(error: &RpcError) -> Option<String> {
+    if error.code != ErrorCode::Conflict {
+        return None;
+    }
+    let details = &error.details;
+    if details.get("state").and_then(Value::as_str) == Some("intended")
+        && details.get("requiresApproval").and_then(Value::as_bool) == Some(true)
+    {
+        return details
+            .get("approvalId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
+fn wait_for_model_approval(
+    client: &Client,
+    swarm_id: &str,
+    approval_id: &str,
+    lost: &impl Fn() -> bool,
+) -> bool {
+    let deadline = Instant::now() + APPROVAL_WAIT_TIMEOUT;
+    loop {
+        if lost() {
+            return false;
+        }
+        if let Ok(value) = client.request_with_timeout(
+            "approval.list",
+            json!({ "swarmId": swarm_id }),
+            Duration::from_secs(10),
+        ) {
+            if let Some(approval) = value
+                .get("approvals")
+                .and_then(Value::as_array)
+                .and_then(|items| items.iter().find(|item| item["approvalId"] == approval_id))
+            {
+                match approval.get("status").and_then(Value::as_str) {
+                    Some("approved") => return true,
+                    Some("denied") => return false,
+                    _ => {}
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(APPROVAL_POLL_INTERVAL);
+    }
 }
 
 fn generic_error_line() -> String {
@@ -277,13 +333,31 @@ pub fn run_relay_child(
                     "leaseId": ids.lease_id,
                     "fencingToken": ids.fencing_token,
                     "memberSessionToken": ids.session_token,
+                    "idempotencyKey": format!("model-{}-{}", ids.task_id, tango_swarm::util::uuid_v4()),
                     "body": body,
                 });
                 if lost() {
                     relay_error = Some(GENERIC_ERROR.to_string());
                     break;
                 }
-                let result = client.request_with_timeout("model.request", params, RELAY_TIMEOUT);
+                let mut result =
+                    client.request_with_timeout("model.request", params.clone(), RELAY_TIMEOUT);
+                loop {
+                    let Some(approval_id) = result.as_ref().err().and_then(pending_approval_id)
+                    else {
+                        break;
+                    };
+                    if lost()
+                        || !wait_for_model_approval(client, ids.swarm_id, &approval_id, &lost)
+                        || lost()
+                    {
+                        relay_error = Some(GENERIC_ERROR.to_string());
+                        result = Err(RpcError::new(ErrorCode::Conflict, "approval unavailable"));
+                        break;
+                    }
+                    result =
+                        client.request_with_timeout("model.request", params.clone(), RELAY_TIMEOUT);
+                }
                 if lost() {
                     relay_error = Some(GENERIC_ERROR.to_string());
                     break;

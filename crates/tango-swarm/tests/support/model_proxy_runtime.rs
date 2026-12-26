@@ -230,3 +230,154 @@ fn model_request_rejects_secret_host_mismatch_before_upstream() {
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
+
+#[test]
+fn model_request_approval_denial_fails_closed_and_approval_resumes_once() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let var = format!("TANGO_TEST_MODEL_KEY_APPROVAL_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-approval");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        risk_policy: RiskPolicy {
+            forbidden_kinds: vec![],
+            require_approval_kinds: vec!["model.request".into()],
+        },
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-approval");
+    register_secret(&fx.client, &fx, port, &var);
+    let body = json!({"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"approved-prompt"}]});
+    let mut denied_params = model_params(&fx, body.clone());
+    denied_params["idempotencyKey"] = json!("denied-key");
+    let pending = fx
+        .client
+        .request("model.request", denied_params.clone())
+        .unwrap_err();
+    assert_eq!(pending.code, ErrorCode::Conflict, "{pending:?}");
+    assert_eq!(pending.details["state"], "intended", "{pending:?}");
+    assert_eq!(pending.details["requiresApproval"], true, "{pending:?}");
+    let denied_id = pending.details["approvalId"].as_str().unwrap().to_string();
+    fx.client
+        .request(
+            "approval.decide",
+            json!({
+                "approvalId": denied_id, "approved": false, "decidedBy": "user", "reason": "no"
+            }),
+        )
+        .unwrap();
+    let denied = fx
+        .client
+        .request("model.request", denied_params)
+        .unwrap_err();
+    assert_eq!(denied.code, ErrorCode::Conflict, "{denied:?}");
+    assert_eq!(denied.details["approvalStatus"], "denied", "{denied:?}");
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "denied approval must not reach upstream"
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let mut approved_params = model_params(&fx, body);
+    approved_params["idempotencyKey"] = json!("approved-key");
+    let pending = fx
+        .client
+        .request("model.request", approved_params.clone())
+        .unwrap_err();
+    assert_eq!(pending.code, ErrorCode::Conflict, "{pending:?}");
+    let approved_id = pending.details["approvalId"].as_str().unwrap().to_string();
+    fx.client
+        .request(
+            "approval.decide",
+            json!({
+                "approvalId": approved_id, "approved": true, "decidedBy": "user", "reason": "ok"
+            }),
+        )
+        .unwrap();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let raw = read_request(&mut stream);
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"approved-ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+        stream.flush().unwrap();
+        drop(stream);
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "completed model request must not replay upstream"
+        );
+        raw
+    });
+    let resumed = fx
+        .client
+        .request("model.request", approved_params.clone())
+        .unwrap();
+    assert_eq!(resumed["status"], 200, "{resumed}");
+    assert!(
+        resumed["body"].as_str().unwrap().contains("approved-ok"),
+        "{resumed}"
+    );
+    assert!(
+        resumed["body"].as_str().unwrap().contains("[DONE]"),
+        "{resumed}"
+    );
+    let raw = provider.join().unwrap();
+    assert!(
+        raw.contains("Authorization: Bearer upstream-secret-approval"),
+        "{raw}"
+    );
+    assert!(raw.contains("\"model\":\"provider-model\""), "{raw}");
+    assert!(raw.contains("approved-prompt"), "{raw}");
+    let replay = fx
+        .client
+        .request("model.request", approved_params)
+        .unwrap_err();
+    assert_eq!(replay.code, ErrorCode::Conflict, "{replay:?}");
+    let actions = fx
+        .client
+        .request("action.list", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    let items = actions["actions"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{actions}");
+    assert_eq!(
+        items.iter().filter(|a| a["state"] == "succeeded").count(),
+        1,
+        "{actions}"
+    );
+    let events = fx
+        .client
+        .request("audit.query", json!({"swarmId": fx.swarm_id, "limit": 500}))
+        .unwrap();
+    let kinds: Vec<String> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str().map(str::to_string))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "approval.decided"), "{kinds:?}");
+    assert!(
+        kinds.iter().any(|k| k == "model.request_dispatched"),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.iter().any(|k| k == "model.request_completed"),
+        "{kinds:?}"
+    );
+    assert!(!events.to_string().contains("approved-prompt"));
+    assert!(!events.to_string().contains("upstream-secret-approval"));
+    let _ = fx
+        .client
+        .request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}

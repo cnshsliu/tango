@@ -140,10 +140,7 @@ fn build_command_line(spec: &ProcessSpec) -> Vec<u16> {
         .map(|name| name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
         .unwrap_or(false);
     let mut line = format!("\"{}\"", spec.program.to_string_lossy());
-    if is_cmd
-        && spec.args.len() >= 2
-        && spec.args[0].eq_ignore_ascii_case("/C")
-    {
+    if is_cmd && spec.args.len() >= 2 && spec.args[0].eq_ignore_ascii_case("/C") {
         // cmd.exe /S /C takes the remaining script verbatim; backslash-escaping its
         // internal quotes (the normal argv rule) corrupts the PowerShell command.
         line.push_str(" /S /C \"");
@@ -156,6 +153,33 @@ fn build_command_line(spec: &ProcessSpec) -> Vec<u16> {
         line.push_str(&quote_arg(arg));
     }
     line.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// System variables a Windows child needs to start ordinary programs when the
+/// caller supplies a minimal explicit environment (mirrors the Unix `PATH`
+/// fallback). Only these fixed names are inherited; host secrets stay out.
+fn effective_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut entries = env.to_vec();
+    for key in [
+        "SystemRoot",
+        "windir",
+        "ComSpec",
+        "PATH",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    ] {
+        if entries
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        {
+            continue;
+        }
+        if let Some(value) = std::env::var_os(key) {
+            entries.push((key.to_string(), value.to_string_lossy().into_owned()));
+        }
+    }
+    entries
 }
 
 fn build_env_block(env: &[(String, String)]) -> Vec<u16> {
@@ -227,8 +251,7 @@ pub(crate) fn spawn(
         )));
     }
     let job = OwnedHandle(job_handle);
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
-        unsafe { std::mem::zeroed() };
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if unsafe {
         SetInformationJobObject(
@@ -285,8 +308,7 @@ pub(crate) fn spawn(
     }
 
     let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
-    startup.StartupInfo.cb =
-        std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = std::ptr::null_mut();
     startup.StartupInfo.hStdOutput = stdout.raw();
@@ -295,7 +317,7 @@ pub(crate) fn spawn(
 
     let mut command_line = build_command_line(spec);
     let cwd = wide(spec.cwd.as_os_str());
-    let env_block = build_env_block(&spec.env);
+    let env_block = build_env_block(&effective_env(&spec.env));
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let created = unsafe {
         CreateProcessW(
@@ -304,7 +326,10 @@ pub(crate) fn spawn(
             std::ptr::null(),
             std::ptr::null(),
             1,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
             env_block.as_ptr() as *const core::ffi::c_void,
             cwd.as_ptr(),
             &startup as *const _ as *const STARTUPINFOW,
@@ -341,9 +366,7 @@ pub(crate) fn spawn(
     let _ = spec;
     Ok((
         PlatformChild { process },
-        TreeHandle {
-            job: Arc::new(job),
-        },
+        TreeHandle { job: Arc::new(job) },
         pid,
         None,
     ))

@@ -137,7 +137,10 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
     c.request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
     let command = if cfg!(windows) {
-        "echo version=2> service.txt && git add service.txt && git -c user.name=w -c user.email=w@local commit -m v2"
+        // MSYS2 git cannot initialize inside the Windows AppContainer
+        // (STATUS_DLL_INIT_FAILED); the worker driver snapshots and commits the
+        // changed file itself after the command succeeds.
+        "echo version=2 > service.txt"
     } else {
         "printf 'version=2\\n' > service.txt && git add service.txt && git -c user.name=w -c user.email=w@local commit -m v2"
     };
@@ -158,17 +161,19 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
         }),
     )
     .unwrap();
-    assert!(
-        wait_until(
-            || {
-                c.request("task.get", json!({ "taskId": task_id }))
-                    .map(|d| d["task"]["status"] == "completed")
-                    .unwrap_or(false)
-            },
-            Duration::from_secs(10)
-        ),
-        "worker did not complete delivery task"
+    let completed = wait_until(
+        || {
+            c.request("task.get", json!({ "taskId": task_id }))
+                .map(|d| d["task"]["status"] == "completed")
+                .unwrap_or(false)
+        },
+        Duration::from_secs(10),
     );
+    if !completed {
+        let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+        let workers = c.request("worker.list", json!({ "swarmId": swarm_id })).unwrap();
+        panic!("worker did not complete delivery task: task={detail} workers={workers}");
+    }
     let branch = format!("swarm/{swarm_id}/integration");
     assert!(
         wait_until(
