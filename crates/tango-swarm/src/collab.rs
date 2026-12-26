@@ -4398,11 +4398,19 @@ fn review_task(
     };
     let reviewer_caps: Vec<String> =
         serde_json::from_str(&reviewer_caps_json).unwrap_or_default();
+    let fenced_review_writer: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_writers WHERE task_id=?1 AND member_id=?2 \
+             AND kind='review' AND ended_at_ms IS NULL",
+            params![task_id, reviewer_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
     let can_review = matches!(reviewer_role.as_str(), "reviewer" | "evaluator")
         || reviewer_caps.iter().any(|cap| cap == "review");
-    if !can_review {
+    if !can_review && fenced_review_writer == 0 {
         return Err(conflict(
-            "reviewer needs review capability or a reviewer/evaluator role",
+            "reviewer needs review capability, a reviewer/evaluator role, or a fenced review writer",
         ));
     }
     if reviewer_role == "implementer" && !reviewer_caps.iter().any(|cap| cap == "review") {
