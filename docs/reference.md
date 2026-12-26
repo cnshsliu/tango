@@ -1631,7 +1631,10 @@ Engine RPC and appear in the audit log. `handoff.list` accepts `taskId` or `swar
 olderThanDays?}` refuses archives whose Swarm is active/has active leases and emits
 `archive.pruned`. `archive.restore {archiveId,budgetCny?}` recreates a completed archive as a new
 Swarm with the archived goal/acceptance and role members (fresh empty permissions, caller budget,
-or default 100 CNY) and emits `archive.restored`; degraded archives are refused. `team.promote {swarmId,name?}` creates a long-term team profile under
+or default 100 CNY) and emits `archive.restored`; degraded archives are refused. Archived
+deliverable digests and promoted-team experience maintain `object_refs` (`archive`/`team`
+owners); prune/team.delete release those refs and run CAS GC, while degraded archives refuse
+prune until objects recover. `team.promote {swarmId,name?}` creates a long-term team profile under
 `<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`
 inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with empty
 `allowedDirs`/`allowedTools` and zero member budget (fresh authorization required, event
@@ -1725,7 +1728,8 @@ When dispatch finds no member holding required capabilities, the task stays `rea
 `task.dispatch_waiting` (`reason: "missing_required_capabilities"`, `infeasible: true`,
 `missingCapabilities`, hint) plus `task.infeasible`; Runtime never widens grants implicitly.
 Leases also track `lastProgressAtMs`; maintenance checks active leases against
-`swarm.stallTimeoutMs` and emits `task.stalled` then `task.stalled_escalated` (with suggested
+`swarm.stallTimeoutMs` and emits `task.stalled` (plus `member.heartbeat_lost` when the member
+heartbeat is missing/stale beyond the timeout) then `task.stalled_escalated` (with suggested
 `request_status`/`reassign`/`task.takeover`/`pause`) when only heartbeats/renewals occur. Real
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
@@ -2024,6 +2028,9 @@ the upstream model to `modelProxy.model`, buffers the upstream SSE response up t
 `modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. Prompt text,
 raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
 or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
+Model proxy 429/503 responses are retried up to 3 total attempts with bounded Retry-After
+backoff (single configured upstream; no unapproved host/model failover); exhausted/non-2xx
+responses are passed to the caller as failure.
 Non-2xx upstream statuses are passed to the caller, which treats them as failure.
 When policy requires approval (`requireApprovalKinds` includes `model.request`, or a custom
 `action.begin` risk gate), the call returns an `intended` conflict with `approvalId`; the worker

@@ -4039,6 +4039,17 @@ fn add_deliverable(
         ],
     )
     .map_err(tx_err)?;
+    if let Some(digest) = digest {
+        if crate::objects::is_valid_digest(digest) {
+            tx.execute(
+                "INSERT OR REPLACE INTO object_refs(owner_kind,owner_id,role,digest,created_at_ms) \
+                 SELECT 'deliverable',?1,'content',?2,?3 \
+                 WHERE EXISTS(SELECT 1 FROM objects WHERE digest=?2)",
+                params![id, digest, now_ms],
+            )
+            .map_err(tx_err)?;
+        }
+    }
     let mut events = vec![NewEvent::new(
         "deliverable.added",
         json!({
@@ -6347,6 +6358,19 @@ fn prune_archive(
                 )));
             }
         }
+        let archive_doc = crate::archive::read_archive(root, &id)
+            .map_err(|e| archive_error(e, ErrorCode::NotFound))?;
+        if archive_doc["integrity"]["degraded"].as_bool() == Some(true) {
+            return Err(conflict(
+                "cannot prune archive while referenced objects are missing/degraded",
+            ));
+        }
+        let released_refs = tx
+            .execute(
+                "DELETE FROM object_refs WHERE owner_kind='archive' AND owner_id=?1",
+                params![swarm_id],
+            )
+            .map_err(tx_err)?;
         crate::archive::remove_archive(root, &id)
             .map_err(|e| archive_error(e, ErrorCode::Internal))?;
         events.push(NewEvent::new(
@@ -6354,6 +6378,7 @@ fn prune_archive(
             json!({
                 "archiveId": id,
                 "swarmId": swarm_id,
+                "releasedObjectRefs": released_refs,
                 "reason": if archive_id.is_some() { "requested" } else { "retention" },
             }),
         ));
@@ -6443,6 +6468,26 @@ fn promote_team_cmd(
     let team = crate::archive::promote_team(tx, root, swarm_id, name, now_ms)
         .map_err(|e| archive_error(e, ErrorCode::Internal))?;
     let team_id = team["teamId"].as_str().unwrap_or("").to_string();
+    let mut registered_refs = 0usize;
+    for deliverable in team["experience"]["deliverables"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+    {
+        if let Some(digest) = deliverable["digest"].as_str() {
+            if crate::objects::is_valid_digest(digest) {
+                let inserted = tx
+                    .execute(
+                        "INSERT OR REPLACE INTO object_refs(owner_kind,owner_id,role,digest,created_at_ms) \
+                         SELECT 'team',?1,'experience',?2,?3 \
+                         WHERE EXISTS(SELECT 1 FROM objects WHERE digest=?2)",
+                        params![team_id, digest, now_ms],
+                    )
+                    .map_err(tx_err)?;
+                registered_refs += inserted;
+            }
+        }
+    }
     let event = NewEvent::new(
         "team.promoted",
         json!({
@@ -6450,6 +6495,7 @@ fn promote_team_cmd(
             "swarmId": swarm_id,
             "name": team["name"],
             "roleCount": team["roles"].as_array().map(|a| a.len()).unwrap_or(0),
+            "registeredObjectRefs": registered_refs,
         }),
     );
     Ok((json!({ "teamId": team_id, "team": team }), vec![event]))
@@ -6623,7 +6669,7 @@ fn apply_team_cmd(
 }
 
 fn delete_team_cmd(
-    _tx: &Transaction<'_>,
+    tx: &Transaction<'_>,
     root: &crate::paths::SwarmRoot,
     params: &Value,
     _now_ms: i64,
@@ -6632,9 +6678,18 @@ fn delete_team_cmd(
     let team_id = req_str(object, "teamId")?;
     crate::archive::delete_team(root, team_id)
         .map_err(|e| archive_error(e, ErrorCode::Internal))?;
+    let released_refs = tx
+        .execute(
+            "DELETE FROM object_refs WHERE owner_kind='team' AND owner_id=?1",
+            params![team_id],
+        )
+        .map_err(tx_err)?;
     Ok((
-        json!({ "teamId": team_id, "deleted": true }),
-        vec![NewEvent::new("team.deleted", json!({ "teamId": team_id }))],
+        json!({ "teamId": team_id, "deleted": true, "releasedObjectRefs": released_refs }),
+        vec![NewEvent::new(
+            "team.deleted",
+            json!({ "teamId": team_id, "releasedObjectRefs": released_refs }),
+        )],
     ))
 }
 
@@ -11903,6 +11958,30 @@ pub(crate) fn sweep_stalled_tasks(
                     "note": "heartbeat/lease alone is not progress; no fabricated progress recorded",
                 }),
             ));
+            let heartbeat: Option<i64> = tx
+                .query_row(
+                    "SELECT last_heartbeat_ms FROM swarm_members WHERE id=?1",
+                    params![member_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?
+                .flatten();
+            let heartbeat_age = heartbeat.map(|at| now_ms.saturating_sub(at));
+            if heartbeat_age.is_none_or(|age| age >= timeout_ms) {
+                events.push(NewEvent::new(
+                    "member.heartbeat_lost",
+                    json!({
+                        "swarmId": swarm_id,
+                        "memberId": member_id,
+                        "taskId": task_id,
+                        "leaseId": lease_id,
+                        "lastHeartbeatMs": heartbeat,
+                        "heartbeatAgeMs": heartbeat_age,
+                        "timeoutMs": timeout_ms,
+                    }),
+                ));
+            }
         } else if stalled_escalated_at_ms.is_none() {
             let since_notified = now_ms - stalled_notified_at_ms.unwrap_or(now_ms);
             if since_notified >= timeout_ms {

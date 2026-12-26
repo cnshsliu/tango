@@ -2674,6 +2674,16 @@ impl EngineCore {
                 Ok(doc) => doc,
                 Err(_) => continue,
             };
+            let archive_digests: Vec<String> = doc["deliverables"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|d| d["digest"].as_str())
+                        .filter(|digest| crate::objects::is_valid_digest(digest))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             if crate::archive::write_archive(&self.root, &swarm_id, &doc).is_err() {
                 continue;
             }
@@ -2710,9 +2720,18 @@ impl EngineCore {
                 ));
                 event_pairs.extend(record.events.clone());
             }
+            let archive_owner = swarm_id.clone();
             let outcome =
                 self.store_mut()
-                    .write_tx_with_events(Actor::runtime(), now, move |_tx| {
+                    .write_tx_with_events(Actor::runtime(), now, move |tx| {
+                        for digest in &archive_digests {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO object_refs(owner_kind,owner_id,role,digest,created_at_ms) \
+                                 SELECT 'archive',?1,'deliverable',?2,?3 \
+                                 WHERE EXISTS(SELECT 1 FROM objects WHERE digest=?2)",
+                                params![archive_owner, digest, now],
+                            )?;
+                        }
                         let events = event_pairs
                             .into_iter()
                             .map(|(kind, payload)| NewEvent::new(kind, payload))
@@ -2786,6 +2805,13 @@ impl EngineCore {
         match result {
             Ok((value, records)) => {
                 self.broadcast(&records);
+                if matches!(method, "archive.prune" | "team.delete") {
+                    let gc_now = now_ms();
+                    let root_for_gc = self.root.clone();
+                    let store = self.store_mut();
+                    let _ = crate::objects::ObjectStore::new(&root_for_gc)
+                        .gc(store, gc_now, 0);
+                }
                 Ok(value)
             }
             Err(StoreError::Invalid(message))
@@ -4148,19 +4174,35 @@ impl EngineCore {
                     let expected_member = upstream_request.member_id.clone();
                     let expected_task = upstream_request.task_id.clone();
                     let expected_lease = upstream_request.lease_id.clone();
-                    let reply = crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
-                            if seen.member_id == expected_member
-                                && seen.task_id == expected_task
-                                && seen.lease_id == expected_lease
-                            {
-                                Ok(())
-                            } else {
-                                Err(crate::model_proxy::ProxyError::unauthorized(
-                                    "model identity mismatch",
-                                ))
+                    let mut attempts = 0usize;
+                    let reply_result = loop {
+                        attempts += 1;
+                        let result =
+                            crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
+                                if seen.member_id == expected_member
+                                    && seen.task_id == expected_task
+                                    && seen.lease_id == expected_lease
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(crate::model_proxy::ProxyError::unauthorized(
+                                        "model identity mismatch",
+                                    ))
+                                }
+                            });
+                        match result {
+                            Ok(reply) if matches!(reply.status, 429 | 503) && attempts < 3 => {
+                                let delay = reply
+                                    .retry_after_ms
+                                    .unwrap_or((attempts as u64).saturating_mul(50))
+                                    .min(5000);
+                                std::thread::sleep(Duration::from_millis(delay));
+                                continue;
                             }
-                    })
-                    .map_err(|error| {
+                            other => break other,
+                        }
+                    };
+                    let reply = reply_result.map_err(|error| {
                         let code = match error.kind {
                                     crate::model_proxy::ProxyErrorKind::InvalidRequest => {
                                         ErrorCode::InvalidRequest
