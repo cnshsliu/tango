@@ -860,7 +860,8 @@ expired lifecycle and idempotent correlation chains, proactive proposals/request
 deduplication, mute/merge/escalation and Coordinator actions committed only through Runtime
 validation, tiered dispute arbitration with evidence priority, bounded negotiation, independent
 review, user-only escalation and task-scoped blocking, auditable additive member capability
-grants/revocations with active-lease fencing, automatic completed-Swarm archives and
+grants/revocations with active-lease fencing, automatic completed-Swarm archives (with explicit
+degraded-integrity reporting when referenced objects are missing) and
 reusable long-term team profiles that never carry permission grants/credentials/budgets,
 automatic structured retrospectives with raw evidence/cost/model statistics (no causal claims or
 member rankings; uncertain when evidence is thin) and immutable versioned team profiles:

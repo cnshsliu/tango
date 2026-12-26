@@ -1604,7 +1604,10 @@ Completed Swarms are archived automatically by maintenance into
 `<root>/archives/<swarmId>.json` (`swarm.archived` event); archive documents keep goal/acceptance
 history, members' logical role/name/capabilities, tasks, deliverables/evidence, acceptance states
 and integration metadata while excluding permission grants, secret references, message payloads
-and budget limits. `archive.list|get|export` inspect them; `archive.prune {archiveId?,
+and budget limits. `archive.list|get|export` inspect them and include an `integrity` block
+(`degraded`, `missingObjectDigests`, `note`) computed against the CAS object store: a missing
+referenced object is reported explicitly as degraded rather than presenting old validation as
+current; `archive.prune {archiveId?,
 olderThanDays?}` refuses archives whose Swarm is active/has active leases and emits
 `archive.pruned`. `team.promote {swarmId,name?}` creates a long-term team profile under
 `<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`

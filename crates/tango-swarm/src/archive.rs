@@ -74,13 +74,44 @@ pub fn write_archive(root: &SwarmRoot, archive_id: &str, value: &Value) -> Resul
     write_json_private(&archives_dir(root), &archive_path(root, archive_id), value)
 }
 
+fn archive_integrity(root: &SwarmRoot, doc: &Value) -> Value {
+    let mut missing = Vec::new();
+    for deliverable in doc["deliverables"].as_array().into_iter().flatten() {
+        if let Some(digest) = deliverable["digest"]
+            .as_str()
+            .filter(|digest| crate::objects::is_valid_digest(digest))
+        {
+            let path = crate::objects::cas_path(&root.objects_dir(), digest);
+            if !path.is_file() && !missing.iter().any(|existing| existing == digest) {
+                missing.push(digest.to_string());
+            }
+        }
+    }
+    let degraded = !missing.is_empty();
+    json!({
+        "degraded": degraded,
+        "missingObjectDigests": missing,
+        "note": if degraded {
+            "archived evidence references objects that are missing; prior verification results are historical and do not certify current artifacts"
+        } else {
+            "all archived object digests are present"
+        },
+    })
+}
+
 pub fn read_archive(root: &SwarmRoot, archive_id: &str) -> Result<Value, String> {
     if !safe_id(archive_id) {
         return Err("invalid archive id".into());
     }
     let text = std::fs::read_to_string(archive_path(root, archive_id))
         .map_err(|e| format!("archive {archive_id} not found: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("invalid archive {archive_id}: {e}"))
+    let mut doc: Value =
+        serde_json::from_str(&text).map_err(|e| format!("invalid archive {archive_id}: {e}"))?;
+    let integrity = archive_integrity(root, &doc);
+    if let Some(object) = doc.as_object_mut() {
+        object.insert("integrity".into(), integrity);
+    }
+    Ok(doc)
 }
 
 pub fn list_archives(root: &SwarmRoot) -> Result<Vec<Value>, String> {
@@ -125,6 +156,7 @@ pub fn list_archives(root: &SwarmRoot) -> Result<Vec<Value>, String> {
             "satisfiedCriteria": satisfied,
             "criteriaCount": criteria,
             "schemaVersion": doc["schemaVersion"],
+            "integrity": archive_integrity(root, &doc),
         }));
     }
     Ok(out)
