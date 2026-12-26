@@ -1629,11 +1629,19 @@ Resources exposes budget/concurrency adjustment forms. All dashboard mutations p
 Engine RPC and appear in the audit log. `handoff.list` accepts `taskId` or `swarmId`.
 `archive.prune {archiveId?,
 olderThanDays?}` refuses archives whose Swarm is active/has active leases and emits
-`archive.pruned`. `team.promote {swarmId,name?}` creates a long-term team profile under
+`archive.pruned`. `archive.restore {archiveId,budgetCny?}` recreates a completed archive as a new
+Swarm with the archived goal/acceptance and role members (fresh empty permissions, caller budget,
+or default 100 CNY) and emits `archive.restored`; degraded archives are refused. `team.promote {swarmId,name?}` creates a long-term team profile under
 `<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`
 inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with empty
 `allowedDirs`/`allowedTools` and zero member budget (fresh authorization required, event
 `team.applied`), and `team.delete` removes the profile.
+
+**Goal changes.** `swarm.setGoal` records a new goal version with impact lists; existing
+Action Ledger entries are never deleted (`action_ledger.reconciled_goal_change`, response includes
+`actionLedger.retainedActionIds`), and passing non-empty `requiredPermissions` pauses the Swarm
+(`pausedForPermissions: true`, `swarm.paused` reason `goal_permission_approval_required`) until the
+new permissions are authorized.
 
 **Retrospectives and evidence-driven team profiles.** Automatic archiving also writes a
 structured retrospective to `<root>/retrospectives/<swarmId>.json` and emits

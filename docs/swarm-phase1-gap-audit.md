@@ -336,6 +336,8 @@
 - **025 Action Ledger**：`action.begin` 支持 `compensationFor` 关联补偿 action；`action.update` 校验状态转换；broker/model 传输失败记录 `unknown`；Runtime 启动时把遗留 `dispatched` 对账为 `unknown` 并发出 `action.reconciled_unknown`。新增重启对账/补偿链接测试（`governance.rs`）。
 - **012 团队预算**：`swarm.setBudget` 提高额度时重新调度等待任务，`swarm.budget_changed` 记录 `changedBy`/`reason`；新增团队预算耗尽阻断派工、top-up 恢复派工测试（`governance.rs`）。
 - **027 归档**：归档文档补齐审批、交接包、Action Ledger 与关键决策事件（goal/proposal/dispute/approval/handoff）。仍缺 prune/team.delete 的引用对象回收与 archive restore-to-execution。
+- **032 目标变更**：新增 `requiredPermissions` 触发权限暂停、保留并核对 Action Ledger（`action_ledger.reconciled_goal_change` + `actionLedger.retainedActionIds`）；新增测试。
+- **027 归档恢复**：新增 `archive.restore` 从归档创建新 Swarm（重新授权/预算）；prune/team.delete 对象 GC 仍未完全实现。
 - **031 主动协作**：提案按关联任务成员定向路由为 `context_ref` 消息（`routedMembers`），配置 `proactiveMessageBudget` 限制每 Swarm 提案数量；新增路由与预算测试。
 - **034 Dashboard**：增加 Swarm/团队层级、任务依赖图与关键路径/阻塞链、任务与成员记录及接管/释放/预算/尝试/授权操作、Activity 的消息/决策/交接视图、Resources 预算/并发调整、详情 dialog；测试断言 Dashboard 操作进入审计；浏览器截图验证见后续说明。
 - **037 Runtime 升级**：新增升级 drain（`graceMs` 协作暂停、收敛后 checkpoint、超时取消并恢复 Swarm）、启动 epoch 递增并撤销旧租约/重派（`lease.invalidated_on_restart`）、新版本启动完成后才提交迁移（启动失败回滚快照并写 `upgrade.startup_failed_rolled_back`）、空闲周期探测新二进制并自动进入 prepared/exit 75（`upgrade.adopted_idle`）；`runtime.upgradeStatus` 可查询 drain/upgrade 状态。测试覆盖升级 drain、epoch 失效、启动失败恢复和 idle auto-adopt。

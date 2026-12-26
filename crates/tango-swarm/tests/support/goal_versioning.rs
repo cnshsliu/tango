@@ -371,3 +371,70 @@ fn goal_versioning_applies_impact_and_preserves_history() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn goal_change_retains_action_ledger_and_pauses_for_new_permissions() {
+    let t = common::TestRoot::new("goal-ledger-permission");
+    let root = tango_swarm::paths::SwarmRoot::at(&t.path);
+    let srv = tango_swarm::lifecycle::RunningServer::start(
+        tango_swarm::lifecycle::ServerOptions::new(
+            root.clone(),
+            tango_swarm::config::SwarmConfig::default(),
+        ),
+    )
+    .unwrap();
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "v1", "autonomy": "guarded", "budgetCny": 10}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let action = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "draft.notify",
+                "risk": "compensable",
+                "idempotencyKey": "goal-notify-1",
+            }),
+        )
+        .unwrap()["actionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let changed = c
+        .request(
+            "swarm.setGoal",
+            json!({
+                "swarmId": swarm_id,
+                "goal": "v2 requiring cloud access",
+                "reason": "scope expanded",
+                "changedBy": "user",
+                "requiredPermissions": ["cloud.deploy"],
+            }),
+        )
+        .unwrap();
+    assert_eq!(changed["pausedForPermissions"], true, "{changed}");
+    assert_eq!(changed["state"], "paused");
+    assert_eq!(changed["actionLedger"]["retainedActionIds"], json!([action]));
+    let actions = c.request("action.list", json!({"swarmId": swarm_id})).unwrap();
+    assert_eq!(actions["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(actions["actions"][0]["actionId"], action);
+    let events = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "action_ledger.reconciled_goal_change"));
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

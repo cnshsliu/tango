@@ -76,6 +76,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.setGoal"
             | "delegation.decide"
             | "archive.prune"
+            | "archive.restore"
             | "team.promote"
             | "team.apply"
             | "team.delete"
@@ -544,6 +545,7 @@ pub fn handle(
         "swarm.setGoal" => set_goal(tx, params, now_ms),
         "delegation.decide" => decide_delegation(tx, params, now_ms),
         "archive.prune" => prune_archive(tx, root, params, now_ms),
+        "archive.restore" => restore_archive_cmd(tx, root, params, now_ms),
         "team.promote" => promote_team_cmd(tx, root, params, now_ms),
         "team.apply" => apply_team_cmd(tx, root, params, now_ms),
         "team.delete" => delete_team_cmd(tx, root, params, now_ms),
@@ -6002,6 +6004,67 @@ fn set_goal(
     } else {
         Vec::new()
     };
+    let required_permissions = string_list(
+        object.get("requiredPermissions"),
+        "requiredPermissions",
+    )?;
+    let mut paused_for_permissions = false;
+    if !required_permissions.is_empty() {
+        let revocations: i64 = tx
+            .execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'",
+                params![now_ms, swarm_id],
+            )
+            .map_err(tx_err)? as i64;
+        tx.execute(
+            "UPDATE tasks SET status='paused', lease_id=NULL, updated_at_ms=?1 \
+             WHERE swarm_id=?2 AND status IN ('assigned','in_progress','blocked','ready','rework')",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE swarm_members SET status='paused', updated_at_ms=?1 WHERE swarm_id=?2 AND status='busy'",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE swarms SET state='paused', updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "swarm.paused",
+            json!({
+                "swarmId": swarm_id,
+                "reason": "goal_permission_approval_required",
+                "requiredPermissions": required_permissions,
+                "revokedLeases": revocations,
+            }),
+        ));
+        paused_for_permissions = true;
+    }
+    // Goal changes never delete or rewrite already-dispatched external actions;
+    // retain the ledger ids so the outcome can be reconciled against the new goal.
+    let retained_action_ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT id FROM action_ledger WHERE swarm_id=?1 ORDER BY created_at_ms, id")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![swarm_id], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    events.push(NewEvent::new(
+        "action_ledger.reconciled_goal_change",
+        json!({
+            "swarmId": swarm_id,
+            "goalVersion": new_version,
+            "retainedActionIds": retained_action_ids,
+            "removedActions": 0,
+        }),
+    ));
     let mut paused_for_budget = false;
     if let Some(value) = object.get("estimatedCostCny") {
         let estimate = value
@@ -6045,8 +6108,8 @@ fn set_goal(
             paused_for_budget = true;
         }
     }
-    if paused_for_budget {
-        // Budget pause already moved affected tasks to paused; leave them paused.
+    if paused_for_budget || paused_for_permissions {
+        // Approval pause already moved affected tasks to paused; leave them paused.
     } else {
         schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
     }
@@ -6065,6 +6128,12 @@ fn set_goal(
             "goalVersion": new_version,
             "acceptance": new_acceptance,
             "pausedForBudget": paused_for_budget,
+            "pausedForPermissions": paused_for_permissions,
+            "requiredPermissions": required_permissions,
+            "actionLedger": {
+                "retainedActionIds": retained_action_ids,
+                "removedActions": 0,
+            },
             "impact": {
                 "cancelledTasks": cancelled,
                 "pausedTasks": paused,
@@ -6267,6 +6336,75 @@ fn prune_archive(
         pruned.push(id);
     }
     Ok((json!({ "pruned": pruned, "count": pruned.len() }), events))
+}
+
+fn restore_archive_cmd(
+    tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let archive_id = req_str(object, "archiveId")?;
+    let archive = crate::archive::read_archive(root, archive_id)
+        .map_err(|e| archive_error(e, ErrorCode::NotFound))?;
+    if archive["integrity"]["degraded"].as_bool() == Some(true) {
+        return Err(conflict(
+            "archive integrity is degraded; restore is refused until objects are recovered",
+        ));
+    }
+    let archived_swarm = &archive["swarm"];
+    let mut create = json!({
+        "goal": archived_swarm["goal"],
+        "autonomy": archived_swarm["autonomy"].as_str().unwrap_or("guarded"),
+        "budgetCny": opt_f64(object, "budgetCny", 100.0)?,
+        "acceptance": archived_swarm["acceptance"].clone(),
+        "autoTeam": false,
+    });
+    if let Some(project) = archived_swarm.get("projectRoot").and_then(Value::as_str) {
+        create["projectRoot"] = json!(project);
+    }
+    let (created, mut events) = create_swarm(tx, root, &create, now_ms)?;
+    let new_swarm_id = created["swarmId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let mut restored_members = Vec::new();
+    for member in archive["members"].as_array().cloned().unwrap_or_default() {
+        let params = json!({
+            "swarmId": new_swarm_id,
+            "role": member["role"],
+            "name": member["name"],
+            "capabilities": member["capabilities"],
+            "model": member["model"],
+        });
+        match add_member(tx, &params, now_ms) {
+            Ok((added, member_events)) => {
+                events.extend(member_events);
+                restored_members.push(added["memberId"].clone());
+            }
+            Err(_) => {}
+        }
+    }
+    events.push(NewEvent::new(
+        "archive.restored",
+        json!({
+            "archiveId": archive_id,
+            "swarmId": new_swarm_id,
+            "restoredMembers": restored_members,
+            "note": "restored as a new Swarm; permissions/budgets require fresh authorization",
+        }),
+    ));
+    Ok((
+        json!({
+            "archiveId": archive_id,
+            "swarmId": new_swarm_id,
+            "state": created["state"],
+            "restoredMembers": restored_members,
+            "freshAuthorizationRequired": true,
+        }),
+        events,
+    ))
 }
 
 fn promote_team_cmd(
