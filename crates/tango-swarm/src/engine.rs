@@ -2016,9 +2016,19 @@ impl EngineCore {
                         Ok(()) => {
                             match crate::collab::sweep_expired_delegations(tx, now, &mut events) {
                                 Ok(()) => {
-                                    count =
-                                        events.iter().filter(|e| e.kind == "lease.expired").count();
-                                    Ok(((), events))
+                                    match crate::collab::sweep_stalled_tasks(tx, now, &mut events) {
+                                        Ok(()) => {
+                                            count = events
+                                                .iter()
+                                                .filter(|e| e.kind == "lease.expired")
+                                                .count();
+                                            Ok(((), events))
+                                        }
+                                        Err(error) => {
+                                            rpc_error = Some(error);
+                                            Err(StoreError::Invalid("stall sweep rejected".into()))
+                                        }
+                                    }
                                 }
                                 Err(error) => {
                                     rpc_error = Some(error);

@@ -1098,6 +1098,12 @@ fn run_server(
                 &opts.config.max_recursion_depth.to_string(),
             )
             .map_err(|e| ServerError::Store(format!("persist recursion depth failed: {e}")))?;
+        store
+            .meta_set(
+                "stall_timeout_ms",
+                &opts.config.stall_timeout_ms.to_string(),
+            )
+            .map_err(|e| ServerError::Store(format!("persist stall timeout failed: {e}")))?;
         let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
             root.clone(),

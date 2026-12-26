@@ -85,6 +85,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "member.grant"
             | "member.revoke"
             | "task.create"
+            | "task.setBudget"
             | "task.dispatch"
             | "task.progress"
             | "task.complete"
@@ -430,6 +431,7 @@ pub fn handle(
         "member.revoke" => grant_member(tx, params, now_ms, false),
         "member.setStatus" => set_member_status(tx, params, now_ms),
         "task.create" => create_task(tx, params, now_ms),
+        "task.setBudget" => set_task_budget(tx, params, now_ms),
         "task.dispatch" => dispatch(tx, params, now_ms),
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
@@ -2089,6 +2091,7 @@ fn create_task(
     };
     let priority = opt_i64(object, "priority", 0)?;
     let required_caps = string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
+    let task_budget_cny = opt_f64(object, "budgetCny", 0.0)?;
     let task_acceptance = match object.get("acceptance") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.clone(),
@@ -2099,8 +2102,8 @@ fn create_task(
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
     tx.execute(
         "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
-         acceptance_json,required_capabilities_json,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?10)",
+         acceptance_json,required_capabilities_json,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,0,?11,?11)",
         params![
             id,
             swarm_id,
@@ -2111,6 +2114,7 @@ fn create_task(
             max_attempts,
             acceptance_json,
             json_array(&required_caps),
+            task_budget_cny,
             now_ms
         ],
     )
@@ -2149,11 +2153,85 @@ fn create_task(
             "dependsOn": depends_on,
             "requiredCapabilities": required_caps,
             "maxAttempts": max_attempts,
+            "budgetCny": task_budget_cny,
         }),
     )];
     schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
     Ok((
         json!({ "taskId": id, "status": "pending", "dependsOn": depends_on }),
+        events,
+    ))
+}
+
+fn set_task_budget(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    if object.get("budgetCny").is_none() {
+        return Err(invalid("budgetCny is required"));
+    }
+    let budget = opt_f64(object, "budgetCny", -1.0)?;
+    let row: Option<(String, String, f64, f64)> = tx
+        .query_row(
+            "SELECT swarm_id,status,budget_cny,spent_cny FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, status, old_budget, spent)) = row else {
+        return Err(not_found("task not found"));
+    };
+    if budget < spent {
+        return Err(conflict("new task budget is below already-spent amount"));
+    }
+    tx.execute(
+        "UPDATE tasks SET budget_cny=?1, updated_at_ms=?2 WHERE id=?3",
+        params![budget, now_ms, task_id],
+    )
+    .map_err(tx_err)?;
+    let reason = opt_str(object, "reason").unwrap_or("");
+    let mut events = vec![NewEvent::new(
+        "task.budget_changed",
+        json!({
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "beforeCny": old_budget,
+            "afterCny": budget,
+            "spentCny": spent,
+            "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+            "reason": reason,
+        }),
+    )];
+    let mut resumed = false;
+    if status == "paused" && budget > spent {
+        let (swarm_state, _budget, _spent, _max_members, _max_concurrency, _max_attempts) =
+            swarm_state(tx, &swarm_id)?;
+        if matches!(swarm_state.as_str(), "running" | "created")
+            && !has_non_running_ancestor(tx, &swarm_id)?
+        {
+            tx.execute(
+                "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
+                 updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            resumed = true;
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        }
+    }
+    Ok((
+        json!({
+            "taskId": task_id,
+            "swarmId": swarm_id,
+            "budgetCny": budget,
+            "spentCny": spent,
+            "remainingCny": if budget > 0.0 { (budget - spent).max(0.0) } else { -1.0 },
+            "resumed": resumed,
+        }),
         events,
     ))
 }
@@ -2272,10 +2350,12 @@ fn schedule_swarm_impl(
         i64,
         i64,
         String,
+        f64,
+        f64,
     )> = {
         let mut stmt = tx
             .prepare(
-                "SELECT id,title,description,risk,max_attempts,attempt,priority,status FROM tasks \
+                "SELECT id,title,description,risk,max_attempts,attempt,priority,status,budget_cny,spent_cny FROM tasks \
                      WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
                      ORDER BY priority DESC, created_at_ms ASC, id ASC",
             )
@@ -2291,6 +2371,8 @@ fn schedule_swarm_impl(
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
                 ))
             })
             .map_err(internal)?
@@ -2309,6 +2391,8 @@ fn schedule_swarm_impl(
         attempt,
         _priority,
         current_status,
+        task_budget,
+        task_spent,
     ) in task_rows
     {
         if !task_ready(tx, &task_id)? {
@@ -2317,6 +2401,24 @@ fn schedule_swarm_impl(
                 params![now_ms, task_id],
             )
             .map_err(tx_err)?;
+            continue;
+        }
+        if task_budget > 0.0 && task_spent >= task_budget - 1e-9 {
+            tx.execute(
+                "UPDATE tasks SET status='paused', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "task.budget_exhausted",
+                json!({
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "spentCny": task_spent,
+                    "budgetCny": task_budget,
+                    "paused": true,
+                }),
+            ));
             continue;
         }
         let max_attempts = task_max_attempts.unwrap_or(swarm_max_attempts);
@@ -2413,10 +2515,72 @@ fn schedule_swarm_impl(
             )
             .map_err(tx_err)?;
             if current_status != "ready" {
+                let all_capabilities: Vec<Vec<String>> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT capabilities_json FROM swarm_members \
+                             WHERE swarm_id=?1 AND status != 'stopped'",
+                        )
+                        .map_err(internal)?;
+                    let rows = stmt
+                        .query_map(params![swarm_id], |r| r.get::<_, String>(0))
+                        .map_err(internal)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(internal)?;
+                    rows.into_iter()
+                        .map(|raw| serde_json::from_str(&raw).unwrap_or_default())
+                        .collect()
+                };
+                let missing: Vec<String> = required_caps
+                    .iter()
+                    .filter(|needed| {
+                        !all_capabilities
+                            .iter()
+                            .any(|caps| caps.iter().any(|c| c == *needed || c == "*"))
+                    })
+                    .cloned()
+                    .collect();
+                let infeasible = !missing.is_empty();
                 events.push(NewEvent::new(
                     "task.dispatch_waiting",
-                    json!({ "swarmId": swarm_id, "taskId": task_id, "reason": "no eligible member" }),
+                    json!({
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "reason": if infeasible {
+                            "missing_required_capabilities"
+                        } else {
+                            "no eligible member"
+                        },
+                        "infeasible": infeasible,
+                        "missingCapabilities": missing,
+                        "requiredCapabilities": required_caps,
+                        "hint": if infeasible {
+                            "grant the missing capabilities to a member or adjust the task; Runtime will not widen permissions implicitly"
+                        } else {
+                            "wait for a capable idle member or adjust grants/budgets"
+                        },
+                    }),
                 ));
+                if infeasible {
+                    events.push(NewEvent::new(
+                        "task.infeasible",
+                        json!({
+                            "swarmId": swarm_id,
+                            "taskId": task_id,
+                            "reason": "missing_required_capabilities",
+                            "missingCapabilities": required_caps
+                                .iter()
+                                .filter(|needed| {
+                                    !all_capabilities.iter().any(|caps| {
+                                        caps.iter().any(|c| c == *needed || c == "*")
+                                    })
+                                })
+                                .cloned()
+                                .collect::<Vec<String>>(),
+                            "requiredCapabilities": required_caps,
+                        }),
+                    ));
+                }
             }
             continue;
         };
@@ -2432,7 +2596,8 @@ fn schedule_swarm_impl(
         let expires_at_ms = now_ms + DEFAULT_LEASE_TTL_MS;
         tx.execute(
             "INSERT INTO task_leases(lease_id,task_id,swarm_id,member_id,attempt,fencing_token,\
-             expires_at_ms,status,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8)",
+             expires_at_ms,status,created_at_ms,last_progress_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?8)",
             params![
                 lease_id,
                 task_id,
@@ -2747,6 +2912,13 @@ fn task_progress(
         other => return Err(invalid(format!("unknown progress stage {other:?}"))),
     };
     let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    // Stage progress proves activity; heartbeat/renew alone never resets the stall clock.
+    tx.execute(
+        "UPDATE task_leases SET last_progress_at_ms=?1, stalled_notified_at_ms=NULL, \
+         stalled_escalated_at_ms=NULL WHERE lease_id=?2",
+        params![now_ms, lease.lease_id],
+    )
+    .map_err(tx_err)?;
     let status = match stage {
         "started" => "in_progress",
         "blocked" => "blocked",
@@ -6761,6 +6933,30 @@ fn record_cost(
             "cost {amount} would exceed unreserved parent budget (spent {spent}, reserved {reserved}, budget {budget})"
         )));
     }
+    let task_id = opt_str(object, "taskId");
+    let mut task_budget_state: Option<(String, f64, f64)> = None;
+    if let Some(task_id) = task_id {
+        let row: Option<(String, f64, f64)> = tx
+            .query_row(
+                "SELECT swarm_id,budget_cny,spent_cny FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((task_swarm, task_budget, task_spent)) = row else {
+            return Err(not_found("task not found"));
+        };
+        if task_swarm != swarm_id {
+            return Err(conflict("task does not belong to this swarm"));
+        }
+        if task_budget > 0.0 && task_spent + amount > task_budget + 1e-9 {
+            return Err(conflict(format!(
+                "cost {amount} would exceed task budget {task_budget} (spent {task_spent})"
+            )));
+        }
+        task_budget_state = Some((task_id.to_string(), task_budget, task_spent + amount));
+    }
     let member_id = opt_str(object, "memberId");
     if let Some(member_id) = member_id {
         let row: Option<(f64, f64)> = tx
@@ -6790,6 +6986,62 @@ fn record_cost(
         params![amount, now_ms, swarm_id],
     )
     .map_err(tx_err)?;
+    let mut task_paused_by_budget = false;
+    if let Some((task_id, _, new_task_spent)) = &task_budget_state {
+        tx.execute(
+            "UPDATE tasks SET spent_cny=spent_cny+?1, updated_at_ms=?2 WHERE id=?3",
+            params![amount, now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        let task_status: String = tx
+            .query_row(
+                "SELECT status FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let (task_budget, _) = {
+            let (_, b, s) = task_budget_state.as_ref().unwrap();
+            (*b, *s)
+        };
+        if task_budget > 0.0
+            && *new_task_spent >= task_budget - 1e-9
+            && matches!(
+                task_status.as_str(),
+                "assigned" | "in_progress" | "blocked" | "review"
+            )
+        {
+            let holder: Option<String> = tx
+                .query_row(
+                    "SELECT member_id FROM task_leases WHERE task_id=?1 AND status='active'",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            tx.execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 \
+                 WHERE task_id=?2 AND status='active'",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE tasks SET status='paused', assignee_member_id=NULL, lease_id=NULL, \
+                 updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            if let Some(holder) = holder {
+                tx.execute(
+                    "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
+                     WHERE id=?2 AND status='busy'",
+                    params![now_ms, holder],
+                )
+                .map_err(tx_err)?;
+            }
+            task_paused_by_budget = true;
+        }
+    }
     tx.execute(
         "INSERT INTO resource_usage(swarm_id,member_id,task_id,kind,amount,unit,at_ms) \
          VALUES(?1,?2,?3,?4,?5,'CNY',?6)",
@@ -6827,6 +7079,20 @@ fn record_cost(
             json!({ "swarmId": swarm_id, "spentCny": new_spent, "budgetCny": budget }),
         ));
     }
+    if let Some((task_id, task_budget, new_task_spent)) = &task_budget_state {
+        if *task_budget > 0.0 && *new_task_spent >= task_budget - 1e-9 {
+            events.push(NewEvent::new(
+                "task.budget_exhausted",
+                json!({
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "spentCny": new_task_spent,
+                    "budgetCny": task_budget,
+                    "paused": task_paused_by_budget,
+                }),
+            ));
+        }
+    }
     Ok((
         json!({
             "swarmId": swarm_id,
@@ -6834,6 +7100,9 @@ fn record_cost(
             "spentCny": new_spent,
             "budgetCny": budget,
             "remainingCny": remaining,
+            "taskId": task_id,
+            "taskBudgetCny": task_budget_state.as_ref().map(|(_, b, _)| *b),
+            "taskSpentCny": task_budget_state.as_ref().map(|(_, _, s)| *s),
         }),
         events,
     ))
@@ -7324,6 +7593,22 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         )
         .optional()
         .map_err(internal)?;
+    let tasks = list_rows(
+        conn,
+        "SELECT id,budget_cny,spent_cny,status FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms, id",
+        &[&swarm_id],
+        |r| {
+            let budget = r.get::<_, f64>(1)?;
+            let spent = r.get::<_, f64>(2)?;
+            Ok(json!({
+                "taskId": r.get::<_, String>(0)?,
+                "budgetCny": budget,
+                "spentCny": spent,
+                "remainingCny": if budget > 0.0 { (budget - spent).max(0.0) } else { -1.0 },
+                "status": r.get::<_, String>(3)?,
+            }))
+        },
+    )?;
     Ok(json!({
         "swarmId": swarm_id,
         "budgetCny": budget,
@@ -7334,6 +7619,7 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         "descendantSpentCny": descendant_spent,
         "delegatedBudgetCny": allocated,
         "members": members,
+        "tasks": tasks,
     }))
 }
 
@@ -7829,7 +8115,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         conn,
         "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
          acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
-         created_at_ms,updated_at_ms FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+         created_at_ms,updated_at_ms,budget_cny,spent_cny FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
         &[&swarm_id],
         |r| {
             Ok(json!({
@@ -7851,6 +8137,8 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "leaseId": r.get::<_, Option<String>>(15)?,
                 "createdAtMs": r.get::<_, i64>(16)?,
                 "updatedAtMs": r.get::<_, i64>(17)?,
+                "budgetCny": r.get::<_, f64>(18)?,
+                "spentCny": r.get::<_, f64>(19)?,
             }))
         },
     )?;
@@ -7864,7 +8152,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,swarm_id,title,description,status,risk,priority,assignee_member_id,attempt,\
              max_attempts,acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,\
-             reviewed_by,lease_id,created_at_ms,updated_at_ms FROM tasks WHERE id=?1",
+             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny FROM tasks WHERE id=?1",
             params![task_id],
             |r| {
                 Ok(json!({
@@ -7887,6 +8175,8 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "leaseId": r.get::<_, Option<String>>(16)?,
                     "createdAtMs": r.get::<_, i64>(17)?,
                     "updatedAtMs": r.get::<_, i64>(18)?,
+                    "budgetCny": r.get::<_, f64>(19)?,
+                    "spentCny": r.get::<_, f64>(20)?,
                 }))
             },
         )
@@ -7937,7 +8227,8 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     )?;
     let leases = list_rows(
         conn,
-        "SELECT lease_id,member_id,attempt,fencing_token,expires_at_ms,status,created_at_ms,ended_at_ms \
+        "SELECT lease_id,member_id,attempt,fencing_token,expires_at_ms,status,created_at_ms,ended_at_ms,\
+         last_progress_at_ms,stalled_notified_at_ms,stalled_escalated_at_ms \
          FROM task_leases WHERE task_id=?1 ORDER BY created_at_ms",
         &[&task_id],
         |r| {
@@ -7950,6 +8241,9 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "status": r.get::<_, String>(5)?,
                 "createdAtMs": r.get::<_, i64>(6)?,
                 "endedAtMs": r.get::<_, Option<i64>>(7)?,
+                "lastProgressAtMs": r.get::<_, Option<i64>>(8)?,
+                "stalledNotifiedAtMs": r.get::<_, Option<i64>>(9)?,
+                "stalledEscalatedAtMs": r.get::<_, Option<i64>>(10)?,
             }))
         },
     )?;
@@ -8414,6 +8708,128 @@ pub(crate) fn sweep_expired_delegations(
                 "pausedSwarmIds": paused,
             }),
         ));
+    }
+    Ok(())
+}
+
+/// Detects leases whose heartbeat may still be alive but which have produced no stage
+/// progress for the configured stall window. Detection only emits audited events; it never
+/// fabricates progress and the first notification escalates after a second stall window.
+pub(crate) fn sweep_stalled_tasks(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let timeout_ms: i64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='stall_timeout_ms'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(600_000)
+        .max(1);
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    )> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT l.lease_id,l.task_id,l.swarm_id,l.member_id,l.attempt,l.created_at_ms,\
+                 l.last_progress_at_ms,l.stalled_notified_at_ms,l.stalled_escalated_at_ms \
+                 FROM task_leases l JOIN swarms s ON s.id=l.swarm_id \
+                 WHERE l.status='active' AND s.state IN ('running','created')",
+            )
+            .map_err(internal)?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        mapped
+    };
+    for (
+        lease_id,
+        task_id,
+        swarm_id,
+        member_id,
+        attempt,
+        created_at_ms,
+        last_progress_at_ms,
+        stalled_notified_at_ms,
+        stalled_escalated_at_ms,
+    ) in rows
+    {
+        let base = last_progress_at_ms.unwrap_or(created_at_ms);
+        let stalled_for_ms = now_ms - base;
+        if stalled_for_ms < timeout_ms {
+            continue;
+        }
+        if stalled_notified_at_ms.is_none() {
+            tx.execute(
+                "UPDATE task_leases SET stalled_notified_at_ms=?1 WHERE lease_id=?2",
+                params![now_ms, lease_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "task.stalled",
+                json!({
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "memberId": member_id,
+                    "leaseId": lease_id,
+                    "attempt": attempt,
+                    "stalledForMs": stalled_for_ms,
+                    "timeoutMs": timeout_ms,
+                    "escalated": false,
+                    "note": "heartbeat/lease alone is not progress; no fabricated progress recorded",
+                }),
+            ));
+        } else if stalled_escalated_at_ms.is_none() {
+            let since_notified = now_ms - stalled_notified_at_ms.unwrap_or(now_ms);
+            if since_notified >= timeout_ms {
+                tx.execute(
+                    "UPDATE task_leases SET stalled_escalated_at_ms=?1 WHERE lease_id=?2",
+                    params![now_ms, lease_id],
+                )
+                .map_err(tx_err)?;
+                events.push(NewEvent::new(
+                    "task.stalled_escalated",
+                    json!({
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "memberId": member_id,
+                        "leaseId": lease_id,
+                        "attempt": attempt,
+                        "stalledForMs": stalled_for_ms,
+                        "timeoutMs": timeout_ms,
+                        "escalated": true,
+                        "suggestedActions": ["request_status", "reassign", "task.takeover", "pause"],
+                        "note": "stalled despite an active lease; Coordinator/user intervention requested",
+                    }),
+                ));
+            }
+        }
     }
     Ok(())
 }

@@ -1451,6 +1451,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `riskPolicy.requireApprovalKinds` | `[]` | Action kinds that always require explicit approval regardless of declared risk/autonomy |
 | `globalMaxConcurrency` | 0 | Runtime-wide cap on active task leases across all Swarms (≤ 10000); 0 means unlimited. Global slots are filled by the fair-share maintenance scheduler (least-active Swarm first, then lower spend/older creation); queued tasks emit `task.dispatch_waiting` with the limiting reason |
 | `maxRecursionDepth` | 3 | Hard cap on Swarm-of-Swarms delegation depth (0..=16). A child at depth `parent + 1` beyond the cap is rejected regardless of template or Coordinator request |
+| `stallTimeoutMs` | 600000 | Lease progress-stall window (10..=86400000 ms). An active lease with renewals/heartbeats but no stage progress emits `task.stalled`, then `task.stalled_escalated` after a second window; real `task.progress` resets the clock and never treats heartbeat as progress |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
@@ -1501,7 +1502,7 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `delegation.decide`,
 `member.add|setStatus|heartbeat|grant|revoke`,
-`task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
@@ -1637,6 +1638,23 @@ roles, retry preference, or tighten independent-review requirements—never add 
 permission grants, budget/concurrency limits or weaken review. Optimizations create a new version
 (`profile.version_created`) with metrics/diff/rollback, or only a pending suggestion
 (`profile.suggestion_pending`) while pinned.
+
+**Task hard budgets, infeasibility and stalls.** `task.create` accepts `budgetCny` (0 means no
+task-specific cap); `cost.record {swarmId,taskId,memberId?,amountCny}` enforces Swarm, member and
+task hard caps together in one CNY transaction, writing one `resource_usage` row. Crossing the task
+cap is rejected with `CONFLICT` even when the team budget remains; reaching it pauses the task,
+revokes its active lease (fencing out the old worker), frees the member and emits
+`task.budget_exhausted`. `task.setBudget {taskId,budgetCny,reason?,changedBy?}` cannot lower below
+spent; raising above spent resumes a budget-paused task into normal dispatch with a new attempt/
+fencing token and emits `task.budget_changed`; `budget.status` lists per-task budget/spent/remaining.
+When dispatch finds no member holding required capabilities, the task stays `ready` and emits
+`task.dispatch_waiting` (`reason: "missing_required_capabilities"`, `infeasible: true`,
+`missingCapabilities`, hint) plus `task.infeasible`; Runtime never widens grants implicitly.
+Leases also track `lastProgressAtMs`; maintenance checks active leases against
+`swarm.stallTimeoutMs` and emits `task.stalled` then `task.stalled_escalated` (with suggested
+`request_status`/`reassign`/`task.takeover`/`pause`) when only heartbeats/renewals occur. Real
+`task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
+progress.
 
 **Audit queries and export.** `audit.query` and `audit.export` read the append-only event log
 with stable `seq`/`eventId`, timestamp, kind, actor and payload (`count`/`nextCursor` included).

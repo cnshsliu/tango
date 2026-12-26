@@ -877,7 +877,7 @@ autonomy/budget/acceptance required, permission fields stripped unless granted a
 validation and audit path,
 versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
-kinds, CNY hard budgets, versioned handoff packages, isolated Git
+kinds, CNY hard budgets at Swarm/member/task level (task caps pause/fence exhausted work and resume after adjustment), capability-infeasible and heartbeat-live stall detection/escalation, versioned handoff packages, isolated Git
 worktrees per task and serial integration into the Swarm branch with conflict rework; completed
 branches are auto-integrated by the maintenance thread and dependent tasks branch from the
 integration branch. Set

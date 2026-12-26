@@ -31,6 +31,7 @@ pub struct SwarmConfig {
     /// Runtime-wide cap on active task leases across all Swarms; 0 means unlimited.
     pub global_max_concurrency: u64,
     pub max_recursion_depth: i64,
+    pub stall_timeout_ms: i64,
 }
 
 impl Default for SwarmConfig {
@@ -49,6 +50,7 @@ impl Default for SwarmConfig {
             risk_policy: RiskPolicy::default(),
             global_max_concurrency: 0,
             max_recursion_depth: 3,
+            stall_timeout_ms: 600_000,
         }
     }
 }
@@ -104,6 +106,11 @@ impl SwarmConfig {
                 "maxRecursionDepth must be in 0..=16".into(),
             ));
         }
+        if !(10..=86_400_000).contains(&self.stall_timeout_ms) {
+            return Err(ConfigError::Invalid(
+                "stallTimeoutMs must be in 10..=86400000".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -153,6 +160,7 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
             "riskPolicy" => cfg.risk_policy = parse_field::<RiskPolicy>(key, value)?,
             "globalMaxConcurrency" => cfg.global_max_concurrency = parse_field::<u64>(key, value)?,
             "maxRecursionDepth" => cfg.max_recursion_depth = parse_field::<i64>(key, value)?,
+            "stallTimeoutMs" => cfg.stall_timeout_ms = parse_field::<i64>(key, value)?,
             unknown => {
                 return Err(ConfigError::Invalid(format!(
                     "config.json: unknown key \"swarm.{unknown}\""
