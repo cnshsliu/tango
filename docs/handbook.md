@@ -882,7 +882,9 @@ new deliverables/rework so stale test results cannot certify a newer artifact, c
 all branchful tasks' latest integration being merged and independent (non-attempting) evaluators,
 fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
-kinds, CNY hard budgets at Swarm/member/task level (task caps pause/fence exhausted work and resume after adjustment), capability-infeasible and heartbeat-live stall detection/escalation, user-only attempt-cap
+kinds, CNY hard budgets at Swarm/member/task level (task caps pause/fence exhausted work and resume after adjustment), capability-infeasible and heartbeat-live stall detection/escalation, cooperative pause requests
+with persisted grace deadlines/safe-point acknowledgement/cancel/timeout revocation and no
+double-writer lease transfer, user-only attempt-cap
 adjustments that preserve history (`task.setMaxAttempts`/`swarm.setMaxAttempts`), structured
 immutable versioned handoff snapshots with recipient/latest-version acknowledgement gating
 takeover lease transfer, isolated Git

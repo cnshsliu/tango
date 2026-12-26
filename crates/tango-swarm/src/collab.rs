@@ -102,6 +102,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.release"
             | "task.takeover"
             | "lease.renew"
+            | "lease.pauseAck"
             | "member.heartbeat"
             | "deliverable.add"
             | "acceptance.evaluate"
@@ -455,6 +456,7 @@ pub fn handle(
         "task.release" => release_task(tx, params, now_ms),
         "task.takeover" => takeover_task(tx, params, now_ms),
         "lease.renew" => renew_lease(tx, params, now_ms),
+        "lease.pauseAck" => pause_ack(tx, params, now_ms),
         "member.heartbeat" => heartbeat(tx, params, now_ms),
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms),
@@ -2479,6 +2481,12 @@ fn agent_call(
             ensure_lease_owner(tx, lease_id, member_id)?;
             fail_task(tx, &Value::Object(p), now_ms)?
         }
+        "pause_ack" => {
+            let p = copy(&["leaseId", "fencingToken", "note"]);
+            let lease_id = req_str(&p, "leaseId")?;
+            ensure_lease_owner(tx, lease_id, member_id)?;
+            pause_ack(tx, &Value::Object(p), now_ms)?
+        }
         "acceptance_evaluate" => {
             let mut p = copy(&["criterionId", "status", "evidence"]);
             p.insert("swarmId".into(), json!(swarm_id));
@@ -3100,7 +3108,7 @@ fn validate_lease(
             |r| r.get(0),
         )
         .map_err(internal)?;
-    if matches!(swarm.as_str(), "paused" | "pause_requested" | "cancelled") {
+    if matches!(swarm.as_str(), "paused" | "cancelled") {
         return Err(conflict(format!("swarm is {swarm}")));
     }
     if row.assignee.as_deref() != Some(row.member_id.as_str()) {
@@ -3972,6 +3980,64 @@ fn pause_swarm(
     if !matches!(state.as_str(), "running" | "created" | "pause_requested") {
         return Err(conflict(format!("cannot pause swarm in state {state}")));
     }
+    let grace_ms = opt_i64(object, "graceMs", 0)?;
+    if !(0..=86_400_000).contains(&grace_ms) {
+        return Err(invalid("graceMs must be in 0..=86400000"));
+    }
+    if grace_ms > 0 {
+        let deadline_at_ms = now_ms + grace_ms;
+        let mut ids = vec![swarm_id.to_string()];
+        ids.extend(descendant_swarm_ids(tx, swarm_id)?);
+        let mut events = Vec::new();
+        let mut cascaded = Vec::new();
+        for id in &ids {
+            let current_state: String = tx
+                .query_row(
+                    "SELECT state FROM swarms WHERE id=?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if !matches!(
+                current_state.as_str(),
+                "running" | "created" | "pause_requested"
+            ) {
+                continue;
+            }
+            tx.execute(
+                "UPDATE swarms SET state='pause_requested', \
+                 pause_requested_at_ms=COALESCE(pause_requested_at_ms,?1), \
+                 pause_deadline_at_ms=?2, updated_at_ms=?1 WHERE id=?3",
+                params![now_ms, deadline_at_ms, id],
+            )
+            .map_err(tx_err)?;
+            if id != swarm_id {
+                cascaded.push(id.clone());
+            }
+            events.push(NewEvent::new(
+                "swarm.pause_requested",
+                json!({
+                    "swarmId": id,
+                    "revokedLeases": 0,
+                    "cooperative": true,
+                    "graceMs": grace_ms,
+                    "deadlineAtMs": deadline_at_ms,
+                    "cascadedFrom": if id == swarm_id { Value::Null } else { json!(swarm_id) },
+                }),
+            ));
+        }
+        return Ok((
+            json!({
+                "swarmId": swarm_id,
+                "state": "pause_requested",
+                "revokedLeases": 0,
+                "graceMs": grace_ms,
+                "deadlineAtMs": deadline_at_ms,
+                "cascadedSwarmIds": cascaded,
+            }),
+            events,
+        ));
+    }
     let revisions: i64 = tx
         .execute(
             "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'",
@@ -4072,6 +4138,74 @@ fn resume_swarm(
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
     let (state, ..) = swarm_state(tx, swarm_id)?;
+    if state == "pause_requested" {
+        // Cancel a cooperative pause request; existing leases stay valid because the old worker
+        // was never told the swarm reached `paused`.
+        let mut resumed = vec![swarm_id.to_string()];
+        for child_id in descendant_swarm_ids(tx, swarm_id)? {
+            let row: (String, Option<i64>) = tx
+                .query_row(
+                    "SELECT state,pause_requested_at_ms FROM swarms WHERE id=?1",
+                    params![child_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(internal)?;
+            if row.0 == "pause_requested"
+                || (row.0 == "paused" && row.1.is_some())
+            {
+                resumed.push(child_id);
+            }
+        }
+        for resumed_id in &resumed {
+            tx.execute(
+                "UPDATE swarms SET state='running', pause_requested_at_ms=NULL, \
+                 pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, resumed_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
+                 WHERE swarm_id=?2 AND status='paused'",
+                params![now_ms, resumed_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE tasks SET status='pending', updated_at_ms=?1 \
+                 WHERE swarm_id=?2 AND status='paused'",
+                params![now_ms, resumed_id],
+            )
+            .map_err(tx_err)?;
+        }
+        let mut events = Vec::new();
+        for resumed_id in &resumed {
+            if resumed_id == swarm_id {
+                events.push(NewEvent::new(
+                    "swarm.pause_cancelled",
+                    json!({ "swarmId": resumed_id, "cancelledAtMs": now_ms }),
+                ));
+            }
+            events.push(NewEvent::new(
+                "swarm.resumed",
+                json!({
+                    "swarmId": resumed_id,
+                    "cascadedFrom": if resumed_id == swarm_id { Value::Null } else { json!(swarm_id) },
+                    "cancelledPauseRequest": true,
+                }),
+            ));
+        }
+        for resumed_id in &resumed {
+            schedule_swarm(tx, resumed_id, now_ms, &mut events)?;
+        }
+        return Ok((
+            json!({
+                "swarmId": swarm_id,
+                "state": "running",
+                "cancelledPauseRequest": true,
+                "cascadedSwarmIds": resumed.iter().skip(1).collect::<Vec<_>>(),
+            }),
+            events,
+        ));
+    }
     if state != "paused" {
         return Err(conflict(format!("swarm is {state}, not paused")));
     }
@@ -4091,7 +4225,8 @@ fn resume_swarm(
     }
     for resumed_id in &resumed {
         tx.execute(
-            "UPDATE swarms SET state='running', updated_at_ms=?1 WHERE id=?2",
+            "UPDATE swarms SET state='running', pause_requested_at_ms=NULL, \
+             pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2",
             params![now_ms, resumed_id],
         )
         .map_err(tx_err)?;
@@ -4123,6 +4258,152 @@ fn resume_swarm(
             "swarmId": swarm_id,
             "state": "running",
             "cascadedSwarmIds": resumed.iter().skip(1).collect::<Vec<_>>(),
+        }),
+        events,
+    ))
+}
+
+fn finalize_cooperative_pause(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    timed_out: bool,
+    events: &mut Vec<NewEvent>,
+) -> Result<i64, RpcError> {
+    let revoked = if timed_out {
+        tx.execute(
+            "UPDATE task_leases SET status='revoked', ended_at_ms=?1 \
+             WHERE swarm_id=?2 AND status='active'",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)? as i64
+    } else {
+        0
+    };
+    tx.execute(
+        "UPDATE tasks SET status='paused', lease_id=NULL, assignee_member_id=NULL, updated_at_ms=?1 \
+         WHERE swarm_id=?2 AND status IN ('assigned','in_progress','review','blocked','ready','rework')",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='paused', updated_at_ms=?1 \
+         WHERE swarm_id=?2 AND status='busy'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarms SET state='paused', updated_at_ms=?1 \
+         WHERE id=?2 AND state='pause_requested'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    if timed_out {
+        events.push(NewEvent::new(
+            "swarm.pause_timeout",
+            json!({
+                "swarmId": swarm_id,
+                "revokedLeases": revoked,
+                "timedOutAtMs": now_ms,
+                "policy": "grace window elapsed; active leases revoked before marking paused",
+            }),
+        ));
+    }
+    events.push(NewEvent::new(
+        "swarm.paused",
+        json!({
+            "swarmId": swarm_id,
+            "revokedLeases": revoked,
+            "cooperative": true,
+            "timedOut": timed_out,
+            "allAcknowledged": !timed_out,
+        }),
+    ));
+    Ok(revoked)
+}
+
+fn pause_ack(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let token = object
+        .get("fencingToken")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let swarm_state_name: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![lease.swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if swarm_state_name != "pause_requested" {
+        return Err(conflict(format!(
+            "swarm is {swarm_state_name}, not pause_requested"
+        )));
+    }
+    let note = opt_str(object, "note").unwrap_or("");
+    end_lease(tx, &lease.lease_id, "released", now_ms)?;
+    tx.execute(
+        "UPDATE tasks SET status='paused', lease_id=NULL, assignee_member_id=NULL, \
+         updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.task_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='paused', updated_at_ms=?1 \
+         WHERE id=?2 AND swarm_id=?3 AND status='busy'",
+        params![now_ms, lease.member_id, lease.swarm_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![
+        NewEvent::new(
+            "lease.pause_acknowledged",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "memberId": lease.member_id,
+                "leaseId": lease.lease_id,
+                "attempt": lease.attempt,
+                "note": note,
+                "acknowledgedAtMs": now_ms,
+            }),
+        ),
+        NewEvent::new(
+            "task.paused",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "memberId": lease.member_id,
+                "reason": "pause_requested_ack",
+                "workspaceRetained": true,
+            }),
+        ),
+    ];
+    let remaining_active: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![lease.swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut swarm_state_value = "pause_requested".to_string();
+    if remaining_active == 0 {
+        finalize_cooperative_pause(tx, &lease.swarm_id, now_ms, false, &mut events)?;
+        swarm_state_value = "paused".to_string();
+    }
+    Ok((
+        json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "leaseId": lease.lease_id,
+            "acknowledged": true,
+            "swarmState": swarm_state_value,
+            "remainingActiveLeases": remaining_active,
         }),
         events,
     ))
@@ -9933,6 +10214,44 @@ pub(crate) fn sweep_stalled_tasks(
                     }),
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// Finalizes cooperative pause requests: all leases acknowledged/released => safe paused;
+/// otherwise the grace deadline forces revocation before marking the Swarm paused.
+pub(crate) fn sweep_pending_pauses(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let pending: Vec<(String, Option<i64>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id,pause_deadline_at_ms FROM swarms WHERE state='pause_requested' \
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for (swarm_id, deadline) in pending {
+        let active_leases: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if active_leases == 0 {
+            finalize_cooperative_pause(tx, &swarm_id, now_ms, false, events)?;
+        } else if deadline.map(|d| now_ms >= d).unwrap_or(true) {
+            finalize_cooperative_pause(tx, &swarm_id, now_ms, true, events)?;
         }
     }
     Ok(())

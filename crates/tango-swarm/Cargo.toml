@@ -196,6 +196,10 @@ path = "tests/support/handoff_gate.rs"
 name = "archive_degradation"
 path = "tests/support/archive_degradation.rs"
 
+[[test]]
+name = "cooperative_pause"
+path = "tests/support/cooperative_pause.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
