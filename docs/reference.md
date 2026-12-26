@@ -1081,7 +1081,9 @@ not cached keeps the `stop_task` registry path. A `task` worker has no stop comm
 comes back still running with the note, shown as an informational line (row and badge stay
 running), never as a success; a row already finished answers 无需操作. The
 Center's keys: `d` toggles all directories (history defaults to the session cwd; running always
-shows), `f` cycles all/running/failed, ↑↓ or the wheel pick a row, `enter`/`l` open its log
+shows), `f` cycles all/running/failed, ↑↓ (or a click) pick a row — ↑↓ keeps the selected row in
+the window, the wheel scrolls the list window alone, and moving the mouse over rows changes
+nothing —, `enter`/`l` open its log
 tail, `c` switches to the row's session (`/resume <id>`; `/back` returns; refused with a notice
 while a turn runs, so it cannot tear down the running round), `s` stops a running row,
 `r` marks an unread row read, `w` opens the row's worktree in the file manager, `esc`/`q` close,

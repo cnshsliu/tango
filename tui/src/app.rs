@@ -4062,6 +4062,11 @@ pub struct App {
     background_manage: bool,
     /// keyboard-selected row in the Background Center
     background_sel: usize,
+    /// first panel line the Background Center draws (the wheel scrolls this window alone;
+    /// keyboard navigation keeps the selected row in it)
+    background_scroll: usize,
+    /// panel lines the Background Center drew last time (the wheel's page bound)
+    background_page: usize,
     /// clickable row buttons of the Background Center, rebuilt every draw
     background_buttons: Vec<(Rect, BgAction)>,
     /// clickable item rows of the Background Center (rect → visible item index)
@@ -4414,6 +4419,8 @@ impl App {
             background_items: BTreeMap::new(),
             background_manage: false,
             background_sel: 0,
+            background_scroll: 0,
+            background_page: 0,
             background_buttons: Vec::new(),
             background_rows: Vec::new(),
             background_running_area: Rect::default(),
@@ -5871,6 +5878,7 @@ impl App {
 
     fn close_background_center(&mut self) {
         self.background_manage = false;
+        self.background_scroll = 0;
         self.background_buttons.clear();
         self.background_rows.clear();
     }
@@ -6135,6 +6143,42 @@ impl App {
                 BgPanelRow::Section(_) => None,
             })
             .collect()
+    }
+
+    /// The panel line (section headers included) of the selected item, if any.
+    fn background_selected_line(&self) -> Option<usize> {
+        let uids = self.background_visible_uids();
+        let sel = self.background_sel.min(uids.len().saturating_sub(1));
+        let want = uids.get(sel)?;
+        let mut item_i = 0usize;
+        for (ri, row) in self.background_panel_rows().iter().enumerate() {
+            if let BgPanelRow::Item(uid) = row {
+                if item_i == sel && uid == want {
+                    return Some(ri);
+                }
+                item_i += 1;
+            }
+        }
+        None
+    }
+
+    /// Scroll the window just enough to bring the selected row into view — used after
+    /// keyboard navigation. The wheel scrolls the window alone and leaves the selection.
+    fn background_scroll_to_sel(&mut self) {
+        let Some(line) = self.background_selected_line() else {
+            return;
+        };
+        let total = self.background_panel_rows().len();
+        let page = self.background_page.max(1);
+        let max_start = total.saturating_sub(page);
+        let start = self.background_scroll.min(max_start);
+        self.background_scroll = if line < start {
+            line
+        } else if line >= start + page {
+            (line + 1 - page).min(max_start)
+        } else {
+            start
+        };
     }
 
     /// Keep the keyboard/wheel selection inside the visible list. Shared by every
@@ -6457,6 +6501,7 @@ impl App {
                 if selected.as_deref() == Some(uid.as_str()) {
                     // the ❯ sat on the row that just moved (新的完成 → 历史): follow it
                     self.background_keep_selection(Some(uid.clone()));
+                    self.background_scroll_to_sel();
                 } else {
                     self.background_normalize_sel();
                 }
@@ -6490,14 +6535,19 @@ impl App {
         let sel = self.background_sel.min(n.saturating_sub(1));
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => self.close_background_center(),
-            KeyCode::Up | KeyCode::Char('k') => self.background_sel = sel.saturating_sub(1),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.background_sel = sel.saturating_sub(1);
+                self.background_scroll_to_sel();
+            }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.background_sel = (sel + 1).min(n.saturating_sub(1))
+                self.background_sel = (sel + 1).min(n.saturating_sub(1));
+                self.background_scroll_to_sel();
             }
             KeyCode::Char(c @ '1'..='9') => {
                 let i = c as usize - '1' as usize;
                 if i < n {
                     self.background_sel = i;
+                    self.background_scroll_to_sel();
                 }
             }
             KeyCode::Enter | KeyCode::Char('l') if n > 0 => {
@@ -6527,10 +6577,12 @@ impl App {
             KeyCode::Char('f') => {
                 self.background_filter = self.background_filter.next();
                 self.background_sel = 0;
+                self.background_scroll = 0;
             }
             KeyCode::Char('d') => {
                 self.background_all_dirs = !self.background_all_dirs;
                 self.background_sel = 0;
+                self.background_scroll = 0;
                 // the panel is already open: this refresh only widens the cache
                 self.request_background_list(serve, false);
             }
@@ -13330,29 +13382,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         _ => {}
                     }
                 } else if self.background_manage {
-                    // the wheel moves the Background Center selection, never the chat
-                    let n = self.background_visible_uids().len();
+                    // the wheel scrolls the Background Center window, never the chat and
+                    // never the selection (moving the mouse over rows changes nothing;
+                    // only a click or ↑↓ picks a row)
+                    let total = self.background_panel_rows().len();
+                    let max_start = total.saturating_sub(self.background_page.max(1));
                     match m.kind {
-                        MouseEventKind::Moved => {
-                            let pos = Position::new(m.column, m.row);
-                            if let Some(i) = self
-                                .background_rows
-                                .iter()
-                                .find(|(r, _)| r.contains(pos))
-                                .map(|(_, i)| *i)
-                            {
-                                self.background_sel = i;
-                            }
-                        }
                         MouseEventKind::ScrollUp => {
-                            // clamp against the live list first: a stale stored index (the
-                            // selected row just left the filter) must not sit above it
-                            self.background_normalize_sel();
-                            self.background_sel = self.background_sel.saturating_sub(3)
+                            self.background_scroll =
+                                self.background_scroll.min(max_start).saturating_sub(3);
                         }
                         MouseEventKind::ScrollDown => {
-                            self.background_sel =
-                                (self.background_sel + 3).min(n.saturating_sub(1))
+                            self.background_scroll =
+                                (self.background_scroll + 3).min(max_start);
                         }
                         _ => {}
                     }
@@ -19915,6 +19957,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.background_manage = true;
                                 self.viewer = None;
                                 self.background_sel = 0;
+                                self.background_scroll = 0;
                             }
                         }
                         (Pending::BackgroundShow, true) => {
@@ -23035,29 +23078,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             } else {
                 let uids = self.background_visible_uids();
                 let sel = self.background_sel.min(uids.len().saturating_sub(1));
-                // keep the selected item in the window (no stored offset)
-                let selected_line = {
-                    let mut item_i = 0usize;
-                    let mut line = 0usize;
-                    for (ri, row) in rows.iter().enumerate() {
-                        if let BgPanelRow::Item(uid) = row {
-                            if item_i == sel && uids.get(sel) == Some(uid) {
-                                line = ri;
-                                break;
-                            }
-                            item_i += 1;
-                        }
-                    }
-                    line
-                };
                 let keep = inner.height.max(1) as usize;
-                let start = if rows.len() <= keep {
-                    0
-                } else {
-                    selected_line
-                        .saturating_sub(keep - 1)
-                        .min(rows.len().saturating_sub(keep))
-                };
+                self.background_page = keep;
+                // the stored window offset is the wheel's: clamp it to the rows on hand,
+                // never snap it back to the selection (which may be scrolled out of view)
+                let start = self.background_scroll.min(rows.len().saturating_sub(keep));
+                self.background_scroll = start;
                 let btn_style = self.theme.style(Tone::Button);
                 let stop_style = self.theme.style(Tone::Warning);
                 let mut item_i = 0usize;
@@ -38358,6 +38384,107 @@ mod tests {
             &mut serve,
         );
         assert_eq!(app.background_sel, 0);
+    }
+
+    /// The Background Center's history is navigated with the wheel and clicks only: the
+    /// wheel scrolls the window (never the selection, never the chat), a click picks a
+    /// row, and moving the mouse over rows changes nothing — rows sliding under a resting
+    /// pointer while wheeling can no longer steal the selection.
+    #[test]
+    fn bg_history_wheel_scrolls_the_window_and_hover_moves_nothing() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let items: Vec<Value> = (0..30)
+            .map(|i| {
+                bg_item(
+                    &format!("task:h{i:02}"),
+                    &format!("h{i:02}"),
+                    "bg",
+                    &format!("历史 {i:02}"),
+                    "/w",
+                    "done",
+                )
+            })
+            .collect();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"items": items, "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        let mut term = Terminal::new(TestBackend::new(100, 16)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let page = app.background_page;
+        assert!(
+            page >= 3 && page < 31,
+            "history is a window: page {page} of 31 lines"
+        );
+        assert_eq!(app.background_scroll, 0);
+        assert_eq!(app.background_sel, 0);
+
+        // hover over a visible row does nothing
+        let (rect, _) = app.background_rows[2];
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, rect.x + 2, rect.y);
+        assert_eq!(app.background_sel, 0, "hover never moves the selection");
+
+        // the wheel scrolls the window in place, leaving the selection and the chat alone
+        let chat_before = app.scroll_back;
+        mouse(&mut app, &mut serve, MouseEventKind::ScrollDown, 5, 5);
+        assert_eq!(app.background_scroll, 3, "three lines per notch");
+        assert_eq!(app.background_sel, 0, "the selection stays put");
+        assert_eq!(app.scroll_back, chat_before, "the chat behind does not scroll");
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(
+            app.background_rows[0].1, 2,
+            "the window moved down three lines (its first item drew at line 3)"
+        );
+
+        // scrolling to the bottom clamps at the last page and stays reachable
+        for _ in 0..20 {
+            mouse(&mut app, &mut serve, MouseEventKind::ScrollDown, 5, 5);
+        }
+        let max_start = 31usize.saturating_sub(page);
+        assert_eq!(app.background_scroll, max_start, "clamped at the bottom");
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen = term.backend().to_string();
+        assert!(
+            screen.contains("历史 29"),
+            "the newest-last row is reachable: {screen}"
+        );
+        // up stops at the top
+        for _ in 0..20 {
+            mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, 5, 5);
+        }
+        assert_eq!(app.background_scroll, 0);
+        term.draw(|f| app.draw(f)).unwrap();
+
+        // a click still picks the clicked row
+        let (rect, idx) = app.background_rows[1];
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        assert_eq!(app.background_sel, idx, "click picks the row");
+
+        // keyboard navigation brings the selected row back into the window
+        mouse(&mut app, &mut serve, MouseEventKind::ScrollDown, 5, 5);
+        mouse(&mut app, &mut serve, MouseEventKind::ScrollDown, 5, 5);
+        assert!(app.background_scroll > 0);
+        let before = app.background_scroll;
+        app.background_sel = 0;
+        app.key(KeyCode::Down.into(), &mut serve);
+        assert_eq!(app.background_sel, 1);
+        assert!(
+            app.background_scroll < before,
+            "↑↓ scrolls the window back to the selection"
+        );
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(
+            app.background_rows.iter().any(|(_, i)| *i == 1),
+            "the selected row is drawn again: {:?}",
+            app.background_rows
+        );
     }
 
     /// The unread badge speaks for the default panel: unread finished items outside

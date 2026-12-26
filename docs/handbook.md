@@ -359,7 +359,10 @@ animated spinner, their elapsed time and latest live stage (the TUI redraws on i
 while any background work runs, even when idle); clicking the strip opens the full Background
 Center, and it steps aside while the Center itself or another manager/question owns the box. The panel groups the work into Running, unread finished and
 History (running items always show; history defaults to this directory, `d` widens it to every
-directory, `f` filters by status). Unread finished is only for completions that ask for you — a
+directory, `f` filters by status). The wheel scrolls the list window three lines at a time and
+a click picks a row (↑↓ keeps the selected row in view); moving the mouse over rows changes
+nothing, so rows sliding under a resting pointer while wheeling cannot steal the selection.
+Unread finished is only for completions that ask for you — a
 failure, or a `notify` result you have not marked read yet; most work ends quietly in History.
 History is replayed on restart through the quiet startup refresh, so last session's finished and failed work is still there — never as running, and
 without a badge. Each row carries buttons: 日志 (the item's log tail), 会话 (switches to the
