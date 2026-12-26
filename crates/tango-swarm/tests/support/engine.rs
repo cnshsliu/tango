@@ -15,7 +15,19 @@ fn start(tag: &str) -> (TestRoot, SwarmRoot, RunningServer) {
 }
 
 pub fn stop(root: &SwarmRoot, srv: RunningServer) {
-    let c = tango_swarm::client::Client::connect_local(root).unwrap();
+    // The server reaps a just-closed connection asynchronously; retry briefly
+    // when max_connections=1 so shutdown does not race that cleanup.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let c = loop {
+        match tango_swarm::client::Client::connect_local(root) {
+            Ok(client) => break client,
+            Err(error) if Instant::now() < deadline => {
+                let _ = error;
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => panic!("connect for shutdown failed: {error:?}"),
+        }
+    };
     let _ = c.request("runtime.shutdown", serde_json::json!({}));
     srv.wait().unwrap();
 }

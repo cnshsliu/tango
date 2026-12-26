@@ -219,7 +219,13 @@ fn cooperative_pause_keeps_lease_until_ack_or_timeout_and_can_be_cancelled() {
     assert_eq!(requested["state"], "pause_requested");
     assert_eq!(requested["cascadedSwarmIds"], json!([child]));
     let child_state = c.request("swarm.get", json!({ "swarmId": child })).unwrap();
-    assert_eq!(child_state["swarm"]["state"], "pause_requested");
+    // A descendant with no active leases/writers may finish its cooperative pause
+    // before the parent's grace window is cancelled; both states must resume cleanly.
+    let child_now = child_state["swarm"]["state"].as_str().unwrap_or("");
+    assert!(
+        matches!(child_now, "pause_requested" | "paused"),
+        "unexpected cascaded child state: {child_state}"
+    );
     let renewed = c
         .request(
             "swarm.resume",
