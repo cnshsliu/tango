@@ -5,7 +5,7 @@
 ## 版本与环境
 
 - 分支 `tango/swarm-m0`。`183bc450` 为 Swarm 产品代码与跨机脚本版本，`3bc99630` 只更正 `tango-core` 测试等待条件，不改变运行时代码。迁移 015–018 依次为通用任务、记忆、远程节点、本地资源配额。
-- 两台 VM 使用同一份 `git archive`（`Cargo.toml Cargo.lock crates shared docs README.md scripts/swarm-ssh-e2e.py`），SHA-256 `4efeb99b8a7c5543fc5bccced28338e7b81c63a889b29cf5a49b03e484079726`。Linux 与 Windows 测的是 Swarm crate，不是所有客户端。
+- 两台 VM 的基线为同一份 `git archive`（`Cargo.toml Cargo.lock crates shared docs README.md scripts/swarm-ssh-e2e.py`），SHA-256 `4efeb99b8a7c5543fc5bccced28338e7b81c63a889b29cf5a49b03e484079726`。五模板复验时同步了 `bb6d1b35` 的 `crates/tango-swarm/tests/support/general_work.rs`，这是基线以来 Swarm crate 唯一变更的文件。两端文件与本地提交的 SHA-256 均为 `61b229322050f678b9b114c0247c4da247f0a6acb66b9c37ee36b4d4fbf4e653`。Linux 与 Windows 测的是 Swarm crate，不是所有客户端。
 - 本机日志在该 worktree 的 `target/`，不提交原始日志。按 `test result:` 行累加，失败、忽略和过滤分别核查；另查 `--show-output` 中沙箱条件跳过提示 `SKIPPING`。
 
 | 范围 | 结果 | 本地证据 |
