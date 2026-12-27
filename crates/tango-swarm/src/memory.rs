@@ -126,7 +126,7 @@ fn opt_f64(object: &Map<String, Value>, key: &str, default: f64) -> Result<f64, 
         None | Some(Value::Null) => Ok(default),
         Some(v) => {
             let n = v.as_f64().ok_or_else(|| invalid(format!("{key} must be a number")))?;
-            if n.is_finite() && n >= 0.0 && n <= 1.0 {
+            if n.is_finite() && (0.0..=1.0).contains(&n) {
                 Ok(n)
             } else {
                 Err(invalid(format!("{key} must be between 0 and 1")))
@@ -299,10 +299,13 @@ impl Scope {
             } else {
                 return Err(invalid("project layer requires projectDigest or swarmId"));
             }
-        } else if layer == "global" {
-            if swarm_id.is_some() || member_id.is_some() || task_id.is_some() || project_digest.is_some() {
-                return Err(invalid("global layer does not accept scope ids"));
-            }
+        } else if layer == "global"
+            && (swarm_id.is_some()
+                || member_id.is_some()
+                || task_id.is_some()
+                || project_digest.is_some())
+        {
+            return Err(invalid("global layer does not accept scope ids"));
         }
 
         let scope_key = scope_key(
@@ -1201,10 +1204,7 @@ fn context(tx: &Transaction<'_>, args: &Value) -> Result<(Value, Vec<NewEvent>),
     let rows = stmt
         .query_map(bind.as_slice(), |r| {
             let row = row_to_entry(r)?;
-            let evidence = match fetch_evidence(tx, &row.id) {
-                Ok(v) => v,
-                Err(_) => Vec::new(),
-            };
+            let evidence = fetch_evidence(tx, &row.id).unwrap_or_default();
             let mut obj = entry_json(&row, evidence, Vec::new(), Vec::new());
             if let Value::Object(map) = &mut obj {
                 map.insert("needsRevalidation".into(), json!(row.status == "stale"));
@@ -1300,8 +1300,8 @@ fn verify_entry(
     let new_confidence = row.confidence.max(0.75);
     if became_verified || new_confidence != row.confidence {
         tx.execute(
-            "UPDATE memory_entries SET status=?, confidence=?, updated_by=?, updated_at_ms=?, last_revalidated_at_ms=?, revalidation_count=revalidation_count+1 WHERE id=?",
-            params![new_status, new_confidence, updated_by, now, now, id],
+            "UPDATE memory_entries SET status=?, confidence=?, updated_by=?, updated_at_ms=? WHERE id=?",
+            params![new_status, new_confidence, updated_by, now, id],
         )
         .map_err(internal)?;
         row.status = new_status.clone();
@@ -1349,8 +1349,8 @@ fn confirm_entry(
     let new_status = "confirmed";
     let new_confidence = row.confidence.max(0.9);
     tx.execute(
-        "UPDATE memory_entries SET status=?, confidence=?, updated_by=?, updated_at_ms=?, last_revalidated_at_ms=?, revalidation_count=revalidation_count+1 WHERE id=?",
-        params![new_status, new_confidence, updated_by, now, now, id],
+        "UPDATE memory_entries SET status=?, confidence=?, updated_by=?, updated_at_ms=? WHERE id=?",
+        params![new_status, new_confidence, updated_by, now, id],
     )
     .map_err(internal)?;
     let mut ev = NewEvent::new(
@@ -1452,14 +1452,10 @@ fn promote_entry(
         return Err(conflict("promotion requires verified CAS-backed evidence"));
     }
     let target_layer = req_str(object, "targetLayer")?;
-    let adjacent_ok = match (source.layer.as_str(), target_layer) {
-        ("agent", "task") => true,
-        ("task", "swarm") => true,
-        ("swarm", "project") => true,
-        ("project", "global") => true,
-        _ => false,
-    };
-    if !adjacent_ok {
+    if !matches!(
+        (source.layer.as_str(), target_layer),
+        ("agent", "task") | ("task", "swarm") | ("swarm", "project") | ("project", "global")
+    ) {
         return Err(conflict(format!(
             "cannot promote {} layer to {} layer; only adjacent promotions allowed",
             source.layer, target_layer
