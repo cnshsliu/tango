@@ -195,6 +195,23 @@ fn completed_swarm_archives_automatically_and_teams_reuse_without_permissions() 
     let loaded = c.request("team.get", json!({ "teamId": team_id })).unwrap();
     assert_eq!(loaded["team"]["name"], "Delivery Crew");
 
+    // Reusing a profile cannot introduce capabilities outside a delegation.
+    let parent = c.request("swarm.create", json!({"goal":"parent", "budgetCny":20, "autoTeam":false})).unwrap()["swarmId"].clone();
+    c.request("member.add", json!({"swarmId":parent,"role":"analyst","name":"analyst","capabilities":["analysis","code"]})).unwrap();
+    for cap in ["analysis", "code"] {
+        let child = c.request("swarm.create", json!({"goal":"delegated", "parentSwarmId":parent,
+            "allowedCapabilities":[cap], "budgetCny":5, "autoTeam":false})).unwrap()["swarmId"].clone();
+        let result = c.request("team.apply", json!({"swarmId":child,"teamId":team_id}));
+        if cap == "analysis" {
+            assert_eq!(result.unwrap_err().code, tango_swarm::protocol::ErrorCode::Conflict);
+            let detail = c.request("swarm.get", json!({"swarmId":child})).unwrap();
+            assert_eq!(detail["members"], json!([]));
+            assert!(detail["swarm"]["teamId"].is_null());
+        } else {
+            assert_eq!(result.unwrap()["addedMembers"].as_array().unwrap().len(), 1);
+        }
+    }
+
     // Applying the team to a new Swarm creates fresh members with empty grants and zero budget.
     let next_swarm = c
         .request(

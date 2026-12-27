@@ -768,13 +768,27 @@ fn planned_task_json(task: &PlannedTask) -> Value {
 enum PlanMode {
     Software,
     Research,
+    Documentation,
+    Localization,
+    ProductPlanning,
+    Operations,
 }
 
 impl PlanMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Software => "software",
-            Self::Research => "research",
+            _ => "research",
+        }
+    }
+
+    fn scenario_id(self) -> &'static str {
+        match self {
+            Self::Documentation => "documentation",
+            Self::Localization => "localization",
+            Self::ProductPlanning => "product-planning",
+            Self::Operations => "operations",
+            _ => "research-analysis",
         }
     }
 
@@ -788,7 +802,13 @@ impl PlanMode {
 
     fn from_template(template: Option<&crate::templates::TeamTemplate>) -> Self {
         match template.map(|t| t.plan_strategy.as_str()) {
-            Some("research") => Self::Research,
+            Some("research") => match template.map(|t| t.id.as_str()) {
+                Some("documentation") => Self::Documentation,
+                Some("localization") => Self::Localization,
+                Some("product-planning") => Self::ProductPlanning,
+                Some("operations") => Self::Operations,
+                _ => Self::Research,
+            },
             _ => Self::Software,
         }
     }
@@ -1341,7 +1361,7 @@ fn finish_create_swarm(
     let stored_template_version = template
         .map(|t| t.version)
         .or_else(|| object.get("templateVersion").and_then(Value::as_i64));
-    let integration_branch = if plan_mode == PlanMode::Research {
+    let integration_branch = if plan_mode != PlanMode::Software {
         None
     } else {
         Some(format!("swarm/{id}/integration"))
@@ -2065,7 +2085,16 @@ struct PlannedTask {
 fn plan_for_mode(mode: PlanMode, goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
     match mode {
         PlanMode::Software => plan_mode_software(goal, acceptance),
-        PlanMode::Research => plan_mode_research(goal, acceptance),
+        scenario => {
+            let mut tasks = plan_mode_research(goal, acceptance);
+            if let Some(steps) = crate::templates::scenario_steps(scenario.scenario_id()) {
+                for (index, (task, step)) in tasks.iter_mut().zip(steps).enumerate() {
+                    let suffix = if index == 2 { ": " } else { " for the goal: " };
+                    task.description = research_description(&format!("{step}{suffix}{goal}"), acceptance);
+                }
+            }
+            tasks
+        },
     }
 }
 
@@ -2320,6 +2349,9 @@ fn plan_and_insert_tasks(
             ],
         )
         .map_err(tx_err)?;
+        if default_mode != PlanMode::Software {
+            tx.execute("UPDATE tasks SET workspace_kind='general' WHERE id=?1", [&id]).map_err(tx_err)?;
+        }
         created.push((id, spec));
     }
     let mut events = Vec::new();
@@ -7080,6 +7112,8 @@ fn apply_team_cmd(
             .cloned()
             .unwrap_or_else(|| json!([]));
         let model = role.get("model").and_then(Value::as_str);
+        let requested_caps = string_list(Some(&capabilities), "capabilities")?;
+        validate_child_grants(tx, swarm_id, &requested_caps, &[], &[])?;
         let member_id = format!("m-{}", uuid_v4());
         // Reused teams never carry directory/tool grants or budgets from the old Swarm.
         tx.execute(
@@ -8854,6 +8888,175 @@ fn validate_member_in_swarm(
     Ok(())
 }
 
+fn member_in_swarm(tx: &Transaction<'_>, swarm_id: &str, member_id: &str) -> Result<bool, RpcError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(exists > 0)
+}
+
+fn parse_party_ref(raw: &str) -> Result<(String, String), RpcError> {
+    let (swarm_id, member_id) = raw
+        .split_once('/')
+        .ok_or_else(|| invalid("partyRef must be \"<swarmId>/<memberId>\""))?;
+    if swarm_id.is_empty() || member_id.is_empty() {
+        return Err(invalid("partyRef must be \"<swarmId>/<memberId>\""));
+    }
+    Ok((swarm_id.to_string(), member_id.to_string()))
+}
+
+/// True if `candidate` is `anchor` or one of its descendants in the swarm lineage.
+fn swarm_within_subtree(
+    tx: &Transaction<'_>,
+    anchor: &str,
+    candidate: &str,
+) -> Result<bool, RpcError> {
+    if anchor == candidate {
+        return Ok(true);
+    }
+    let found: i64 = tx
+        .query_row(
+            "WITH RECURSIVE chain(id) AS ( \
+               SELECT parent_swarm_id FROM swarms WHERE id=?2 AND parent_swarm_id IS NOT NULL \
+               UNION ALL \
+               SELECT s.parent_swarm_id FROM swarms s JOIN chain c ON s.id=c.id \
+               WHERE s.parent_swarm_id IS NOT NULL) \
+             SELECT COUNT(*) FROM chain WHERE id=?1",
+            params![anchor, candidate],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(found > 0)
+}
+
+/// True if `member_id` belongs to `anchor` or any swarm in its subtree.
+fn member_within_subtree(
+    tx: &Transaction<'_>,
+    anchor: &str,
+    member_id: &str,
+) -> Result<bool, RpcError> {
+    let found: i64 = tx
+        .query_row(
+            "WITH RECURSIVE tree(id) AS ( \
+               SELECT ?1 \
+               UNION ALL \
+               SELECT s.id FROM swarms s JOIN tree t ON s.parent_swarm_id=t.id) \
+             SELECT COUNT(*) FROM swarm_members m JOIN tree ON m.swarm_id=tree.id WHERE m.id=?2",
+            params![anchor, member_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(found > 0)
+}
+
+fn validate_member_in_subtree(
+    tx: &Transaction<'_>,
+    anchor: &str,
+    member_id: &str,
+) -> Result<(), RpcError> {
+    if !member_within_subtree(tx, anchor, member_id)? {
+        return Err(not_found(
+            "member not found within the dispute anchor subtree",
+        ));
+    }
+    Ok(())
+}
+
+/// The common-ancestor anchor swarm a dispute is scoped to. Disputes opened for delegated
+/// children record `anchorSwarmId`; older records without it anchor at the dispute's own swarm.
+fn dispute_anchor(doc: &Value, swarm_id: &str) -> String {
+    doc["anchorSwarmId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(swarm_id)
+        .to_string()
+}
+
+/// All disputing party member ids, combining same-swarm `parties` and delegated `partyRefs`.
+fn dispute_party_member_ids(doc: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(parties) = doc["parties"].as_array() {
+        for item in parties {
+            if let Some(id) = item.as_str() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(refs) = doc["partyRefs"].as_array() {
+        for item in refs {
+            if let Some(id) = item["memberId"].as_str() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Member ids that have implemented any of the disputed tasks (assignee, lease holder, attempt).
+fn dispute_task_implementers(
+    tx: &Transaction<'_>,
+    task_ids: &[String],
+) -> Result<Vec<String>, RpcError> {
+    let mut out = Vec::new();
+    for task_id in task_ids {
+        if let Some(assignee) = tx
+            .query_row(
+                "SELECT assignee_member_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(internal)?
+        {
+            if let Some(id) = assignee {
+                out.push(id);
+            }
+        }
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT member_id FROM task_leases WHERE task_id=?1")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        out.extend(rows);
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT member_id FROM task_attempts WHERE task_id=?1 AND member_id IS NOT NULL",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        out.extend(rows);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Returns the coordinator member ids of the anchor swarm. Empty means the anchor has no coordinator.
+fn anchor_coordinator_ids(tx: &Transaction<'_>, anchor: &str) -> Result<Vec<String>, RpcError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT id FROM swarm_members WHERE swarm_id=?1 AND role='coordinator' ORDER BY created_at_ms ASC",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![anchor], |r| r.get::<_, String>(0))
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    Ok(rows)
+}
+
 fn list_disputes(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
@@ -8894,6 +9097,10 @@ fn list_disputes(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
 fn get_dispute(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let dispute_id = req_str(object, "disputeId")?;
+    let view = opt_str(object, "view").unwrap_or("full");
+    if !matches!(view, "full" | "reviewer") {
+        return Err(invalid("view must be 'full' or 'reviewer'"));
+    }
     let raw: Option<String> = conn
         .query_row(
             "SELECT payload_json FROM messages WHERE id=?1 AND correlation_id LIKE 'dispute:%'",
@@ -8906,7 +9113,146 @@ fn get_dispute(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         return Err(not_found("dispute not found"));
     };
     let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-    Ok(json!({ "dispute": doc }))
+    if view == "reviewer" {
+        Ok(json!({
+            "view": "reviewer",
+            "dispute": redact_dispute_for_reviewer(&doc),
+        }))
+    } else {
+        Ok(json!({ "dispute": doc }))
+    }
+}
+
+/// Builds the L4 reviewer view of a dispute: reproducible evidence survives, but party identities,
+/// team references, negotiation dialogue and privately-flagged evidence are redacted (spec030:
+/// independent reviewers see redacted evidence, not the authors' private conversation).
+fn redact_dispute_for_reviewer(doc: &Value) -> Value {
+    let empty = Vec::new();
+    let parties = doc["parties"].as_array().unwrap_or(&empty);
+    let mut labels: Vec<(String, String)> = Vec::new();
+    for (index, party) in parties.iter().enumerate() {
+        if let Some(id) = party.as_str() {
+            labels.push((id.to_string(), format!("party-{}", index + 1)));
+        }
+    }
+    let base_label = labels.len();
+    let mut external_labels = Vec::new();
+    for (index, item) in doc["partyRefs"].as_array().unwrap_or(&empty).iter().enumerate() {
+        let member = item["memberId"].as_str().unwrap_or("");
+        let label = item["label"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("party-{}", base_label + index + 1));
+        if !member.is_empty() {
+            labels.push((member.to_string(), label.clone()));
+        }
+        external_labels.push(label);
+    }
+    let label_of = |member: &str| -> Option<String> {
+        labels
+            .iter()
+            .find(|(id, _)| id == member)
+            .map(|(_, l)| l.clone())
+    };
+    let mut external_author = labels.len();
+    let claims: Vec<Value> = doc["claims"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|claim| {
+            let mut out = claim.clone();
+            if let Some(author) = out["authorMemberId"].as_str() {
+                let mapped = match label_of(author) {
+                    Some(label) => label,
+                    None => {
+                        external_author += 1;
+                        format!("external-author-{}", external_author)
+                    }
+                };
+                out["authorMemberId"] = json!(mapped);
+            }
+            if let Some(evidence) = out["evidence"].as_array_mut() {
+                for item in evidence.iter_mut() {
+                    if item
+                        .get("private")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        *item = json!({ "redacted": true, "reason": "private" });
+                    } else if let Some(obj) = item.as_object_mut() {
+                        for key in ["memberId", "authorMemberId", "collectedBy"] {
+                            if obj.get(key).is_some() {
+                                obj.insert(key.to_string(), Value::Null);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    let decisions: Vec<Value> = doc["decisions"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|decision| {
+            let mut out = decision.clone();
+            if let Some(by) = out["decidedBy"].as_str() {
+                out["decidedBy"] =
+                    json!(label_of(by).unwrap_or_else(|| "redacted".to_string()));
+            }
+            out["independentReviewerMemberId"] = Value::Null;
+            out
+        })
+        .collect();
+    let blocked: Vec<Value> = doc["blockedTasks"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|item| {
+            let mut out = item.clone();
+            out["swarmId"] = Value::Null;
+            out
+        })
+        .collect();
+    let rounds = doc["negotiations"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let mut party_labels: Vec<String> = parties
+        .iter()
+        .filter_map(|p| p.as_str())
+        .map(|p| label_of(p).unwrap_or_else(|| "party".to_string()))
+        .collect();
+    // Delegated parties appear under the same opaque label sequence, so a reviewer can correlate
+    // claims with parties without learning who or which team they are.
+    party_labels.extend(external_labels.iter().cloned());
+    json!({
+        "recordType": doc["recordType"],
+        "disputeId": doc["disputeId"],
+        "swarmId": Value::Null,
+        "anchorSwarmId": Value::Null,
+        "title": doc["title"],
+        "category": doc["category"],
+        "status": doc["status"],
+        "tier": doc["tier"],
+        "view": "reviewer",
+        "parties": party_labels,
+        "partyRefs": external_labels,
+        "taskIds": doc["taskIds"],
+        "blockedTasks": blocked,
+        "claims": claims,
+        "negotiations": [],
+        "negotiationsRedacted": true,
+        "negotiationRounds": rounds,
+        "maxNegotiationRounds": doc["maxNegotiationRounds"],
+        "decisions": decisions,
+        "evidenceVersion": doc["evidenceVersion"],
+        "requiresUser": doc["requiresUser"],
+        "restoredTasks": doc["restoredTasks"],
+        "createdAtMs": doc["createdAtMs"],
+        "updatedAtMs": doc["updatedAtMs"],
+    })
 }
 
 fn load_dispute(tx: &Transaction<'_>, dispute_id: &str) -> Result<(String, Value), RpcError> {
@@ -8950,16 +9296,16 @@ fn block_tasks_for_dispute(
 ) -> Result<Vec<Value>, RpcError> {
     let mut blocked = Vec::new();
     for task_id in task_ids {
-        let row: Option<(String, Option<String>)> = tx
+        let row: Option<(String, Option<String>, String)> = tx
             .query_row(
-                "SELECT status,lease_id FROM tasks WHERE id=?1 AND swarm_id=?2",
-                params![task_id, swarm_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT status,lease_id,swarm_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((status, _lease)) = row else {
-            return Err(not_found(format!("task {task_id} not found in swarm")));
+        let Some((status, _lease, task_swarm)) = row else {
+            return Err(not_found(format!("task {task_id} not found")));
         };
         if matches!(status.as_str(), "completed" | "cancelled" | "blocked") {
             continue;
@@ -9007,6 +9353,7 @@ fn block_tasks_for_dispute(
             "task.blocked",
             json!({
                 "swarmId": swarm_id,
+                "taskSwarmId": task_swarm,
                 "taskId": task_id,
                 "disputeId": dispute_id,
                 "reason": "dispute_open",
@@ -9016,6 +9363,7 @@ fn block_tasks_for_dispute(
         ));
         blocked.push(json!({
             "taskId": task_id,
+            "swarmId": task_swarm,
             "previousStatus": status,
             "revokedLeases": leases.len(),
         }));
@@ -9023,6 +9371,9 @@ fn block_tasks_for_dispute(
     Ok(blocked)
 }
 
+/// Restores tasks blocked for a dispute and returns the restored task ids plus the distinct
+/// swarm ids that were scheduled. The swarm stored in each blocked record is used so a
+/// multi-team dispute restores the task in its own swarm, not in the anchor swarm.
 fn restore_tasks_for_dispute(
     tx: &Transaction<'_>,
     swarm_id: &str,
@@ -9030,17 +9381,19 @@ fn restore_tasks_for_dispute(
     blocked: &[Value],
     now_ms: i64,
     events: &mut Vec<NewEvent>,
-) -> Result<Vec<String>, RpcError> {
-    let mut restored = Vec::new();
+) -> Result<(Vec<String>, Vec<String>), RpcError> {
+    let mut restored: Vec<String> = Vec::new();
+    let mut scheduled: Vec<String> = Vec::new();
     for item in blocked {
         let Some(task_id) = item["taskId"].as_str() else {
             continue;
         };
         let previous = item["previousStatus"].as_str().unwrap_or("rework");
+        let task_swarm = item["swarmId"].as_str().unwrap_or(swarm_id);
         let current: Option<String> = tx
             .query_row(
                 "SELECT status FROM tasks WHERE id=?1 AND swarm_id=?2",
-                params![task_id, swarm_id],
+                params![task_id, task_swarm],
                 |r| r.get(0),
             )
             .optional()
@@ -9055,21 +9408,25 @@ fn restore_tasks_for_dispute(
         };
         tx.execute(
             "UPDATE tasks SET status=?1, updated_at_ms=?2 WHERE id=?3 AND swarm_id=?4",
-            params![next_status, now_ms, task_id, swarm_id],
+            params![next_status, now_ms, task_id, task_swarm],
         )
         .map_err(tx_err)?;
         events.push(NewEvent::new(
             "task.unblocked",
             json!({
                 "swarmId": swarm_id,
+                "taskSwarmId": task_swarm,
                 "taskId": task_id,
                 "disputeId": dispute_id,
                 "status": next_status,
             }),
         ));
         restored.push(task_id.to_string());
+        if !scheduled.iter().any(|s| s == task_swarm) {
+            scheduled.push(task_swarm.to_string());
+        }
     }
-    Ok(restored)
+    Ok((restored, scheduled))
 }
 
 fn open_dispute(
@@ -9089,17 +9446,61 @@ fn open_dispute(
     for member in &parties {
         validate_member_in_swarm(tx, swarm_id, member)?;
     }
-    let task_ids = string_list(object.get("taskIds"), "taskIds")?;
-    for task_id in &task_ids {
+    // Multi-team disputes: partyRefs identify members of delegated child swarms under the same
+    // anchor. Membership is validated in the referenced swarm, and every referenced swarm must
+    // be within the anchor subtree.
+    let party_refs_raw = string_list(object.get("partyRefs"), "partyRefs")?;
+    let mut party_refs: Vec<Value> = Vec::new();
+    let mut seen_parties: std::collections::HashSet<String> = parties.iter().cloned().collect();
+    for (index, raw) in party_refs_raw.iter().enumerate() {
+        let (ref_swarm, ref_member) = parse_party_ref(raw)?;
         let exists: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
-                params![task_id, swarm_id],
+                "SELECT COUNT(*) FROM swarms WHERE id=?1",
+                params![ref_swarm],
                 |r| r.get(0),
             )
             .map_err(internal)?;
         if exists == 0 {
-            return Err(not_found(format!("task {task_id} not found in swarm")));
+            return Err(not_found(format!("partyRef swarm {ref_swarm} not found")));
+        }
+        if !swarm_within_subtree(tx, swarm_id, &ref_swarm)? {
+            return Err(conflict(format!(
+                "partyRef swarm {ref_swarm} is outside the anchor subtree of {swarm_id}"
+            )));
+        }
+        if !member_in_swarm(tx, &ref_swarm, &ref_member)? {
+            return Err(not_found(format!(
+                "partyRef member {ref_member} not found in swarm {ref_swarm}"
+            )));
+        }
+        if !seen_parties.insert(ref_member.clone()) {
+            return Err(invalid(format!("duplicate party member {ref_member}")));
+        }
+        party_refs.push(json!({
+            "ref": raw,
+            "swarmId": ref_swarm,
+            "memberId": ref_member,
+            "label": format!("party-{}", parties.len() + index + 1),
+        }));
+    }
+    let task_ids = string_list(object.get("taskIds"), "taskIds")?;
+    for task_id in &task_ids {
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT swarm_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some(task_swarm) = row else {
+            return Err(not_found(format!("task {task_id} not found")));
+        };
+        if !swarm_within_subtree(tx, swarm_id, &task_swarm)? {
+            return Err(conflict(format!(
+                "task {task_id} is outside the anchor subtree of {swarm_id}"
+            )));
         }
     }
     let claims_raw = object
@@ -9131,7 +9532,7 @@ fn open_dispute(
         }
         let author = claim_obj.get("authorMemberId").and_then(Value::as_str);
         if let Some(author) = author {
-            validate_member_in_swarm(tx, swarm_id, author)?;
+            validate_member_in_subtree(tx, swarm_id, author)?;
         }
         let evidence = match claim_obj.get("evidence") {
             None | Some(Value::Null) => Vec::new(),
@@ -9169,11 +9570,13 @@ fn open_dispute(
         "recordType": "dispute",
         "disputeId": dispute_id,
         "swarmId": swarm_id,
+        "anchorSwarmId": swarm_id,
         "title": title,
         "category": category,
         "status": "open",
         "tier": "L1",
         "parties": parties,
+        "partyRefs": party_refs,
         "taskIds": task_ids,
         "blockedTasks": blocked,
         "claims": claims,
@@ -9205,9 +9608,11 @@ fn open_dispute(
             json!({
                 "disputeId": dispute_id,
                 "swarmId": swarm_id,
+                "anchorSwarmId": swarm_id,
                 "title": title,
                 "category": category,
                 "parties": doc["parties"],
+                "partyRefCount": party_refs.len(),
                 "taskIds": doc["taskIds"],
                 "blockedTaskIds": doc["blockedTasks"].as_array().map(|rows| {
                     rows.iter().filter_map(|b| b["taskId"].as_str()).collect::<Vec<_>>()
@@ -9223,6 +9628,8 @@ fn open_dispute(
             "tier": "L1",
             "category": category,
             "requiresUser": doc["requiresUser"],
+            "anchorSwarmId": swarm_id,
+            "partyRefs": party_refs,
             "blockedTasks": doc["blockedTasks"],
             "evidenceVersion": 1,
         }),
@@ -9238,8 +9645,9 @@ fn add_dispute_evidence(
     let object = obj(params)?;
     let dispute_id = req_str(object, "disputeId")?;
     let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
+    let anchor = dispute_anchor(&doc, &swarm_id);
     if let Some(author) = opt_str(object, "authorMemberId") {
-        validate_member_in_swarm(tx, &swarm_id, author)?;
+        validate_member_in_subtree(tx, &anchor, author)?;
     }
     let evidence_items: Vec<Value> = match object.get("evidence") {
         Some(Value::Array(items)) => {
@@ -9339,7 +9747,17 @@ fn negotiate_dispute(
     let dispute_id = req_str(object, "disputeId")?;
     let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
     let actor = req_str(object, "actorMemberId")?;
-    validate_member_in_swarm(tx, &swarm_id, actor)?;
+    // L2 is direct negotiation between the related parties only. Unaffiliated members — including
+    // other members of a party's swarm and the anchor coordinator — cannot speak for a party.
+    if !dispute_party_member_ids(&doc)
+        .iter()
+        .any(|party| party == actor)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "only disputing parties can negotiate this dispute",
+        ));
+    }
     let position = req_str(object, "position")?;
     let status = doc["status"].as_str().unwrap_or("open");
     if matches!(status, "resolved") {
@@ -9400,6 +9818,31 @@ fn decide_dispute(
     if !matches!(tier, "L1" | "L2" | "L3" | "L4" | "L5") {
         return Err(invalid("tier must be L1..L5"));
     }
+    // Arbitration settles the disagreement; it never widens authority. Any parameter that would
+    // grant capabilities, directories, tools or raise a policy is rejected outright.
+    for key in [
+        "allowedCapabilities",
+        "grantCapabilities",
+        "allowedDirs",
+        "grantDirs",
+        "allowedTools",
+        "grantTools",
+        "grantPermissions",
+        "policyElevation",
+        "elevatePolicy",
+        "elevatePermissions",
+    ] {
+        if object
+            .get(key)
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+        {
+            return Err(invalid(format!(
+                "arbitration cannot elevate policy: {key:?} is not a dispute.decide parameter"
+            )));
+        }
+    }
+    let anchor = dispute_anchor(&doc, &swarm_id);
     let status = doc["status"].as_str().unwrap_or("open");
     if status == "resolved" {
         return Err(conflict(
@@ -9441,6 +9884,13 @@ fn decide_dispute(
         .collect();
     match tier {
         "L1" => {
+            // Two claims each backed by reproducible objective evidence are conflicting findings.
+            // Conflicting evidence is escalated (and marked), never resolved by picking a side at L1.
+            if objective_claims.len() > 1 {
+                return Err(conflict(
+                    "contradictory reproducible objective claims; escalate beyond L1",
+                ));
+            }
             let Some(chosen) = chosen_claim_id else {
                 return Err(conflict(
                     "L1 decision must cite the evidence-backed chosenClaimId",
@@ -9477,6 +9927,14 @@ fn decide_dispute(
                     "L3 coordinator decision requires an attempted negotiation round",
                 ));
             }
+            // L3 belongs to the common ancestor's Coordinator, not to a party, a child team's own
+            // coordinator, or an unnamed caller.
+            let coordinators = anchor_coordinator_ids(tx, &anchor)?;
+            if !coordinators.iter().any(|id| id == decided_by) {
+                return Err(conflict(format!(
+                    "L3 decision must be issued by the coordinator of the anchor swarm {anchor}"
+                )));
+            }
             if !objective_claims.is_empty() {
                 let chosen = chosen_claim_id.ok_or_else(|| {
                     conflict("objective evidence exists; cite the evidence-backed chosenClaimId")
@@ -9493,10 +9951,31 @@ fn decide_dispute(
         }
         "L4" => {
             let reviewer = opt_str(object, "independentReviewerMemberId").unwrap_or(decided_by);
-            validate_member_in_swarm(tx, &swarm_id, reviewer)?;
-            let parties = doc["parties"].as_array().cloned().unwrap_or_default();
-            if parties.iter().any(|p| p.as_str() == Some(reviewer)) {
+            // The reviewer may come from any team inside the anchor subtree, but must be outside
+            // the dispute entirely: not a party (in any team), not the author of the chosen claim,
+            // and not someone who implemented one of the disputed tasks.
+            validate_member_in_subtree(tx, &anchor, reviewer)?;
+            if dispute_party_member_ids(&doc)
+                .iter()
+                .any(|party| party == reviewer)
+            {
                 return Err(conflict("independent reviewer cannot be a disputing party"));
+            }
+            let dispute_tasks: Vec<String> = doc["taskIds"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|task| task.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if dispute_task_implementers(tx, &dispute_tasks)?
+                .iter()
+                .any(|member| member == reviewer)
+            {
+                return Err(conflict(
+                    "independent reviewer cannot have implemented a disputed task",
+                ));
             }
             if let Some(chosen) = chosen_claim_id {
                 let claim = claims
@@ -9547,15 +10026,15 @@ fn decide_dispute(
         .push(decision_record.clone());
     let blocked = doc["blockedTasks"].as_array().cloned().unwrap_or_default();
     let mut events = Vec::new();
-    let restored =
+    let (restored, restored_swarms) =
         restore_tasks_for_dispute(tx, &swarm_id, dispute_id, &blocked, now_ms, &mut events)?;
     doc["status"] = json!("resolved");
     doc["tier"] = json!(tier);
     doc["updatedAtMs"] = json!(now_ms);
     doc["restoredTasks"] = json!(restored);
     save_dispute(tx, dispute_id, &doc, "processed")?;
-    if !restored.is_empty() {
-        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    for task_swarm in &restored_swarms {
+        schedule_swarm(tx, task_swarm, now_ms, &mut events)?;
     }
     events.insert(
         0,
@@ -12190,7 +12669,7 @@ fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcErro
     let row = conn
         .query_row(
             "SELECT l.lease_id,l.fencing_token,l.expires_at_ms,t.id,t.title,t.description,t.status,\
-             t.risk,t.attempt,t.branch,t.worktree_path,s.project_root \
+             t.risk,t.attempt,t.branch,t.worktree_path,CASE WHEN t.workspace_kind='git' THEN s.project_root END,t.workspace_kind \
              FROM task_leases l JOIN tasks t ON t.id=l.task_id JOIN swarms s ON s.id=t.swarm_id \
              WHERE l.swarm_id=?1 AND l.member_id=?2 AND l.status='active' ORDER BY l.created_at_ms DESC LIMIT 1",
             params![swarm_id, member_id],
@@ -12208,6 +12687,7 @@ fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcErro
                     "branch": r.get::<_, Option<String>>(9)?,
                     "worktreePath": r.get::<_, Option<String>>(10)?,
                     "projectRoot": r.get::<_, Option<String>>(11)?,
+                    "workspaceKind": r.get::<_, String>(12)?,
                 }))
             },
         )
@@ -12233,9 +12713,10 @@ fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, 
     let row = conn
         .query_row(
             "SELECT t.id,t.title,t.description,t.status,t.risk,t.attempt,t.assignee_member_id,\
-             t.branch,t.worktree_path,s.project_root \
+             t.branch,t.worktree_path,CASE WHEN t.workspace_kind='git' THEN s.project_root END,t.workspace_kind \
              FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
              WHERE t.swarm_id=?1 AND t.status='review' \
+               AND (t.workspace_kind='git' OR EXISTS(SELECT 1 FROM swarm_members m WHERE m.id=?2 AND m.swarm_id=t.swarm_id AND (m.role IN ('reviewer','evaluator') OR EXISTS(SELECT 1 FROM json_each(m.capabilities_json) WHERE value='review')))) \
                AND (t.assignee_member_id IS NULL OR t.assignee_member_id != ?2) \
              ORDER BY t.updated_at_ms ASC, t.id ASC LIMIT 1",
             params![swarm_id, member_id],
@@ -12251,6 +12732,7 @@ fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, 
                     "branch": r.get::<_, Option<String>>(7)?,
                     "worktreePath": r.get::<_, Option<String>>(8)?,
                     "projectRoot": r.get::<_, Option<String>>(9)?,
+                    "workspaceKind": r.get::<_, String>(10)?,
                 }))
             },
         )

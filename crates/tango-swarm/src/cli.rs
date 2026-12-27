@@ -315,7 +315,7 @@ USAGE:
     tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
     tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
     tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
-    tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
+    tango-swarm-runtime swarm plan <swarmId> [--file <path|-> | --mode software|research] [--root <dir>]
     tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
     tango-swarm-runtime swarm set-goal <swarmId> --goal <text> [--reason <text>] [--by <name>] [--root <dir>]
     tango-swarm-runtime swarm goal-history <swarmId> [--json] [--root <dir>]

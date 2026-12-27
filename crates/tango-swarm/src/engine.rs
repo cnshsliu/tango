@@ -578,6 +578,7 @@ pub fn is_mutating_method(method: &str) -> bool {
         method,
         "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create"
     ) || crate::collab::is_write_method(method)
+        || crate::memory::is_write_method(method)
         || crate::delivery::is_write_method(method)
         || matches!(method, "worker.spawn" | "worker.stop")
 }
@@ -1407,6 +1408,10 @@ impl EngineCore {
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
             }
+            _ if crate::memory::is_memory_method(method) => match self.run_collab_write(method, params) {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             _ if crate::delivery::is_read_method(method) => {
                 match crate::delivery::query(self.store().connection(), method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
@@ -2432,6 +2437,8 @@ impl EngineCore {
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
                 let mut events = Vec::new();
+                crate::memory::sweep_due(tx, now, &mut events)
+                    .map_err(|e| StoreError::Invalid(format!("memory sweep: {e}")))?;
                 match crate::collab::sweep_expired_leases(tx, now, &mut events) {
                     Ok(()) => match crate::collab::sweep_expired_messages(tx, now, &mut events) {
                         Ok(()) => {
@@ -2794,7 +2801,12 @@ impl EngineCore {
         let result = self
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
-                match crate::reports::write(tx, &root, method, params, now, &policy) {
+                let outcome = if crate::memory::is_memory_method(method) {
+                    crate::memory::handle(tx, &root, method, params, now)
+                } else {
+                    crate::reports::write(tx, &root, method, params, now, &policy)
+                };
+                match outcome {
                     Ok((value, events)) => Ok((value, events)),
                     Err(error) => {
                         rpc_error = Some(error);

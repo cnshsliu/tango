@@ -30,13 +30,16 @@ and every interface compiled in.
 
 ## What you get
 
-**🧱 Swarm Runtime foundation (Phase 1 · M0)** — the local `tango-swarm-runtime` foundation for
+**🧱 Swarm Runtime** — the local `tango-swarm-runtime` coordinates teams for
 the [Swarm roadmap](docs/superpowers/specs/swarm/040-roadmap.md): single-instance lifecycle,
 versioned JSONL/RPC over Unix sockets or named pipes, transactional SQLite event log, content-
 addressed objects, resumable event subscriptions with lag backpressure, process-tree supervision,
 verified online backups, shadow restore and fail-safe upgrades. See the
 [M0 runtime spec](docs/superpowers/specs/swarm/041-m0-runtime.md) and the "Swarm Runtime" section
-of `docs/reference.md`. Orchestration/Workers/dashboard are later milestones.
+of `docs/reference.md`. The runtime schedules workers, manages Git integration and reviews,
+and exposes a local dashboard. Non-Git teams deliver reports for research, documentation,
+localization, product planning and operations. See [evidence memory](docs/swarm-memory.md),
+[team learning](docs/swarm-team-learning.md) and [cross-team disputes](docs/swarm-arbitration.md).
 
 **🖥️ Terminal UI** — a full-screen TUI: streaming answers, live tool calls with their output,
 a permission dialog for every risky call, session picker, model picker, time travel, all of it.

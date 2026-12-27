@@ -1569,11 +1569,11 @@ rework task with the reason; `cancel` cancels the child subtree and releases the
 deadlines are swept by maintenance into `delegation.expired` plus safe pause. `delegation.list`
 and `delegation.lineage` expose lineage/ceilings/decisions/descendants.
 
-Built-in Phase 1 team templates: `software-delivery` (version 1) supplies an
+Built-in team templates: `software-delivery` (version 1) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
 topology, max concurrency 3, max attempts 3, suggested budget ¥50 and the default plan → verify
 DAG; `research-analysis` (version 1) covers non-code market/competitor research goals with
-`researcher`/`analyst` roles (`research`/`analysis`/`review` capabilities) and no Git DAG. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
+`researcher`/`analyst`/`reviewer` roles (`research`/`analysis`/`review` capabilities), a no-Git DAG, isolated per-attempt runtime workspace, and report bytes published to the CAS by the Runtime. `documentation`, `localization`, `product-planning`, and `operations` (version 1) select scenario-specific descriptions with the same non-code DAG and role capability bounds. Their reports require a current, verified runtime-published artifact; review checks the same CAS digest and a distinct reviewer. These non-Git templates require no compiler, code-test suite, or Git checkout. The five-layer [evidence memory](swarm-memory.md) uses local operator `memory.*` RPCs: capture a hypothesis with `memory.capture`, supply CAS evidence via `memory.verify`, then `memory.confirm`, `memory.promote` or `memory.reject`. Runtime maintenance sweeps expired and revalidation-due entries. [Team learning](swarm-team-learning.md) restricts profile optimization to sufficient evidence and comparable task shapes. A delegated child applying a team must stay within its parent’s capability ceiling. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
 `<projectRoot>/.tango/swarm-templates/*.json` (`source: "project"`; only when `projectRoot` is
 supplied to `template.*` / creation). Same `id+version` is overridden by project over user over
 builtin, `template.get` defaults to the highest version (or an exact `version`), and automatic
@@ -1608,9 +1608,9 @@ can add newly planned tasks, and revokes/pauses all work with `swarm.paused` whe
 estimate exceeds the remaining hard budget. Impact lists are validated up front and rejected
 atomically on unknown/duplicate/completed-task conflicts. `swarm.goalHistory {swarmId}` reconstructs
 the version chain (goal, acceptance, operator, reason, timestamp, prior acceptance states) from the
-append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
+append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software|research]` submits the
 same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
-software plan from the shell.
+software or non-Git research plan from the shell. In research mode the generated DAG is `research → analyze → review → verify`. A worker must write a nonblank UTF-8 `report.md` of at most 256 KiB. `deliverable.add` accepts the bytes as `reportText` with the active `leaseId` and `fencingToken`, not a filesystem path. The runtime derives `digest` and `refUri` (`cas:sha256:<digest>`). For approval, `task.review` evidence must include that digest as `digest` or `report.digest`. A digest-shaped claim alone does not pass the general-work completion gate.
 
 **Unified creation entry.** `swarm.define {goal, templateId?, templateVersion?, autonomy?,
 budgetCny?, acceptance?, tasks?, mode?, projectRoot?, baseRef?, allowedDirs?, allowedTools?}` is a
@@ -1878,8 +1878,11 @@ targets), while `proposal.accept` commits only through validated runtime operati
 / plan / takeover / release) so budgets, capabilities, quality gates and approvals cannot be
 bypassed; proposals themselves never mutate the task graph. Decisions support
 accept/reject/merge/mute/escalate/defer, preserve evidence/reasons, and `proposal.list` filters by
-status/proposer/task. Multi-team disputes use tiered arbitration:
-`dispute.open {swarmId,title,category,claims,parties?,taskIds?,maxNegotiationRounds?,
+status/proposer/task. [Multi-team disputes](swarm-arbitration.md) use tiered arbitration.
+Anchor the dispute at a common ancestor and name delegated parties with `partyRefs` entries
+of the form `swarmId/memberId`. Use `dispute.get` with `view: "reviewer"` for a redacted view.
+Contradictory reproducible claims require escalation beyond L1. L4 excludes task implementers.
+`dispute.open {swarmId,title,category,claims,parties?,partyRefs?,taskIds?,maxNegotiationRounds?,
 blockTasks?}` records claims/evidence and blocks only the associated task ids (revoking their leases
 and marking them `blocked`; unrelated/dependent-ineligible work keeps running);
 `dispute.negotiate` runs bounded L2 rounds; `dispute.addEvidence` appends evidence and reopens a
@@ -1935,7 +1938,7 @@ tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [
 tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
 tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
 tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
-tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
+tango-swarm-runtime swarm plan <swarmId> [--file <path|-> | --mode software|research] [--root <dir>]
 tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
 tango-swarm-runtime swarm set-goal <swarmId> --goal <text> [--reason <text>] [--by <name>] [--root <dir>]
 tango-swarm-runtime swarm goal-history <swarmId> [--json] [--root <dir>]
