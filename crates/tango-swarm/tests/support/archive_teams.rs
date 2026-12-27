@@ -282,3 +282,149 @@ fn completed_swarm_archives_automatically_and_teams_reuse_without_permissions() 
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn archive_prune_and_team_delete_release_refs_without_deleting_referenced_objects() {
+    use tango_swarm::events::Actor;
+    use tango_swarm::objects::{ObjectOwner, ObjectStore};
+    use tango_swarm::store::migrations::SCHEMA_VERSION_LATEST;
+    use tango_swarm::store::Store;
+
+    let t = TestRoot::new("archive-gc-refs");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    root.ensure_dirs().unwrap();
+    let mut seed_store = Store::open(&root.db_path(), SCHEMA_VERSION_LATEST).unwrap();
+    seed_store.migrate().unwrap();
+    let objects = ObjectStore::new(&root);
+    let digest = objects
+        .publish_and_register(
+            &mut seed_store,
+            b"referenced artifact",
+            ObjectOwner {
+                kind: "test".into(),
+                id: "seed".into(),
+            },
+            "content",
+            Actor::runtime(),
+            1,
+        )
+        .unwrap();
+    // A separate truly unreferenced object row + file that GC should reclaim.
+    let (orphan_digest, _) = objects.put_bytes(b"orphan artifact").unwrap();
+    seed_store
+        .write_tx(Actor::runtime(), 2, |tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO objects(digest,size,created_at_ms) VALUES(?1,?2,?3)",
+                rusqlite::params![orphan_digest, 14i64, 2i64],
+            )?;
+            Ok(((), Vec::new()))
+        })
+        .unwrap();
+    drop(seed_store);
+
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "artifact archive refs",
+                "autonomy": "guarded",
+                "budgetCny": 10,
+                "acceptance": [{"id": "a1", "text": "done"}],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "member.add",
+        json!({"swarmId": swarm_id, "role": "implementer", "name": "m", "capabilities": ["code"]}),
+    )
+    .unwrap();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "artifact", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    c.request(
+        "deliverable.add",
+        json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": token,
+            "kind": "report",
+            "digest": digest,
+            "summary": "large report",
+            "evidence": {"verified": true},
+        }),
+    )
+    .unwrap();
+    c.request(
+        "task.complete",
+        json!({"leaseId": lease_id, "fencingToken": token}),
+    )
+    .unwrap();
+    c.request(
+        "acceptance.evaluate",
+        json!({"swarmId": swarm_id, "criterionId": "a1", "status": "satisfied", "evaluatedBy": "user"}),
+    )
+    .unwrap();
+    assert!(wait_until(
+        || c.request("archive.get", json!({"archiveId": swarm_id}))
+            .map(|v| v["archive"]["integrity"]["degraded"] == false)
+            .unwrap_or(false),
+        Duration::from_secs(8)
+    ));
+    let ref_kinds = |digest: &str| -> Vec<String> {
+        let db = Store::open_readonly(&root.db_path()).unwrap();
+        let mut stmt = db
+            .prepare("SELECT owner_kind FROM object_refs WHERE digest=?1 ORDER BY owner_kind")
+            .unwrap();
+        let rows = stmt
+            .query_map([digest], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    };
+    let archived_refs = ref_kinds(&digest);
+    assert!(archived_refs.contains(&"archive".to_string()), "{archived_refs:?}");
+    assert!(archived_refs.contains(&"deliverable".to_string()), "{archived_refs:?}");
+
+    let team = c
+        .request("team.promote", json!({"swarmId": swarm_id}))
+        .unwrap();
+    let team_id = team["teamId"].as_str().unwrap().to_string();
+    assert!(ref_kinds(&digest).contains(&"team".to_string()));
+    let deleted = c
+        .request("team.delete", json!({"teamId": team_id}))
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert!(!ref_kinds(&digest).contains(&"team".to_string()));
+    assert!(objects.path_for(&digest).is_file(), "team.delete must not delete archive-referenced object");
+    assert!(
+        !objects.path_for(&orphan_digest).is_file(),
+        "unreferenced object should be reclaimed after team.delete GC"
+    );
+
+    let pruned = c
+        .request("archive.prune", json!({"archiveId": swarm_id}))
+        .unwrap();
+    assert_eq!(pruned["count"], 1);
+    let remaining = ref_kinds(&digest);
+    assert!(!remaining.contains(&"archive".to_string()), "{remaining:?}");
+    assert!(remaining.contains(&"deliverable".to_string()), "{remaining:?}");
+    assert!(objects.path_for(&digest).is_file(), "deliverable-referenced object must survive prune");
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

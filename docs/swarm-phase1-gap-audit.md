@@ -344,7 +344,7 @@
 - **023 Attached Session**：`member.add kind=attached` 要求显式 `sessionId`，不自动继承原会话权限，仅接受显式有限授权并记录 `attachedSessionId`。
 - **022 模板**：新增内置 `research-analysis` 非代码团队模板，新增 `template.export`（仅元数据）与 `template.import`（严格校验并拒绝权限扩张字段）；补自动匹配与导出/导入测试。
 - **036 续租校验**：`lease.renew` 检查硬预算、成员状态与任务所需能力，失败拒绝续租。
-- **027 对象引用**：交付物/归档/团队经验登记 `object_refs`，`archive.prune`/`team.delete` 释放引用并触发 CAS GC，降级归档拒绝 prune。
+- **027 对象引用**：交付物/归档/团队经验登记 `object_refs`，`archive.prune`/`team.delete` 释放引用，GC 前重新同步剩余 archive/team JSON 引用（保护旧格式文档）再跑 CAS GC，降级归档拒绝 prune；新增测试验证 team.delete/archive.prune 不误删被 deliverable/archive 引用的对象、未引用孤儿对象被回收。
 - **036/039**：停滞检测新增 `member.heartbeat_lost`；model proxy 对 429/503 做最多 3 次有界退避重试（单上游，无未授权模型切换）。
 - **017/035**：`task.review` 要求 reviewer 具备 reviewer/evaluator 角色或 `review` 能力（implementer 无 review 能力拒绝）；macOS sandbox-exec / Linux bwrap 测试新增 loopback 出站连接阻塞探针（`net-probe.txt=blocked`）。
 - **032 目标变更**：新增 `requiredPermissions` 触发权限暂停、保留并核对 Action Ledger（`action_ledger.reconciled_goal_change` + `actionLedger.retainedActionIds`）；`pauseTaskIds` 对有活跃 writer 的任务改为逐任务协作暂停（迁移 13 `pause_requested_at_ms`，writerCheck/renew 返回 `pauseRequested`，`lease.pauseAck` 释放租约，不影响兄弟任务）；补齐约束测试。

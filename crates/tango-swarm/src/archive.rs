@@ -99,6 +99,66 @@ fn archive_integrity(root: &SwarmRoot, doc: &Value) -> Value {
     })
 }
 
+/// Collects every object digest referenced by remaining archive and team JSON
+/// documents as `(owner_kind, owner_id, digest)` so GC never deletes contents
+/// that a historical archive/team still needs (including legacy documents that
+/// predate explicit `object_refs` registration).
+pub fn collect_referenced_object_digests(root: &SwarmRoot) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |kind: &str, id: &str, digest: &str| {
+        if crate::objects::is_valid_digest(digest)
+            && seen.insert((kind.to_string(), id.to_string(), digest.to_string()))
+        {
+            out.push((kind.to_string(), id.to_string(), digest.to_string()));
+        }
+    };
+    let scan_dir = |dir: PathBuf, kind: &str, path_in_doc: &[&str], out_push: &mut dyn FnMut(&str, &str)| {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let id = doc["archiveId"]
+                .as_str()
+                .or_else(|| doc["teamId"].as_str())
+                .map(str::to_string)
+                .or_else(|| path.file_stem().and_then(|n| n.to_str()).map(str::to_string));
+            let Some(id) = id else { continue };
+            let mut node = &doc;
+            for key in path_in_doc {
+                node = &node[*key];
+            }
+            if let Some(rows) = node.as_array() {
+                for row in rows {
+                    if let Some(digest) = row["digest"].as_str() {
+                        out_push(&id, digest);
+                    }
+                }
+            }
+            let _ = kind;
+        }
+    };
+    // Archives: deliverables[].digest
+    scan_dir(archives_dir(root), "archive", &["deliverables"], &mut |id, digest| {
+        push("archive", id, digest);
+    });
+    // Teams: experience.deliverables[].digest (and their profile references if present)
+    scan_dir(teams_dir(root), "team", &["experience", "deliverables"], &mut |id, digest| {
+        push("team", id, digest);
+    });
+    out
+}
+
 pub fn read_archive(root: &SwarmRoot, archive_id: &str) -> Result<Value, String> {
     if !safe_id(archive_id) {
         return Err("invalid archive id".into());

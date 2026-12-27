@@ -2808,7 +2808,20 @@ impl EngineCore {
                 if matches!(method, "archive.prune" | "team.delete") {
                     let gc_now = now_ms();
                     let root_for_gc = self.root.clone();
+                    let refs =
+                        crate::archive::collect_referenced_object_digests(&root_for_gc);
                     let store = self.store_mut();
+                    let _ = store.write_tx(Actor::runtime(), gc_now, |tx| {
+                        for (kind, owner_id, digest) in &refs {
+                            tx.execute(
+                                "INSERT OR REPLACE INTO object_refs(owner_kind,owner_id,role,digest,created_at_ms) \
+                                 SELECT ?1,?2,'deliverable',?3,?4 \
+                                 WHERE EXISTS(SELECT 1 FROM objects WHERE digest=?3)",
+                                params![kind, owner_id, digest, gc_now],
+                            )?;
+                        }
+                        Ok(((), Vec::new()))
+                    });
                     let _ = crate::objects::ObjectStore::new(&root_for_gc)
                         .gc(store, gc_now, 0);
                 }

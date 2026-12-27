@@ -1647,8 +1647,10 @@ olderThanDays?}` refuses archives whose Swarm is active/has active leases and em
 Swarm with the archived goal/acceptance and role members (fresh empty permissions, caller budget,
 or default 100 CNY) and emits `archive.restored`; degraded archives are refused. Archived
 deliverable digests and promoted-team experience maintain `object_refs` (`archive`/`team`
-owners); prune/team.delete release those refs and run CAS GC, while degraded archives refuse
-prune until objects recover. `team.promote {swarmId,name?}` creates a long-term team profile under
+owners); before prune/team.delete GC runs, remaining archive/team JSON references are re-synced
+into `object_refs` (covering legacy documents), so only truly unreferenced objects are reclaimed;
+deliverable/archive/team refs keep shared objects alive. Degraded archives refuse prune until
+objects recover. `team.promote {swarmId,name?}` creates a long-term team profile under
 `<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`
 inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with empty
 `allowedDirs`/`allowedTools` and zero member budget (fresh authorization required, event
