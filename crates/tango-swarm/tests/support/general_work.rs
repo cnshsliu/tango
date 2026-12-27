@@ -208,7 +208,51 @@ fn assert_no_git_or_integration_artifacts(c: &Client, root_path: &Path, swarm_id
 
 #[test]
 fn research_analysis_non_git_worker_lifecycle_independent_review_and_objective_evidence() {
-    let t = TestRoot::new("general-work-e2e");
+    run_scenario(
+        "research-analysis",
+        "competitive market analysis for a developer tool",
+        "Market analysis report",
+    );
+}
+
+#[test]
+fn documentation_no_git_delivery() {
+    run_scenario(
+        "documentation",
+        "write an operator manual",
+        "Setup - enable logs before starting the service",
+    );
+}
+
+#[test]
+fn localization_no_git_delivery() {
+    run_scenario(
+        "localization",
+        "translate Save into French",
+        "Save - Enregistrer",
+    );
+}
+
+#[test]
+fn product_planning_no_git_delivery() {
+    run_scenario(
+        "product-planning",
+        "draft the H1 product roadmap",
+        "Q1 - pilot before general availability in Q2",
+    );
+}
+
+#[test]
+fn operations_no_git_delivery() {
+    run_scenario(
+        "operations",
+        "write a database incident postmortem",
+        "Recovery - verify replicas before reopening traffic",
+    );
+}
+
+fn run_scenario(template: &str, goal: &str, expected: &str) {
+    let t = TestRoot::new(template);
     let caller = t.path.join("caller");
     std::fs::create_dir_all(&caller).unwrap();
     let root_path = t.path.join("runtime");
@@ -221,8 +265,8 @@ fn research_analysis_non_git_worker_lifecycle_independent_review_and_objective_e
         .request(
             "swarm.create",
             json!({
-                "goal": "competitive market analysis for a developer tool",
-                "templateId": "research-analysis",
+                "goal": goal,
+                "templateId": template,
                 "autonomy": "autonomous",
                 "budgetCny": 20,
                 "maxConcurrency": 1,
@@ -238,8 +282,8 @@ fn research_analysis_non_git_worker_lifecycle_independent_review_and_objective_e
         .unwrap();
     let swarm_id = created["swarmId"].as_str().unwrap().to_string();
     assert_eq!(
-        created["template"]["id"], "research-analysis",
-        "expected the research template: {created}"
+        created["template"]["id"], template,
+        "expected the {template} template: {created}"
     );
     assert!(
         created["template"]["members"]
@@ -255,7 +299,7 @@ fn research_analysis_non_git_worker_lifecycle_independent_review_and_objective_e
     let planned = created["tasks"].as_array().unwrap();
     assert!(
         planned.len() >= 2,
-        "research-analysis create must produce a multi-step plan: {created}"
+        "{template} create must produce a multi-step plan: {created}"
     );
     assert!(
         planned.iter().any(|task| task["dependsOn"]
@@ -439,7 +483,7 @@ fn research_analysis_non_git_worker_lifecycle_independent_review_and_objective_e
                 "run",
                 &swarm_id,
                 &member,
-                worker_command(),
+                &worker_command().replace("Market analysis report", expected),
             );
             assert_eq!(delivered["taskId"], task_id, "{delivered}");
             assert!(

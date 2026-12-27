@@ -29,7 +29,7 @@
 | 1 · M0 | `lifecycle`、`engine`、`store_events`、`upgrade`、`backup`、`restore`：单实例、原生 IPC、事务事件、迁移回滚、备份损坏和缺失 Git 提交检测。 |
 | 1 · M1–M2 | `planner`、`worker_supervision`、`delivery`、`acceptance_e2e`：任务依赖、并行租约、审查、返工、串行集成、验收。验收 fixture 用预设任务图与命令，非开放式模型自主编程。 |
 | 1 · M3–M4 | `dashboard`、`governance`、`resource_limits`、`model_proxy_runtime`、`sandbox_isolation`、`drill`：权限与预算、资源排队与释放、限流、进程树、故障恢复。Linux 用 bubblewrap；macOS 用 sandbox-exec；Windows AppContainer 验证拒绝回环网络和越界写入。 |
-| 2 · 通用工作 | `templates`、`planner`、`general_work`、`worker_e2e`：五种非编码场景选择与规划；研究任务实跑无 Git 工作区、报告发布、独立审核和下游 SHA-256 校验；缺失、篡改不放行。不是五个场景各自使用真实供应商的实地交付。 |
+| 2 · 通用工作 | `templates`、`planner`、`general_work`、`worker_e2e`：五种非编码场景选择与规划；五种模板现在都实跑 Runtime workspace Worker、报告交付、独立审核和验收，研究任务另验证下游 SHA-256 交接；缺失、篡改不放行。使用确定性本地命令，不是五个场景各自使用真实供应商的实地交付。 |
 | 2 · 长期团队 | `memory_e2e`、`team_learning`、`delegation`、`arbitration`：五层记忆、证据失效和重验证、可比运行、版本固定与回滚、递归深度、授权上限、跨团队仲裁。 |
 | 3 · 节点 | `remote`、`remote_gateway`、[跨机脚本](../scripts/swarm-ssh-e2e.py)：注册、身份固定、容量和人民币预算、续租、超时释放、重启隔离、异节点重派。组织角色见[设计](swarm-organization.md)，不是多租户产品。 |
 
