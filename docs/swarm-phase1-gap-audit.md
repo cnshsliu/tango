@@ -339,7 +339,8 @@
 - **跨平台回归**：Linux VM 完整 `cargo test -p tango-swarm --no-fail-fast` `LX_FINAL=0`（含 delivery 并发队列时序测试加固）；Windows VM 完整 suite `FULL=0`；最新会员/模板/交付变更在 Linux 与 Windows 均定向复跑通过。
 - **009 派工资格**：`task.create`/计划任务支持 `requiredDirs`/`requiredTools`；调度器只选择能力、目录前缀、工具授权与预算都满足的 idle 成员，不自动扩权，缺资格任务保持 ready；新增测试。
 - **017/035 质量与沙箱**：`task.quality_gates` 记录风险必选层（低 L1、中 L1/L2、高 L1/L2/L3/L4）；高风险 review 拒绝 implementer 角色 reviewer；L1 交付物证据计数进入事件；新增高风险层级/ reviewer 角色测试、`confinement_refusal` 单测（高危无沙箱拒绝、低中保持降级）；macOS/Linux loopback 出站拒绝探针已覆盖。
-- **039 资源调度**：并发/公平/429 有界重试/降低并发遵守均覆盖；单配置上游禁止未授权模型切换，不提供跨未授权端点的自动 failover；交互会话优先级无独立 API，Phase 1 单机 Runtime 以用户控制面直接暂停/改并发为治理手段。
+- **039 资源调度**：并发/公平/降低并发遵守均覆盖；model proxy 429/503 有界退避重试（新增 429×2→200 测试，单配置上游禁止未授权模型切换）；任务支持 `interactive: true`，在同等约束下优先于后台工作派发。
+- **023 Attached Session**：新增 `member.attach` 专用入口，要求显式 `sessionId`，记录 `member.attached` 与有限 delegation，声明不继承宿主权限。
 - **023 Attached Session**：`member.add kind=attached` 要求显式 `sessionId`，不自动继承原会话权限，仅接受显式有限授权并记录 `attachedSessionId`。
 - **022 模板**：新增内置 `research-analysis` 非代码团队模板，新增 `template.export`（仅元数据）与 `template.import`（严格校验并拒绝权限扩张字段）；补自动匹配与导出/导入测试。
 - **036 续租校验**：`lease.renew` 检查硬预算、成员状态与任务所需能力，失败拒绝续租。

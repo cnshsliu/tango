@@ -1538,6 +1538,9 @@ intersection of the parent's own delegation ceiling (or its members' union) with
 `allowedCapabilities`/`allowedDirs`/`allowedTools`; `member.add` with `kind: "attached"` requires an
 explicit `sessionId` and starts with empty grants unless the caller explicitly provides limited
 capabilities/dirs/tools/budget (existing session permissions never carry over automatically);
+`member.attach {swarmId,sessionId,role?,name?,capabilities?,allowedDirs?,allowedTools?,budgetCny?}`
+is the dedicated attached-session entry point and emits `member.attached` with
+`inheritsSessionPermissions: false` and the explicit delegation bundle;
 template roles, `member.add` and `member.grant`
 cannot expand past it and are rejected with `CONFLICT`. `maxConcurrency` defaults to and cannot
 exceed the parent's limit, and depth is hard-capped by `swarm.maxRecursionDepth` (default 3).
@@ -1718,8 +1721,10 @@ to finish and blocks new dispatches until capacity frees; raising the cap (or se
 waiting work immediately, preserving all prior events as audit evidence. Runtime overrides reset
 to `config.json` on restart; the adjustment events remain in the log.
 
-**Task hard budgets, infeasibility and stalls.** `task.create` accepts optional `requiredDirs`/`requiredTools` alongside
-`requiredCapabilities`; dispatch only chooses idle members whose grants cover every required
+**Task hard budgets, infeasibility and stalls.** `task.create` accepts optional `interactive: true` marking a user-interactive task; dispatch
+orders interactive tasks ahead of background work (`interactive DESC, priority DESC`) without
+bypassing concurrency/budget/grant limits. It also accepts optional `requiredDirs`/`requiredTools`
+alongside `requiredCapabilities`; dispatch only chooses idle members whose grants cover every required
 directory (exact/prefix match, `*` allowed) and tool (`*` allowed), leaving tasks `ready` without
 implicitly widening grants. It also accepts `budgetCny` (0 means no task-specific cap); `cost.record {swarmId,taskId,memberId?,amountCny}` enforces Swarm, member and
 task hard caps together in one CNY transaction, writing one `resource_usage` row. Crossing the task
@@ -2060,8 +2065,9 @@ the upstream model to `modelProxy.model`, buffers the upstream SSE response up t
 raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
 or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
 Model proxy 429/503 responses are retried up to 3 total attempts with bounded Retry-After
-backoff (single configured upstream; no unapproved host/model failover); exhausted/non-2xx
-responses are passed to the caller as failure.
+backoff (tested with two 429s followed by 200 SSE success); a single configured upstream only — no
+unapproved host/model failover — and exhausted/non-2xx responses are passed to the caller as
+failure.
 Non-2xx upstream statuses are passed to the caller, which treats them as failure.
 When policy requires approval (`requireApprovalKinds` includes `model.request`, or a custom
 `action.begin` risk gate), the call returns an `intended` conflict with `approvalId`; the worker

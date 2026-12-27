@@ -89,6 +89,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "team.profile.auto"
             | "swarm.plan"
             | "member.add"
+            | "member.attach"
             | "member.session.create"
             | "member.session.revoke"
             | "agent.call"
@@ -571,6 +572,7 @@ pub fn handle(
         "swarm.setMaxAttempts" => set_swarm_max_attempts(tx, params, now_ms),
         "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
+        "member.attach" => attach_member(tx, params, now_ms),
         "member.session.create" => create_member_session(tx, params, now_ms),
         "member.session.revoke" => revoke_member_session(tx, params, now_ms),
         "agent.call" => agent_call(tx, params, now_ms),
@@ -1587,6 +1589,60 @@ fn add_member(
     ))
 }
 
+fn attach_member(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let object_map = Some(object);
+    let session_id = object_map
+        .and_then(|map| map.get("sessionId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| invalid("attached session requires explicit sessionId"))?;
+    let mut added = json!({
+        "swarmId": req_str(object, "swarmId")?,
+        "role": opt_str(object, "role").unwrap_or("attached"),
+        "name": opt_str(object, "name").unwrap_or("attached-session"),
+        "kind": "attached",
+        "sessionId": session_id,
+    });
+    // Attached sessions never inherit the host session's permissions; only
+    // explicitly listed capabilities/dirs/tools/budget are delegated.
+    for field in ["capabilities", "allowedDirs", "allowedTools", "budgetCny", "model"] {
+        if let Some(value) = object_map.and_then(|map| map.get(field)) {
+            added[field] = value.clone();
+        }
+    }
+    let (created, mut events) = add_member(tx, &added, now_ms)?;
+    let member_id = created["memberId"].as_str().unwrap_or("").to_string();
+    events.push(NewEvent::new(
+        "member.attached",
+        json!({
+            "swarmId": added["swarmId"],
+            "memberId": member_id,
+            "sessionId": session_id,
+            "delegated": {
+                "capabilities": added.get("capabilities").cloned().unwrap_or(json!([])),
+                "allowedDirs": added.get("allowedDirs").cloned().unwrap_or(json!([])),
+                "allowedTools": added.get("allowedTools").cloned().unwrap_or(json!([])),
+                "budgetCny": added.get("budgetCny").cloned().unwrap_or(json!(0.0)),
+            },
+            "inheritsSessionPermissions": false,
+        }),
+    ));
+    Ok((
+        json!({
+            "memberId": member_id,
+            "kind": "attached",
+            "sessionId": session_id,
+            "permissionsInherited": false,
+        }),
+        events,
+    ))
+}
+
 fn member_grants(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let member_id = req_str(object, "memberId")?;
@@ -2278,6 +2334,7 @@ fn create_task(
     let required_caps = string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
     let required_dirs = string_list(object.get("requiredDirs"), "requiredDirs")?;
     let required_tools = string_list(object.get("requiredTools"), "requiredTools")?;
+    let interactive = object.get("interactive").and_then(Value::as_bool).unwrap_or(false);
     let task_budget_cny = opt_f64(object, "budgetCny", 0.0)?;
     let task_acceptance = match object.get("acceptance") {
         None | Some(Value::Null) => Vec::new(),
@@ -2289,8 +2346,8 @@ fn create_task(
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
     tx.execute(
         "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
-         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?13)",
+         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms,interactive) \
+         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?13,?14)",
         params![
             id,
             swarm_id,
@@ -2304,7 +2361,8 @@ fn create_task(
             json_array(&required_dirs),
             json_array(&required_tools),
             task_budget_cny,
-            now_ms
+            now_ms,
+            if interactive { 1 } else { 0 }
         ],
     )
     .map_err(tx_err)?;
@@ -2882,7 +2940,7 @@ fn schedule_swarm_impl(
                      WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
                      AND NOT EXISTS (SELECT 1 FROM task_writers w \
                        WHERE w.task_id=tasks.id AND w.ended_at_ms IS NULL) \
-                     ORDER BY priority DESC, created_at_ms ASC, id ASC",
+                     ORDER BY interactive DESC, priority DESC, created_at_ms ASC, id ASC",
             )
             .map_err(internal)?;
         let rows = stmt
@@ -11508,7 +11566,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         conn,
         "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
          acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
-         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
         &[&swarm_id],
         |r| {
             Ok(json!({
@@ -11534,6 +11592,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "spentCny": r.get::<_, f64>(19)?,
                 "requiredDirs": parse_json(&r.get::<_, String>(20)?),
                 "requiredTools": parse_json(&r.get::<_, String>(21)?),
+                "interactive": r.get::<_, i64>(22)? != 0,
             }))
         },
     )?;
@@ -11547,7 +11606,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,swarm_id,title,description,status,risk,priority,assignee_member_id,attempt,\
              max_attempts,acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,\
-             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json FROM tasks WHERE id=?1",
+             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive FROM tasks WHERE id=?1",
             params![task_id],
             |r| {
                 Ok(json!({
@@ -11574,6 +11633,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "spentCny": r.get::<_, f64>(20)?,
                     "requiredDirs": parse_json(&r.get::<_, String>(21)?),
                     "requiredTools": parse_json(&r.get::<_, String>(22)?),
+                    "interactive": r.get::<_, i64>(23)? != 0,
                 }))
             },
         )

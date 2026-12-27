@@ -314,6 +314,9 @@ fn infeasible_capabilities_and_heartbeat_live_stalls_are_reported_and_escalated(
         || kinds(&c, &swarm_id).iter().any(|k| k == "task.stalled"),
         Duration::from_secs(5),
     ));
+    assert!(kinds(&c, &swarm_id)
+        .iter()
+        .any(|k| k == "member.heartbeat_lost"));
     let first_stall = c
         .request(
             "audit.query",

@@ -381,3 +381,80 @@ fn model_request_approval_denial_fails_closed_and_approval_resumes_once() {
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
+
+#[test]
+fn model_request_retries_429_twice_with_bounded_backoff_then_succeeds() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut attempts = 0usize;
+        while attempts < 4 && std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = read_request(&mut stream);
+                    attempts += 1;
+                    if attempts < 3 {
+                        let body = "rate limited";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.flush();
+                    } else {
+                        let sse = concat!(
+                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"retry-ok\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = stream.flush();
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        attempts
+    });
+    let var = format!("TANGO_TEST_MODEL_429_KEY_{}", std::process::id());
+    std::env::set_var(&var, "retry-secret");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-429-retry");
+    register_secret(&fx.client, &fx, port, &var);
+    let result = fx
+        .client
+        .request(
+            "model.request",
+            model_params(
+                &fx,
+                json!({"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"retry"}]}),
+            ),
+        )
+        .unwrap();
+    assert_eq!(result["status"], 200, "{result}");
+    assert!(result["body"].as_str().unwrap().contains("retry-ok"), "{result}");
+    assert_eq!(provider.join().unwrap(), 3);
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}

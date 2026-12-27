@@ -640,3 +640,94 @@ fn task_directory_and_tool_requirements_filter_dispatch_members() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn interactive_task_preempts_background_dispatch_and_attached_member_is_explicit() {
+    let t = common::TestRoot::new("governance-interactive-attach");
+    let root = tango_swarm::paths::SwarmRoot::at(&t.path);
+    let srv = tango_swarm::lifecycle::RunningServer::start(
+        tango_swarm::lifecycle::ServerOptions::new(
+            root.clone(),
+            tango_swarm::config::SwarmConfig::default(),
+        ),
+    )
+    .unwrap();
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "interactive priority", "autonomy": "guarded", "budgetCny": 10}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let background = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "background", "priority": 10, "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let interactive = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "user interactive", "priority": 0, "interactive": true, "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "worker", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let i_detail = c.request("task.get", json!({"taskId": interactive})).unwrap();
+    let b_detail = c.request("task.get", json!({"taskId": background})).unwrap();
+    assert_eq!(i_detail["task"]["status"], "assigned", "i={i_detail} b={b_detail}");
+    assert_eq!(i_detail["task"]["assigneeMemberId"], member);
+    assert_eq!(i_detail["task"]["interactive"], true);
+    assert_ne!(b_detail["task"]["status"], "assigned", "{b_detail}");
+
+    // Attached sessions require an explicit sessionId and explicit limited delegation.
+    let missing = c
+        .request("member.attach", json!({"swarmId": swarm_id, "role": "implementer"}))
+        .unwrap_err();
+    assert_eq!(missing.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let attached = c
+        .request(
+            "member.attach",
+            json!({
+                "swarmId": swarm_id,
+                "sessionId": "sess-host-1",
+                "role": "reviewer",
+                "name": "attached-reviewer",
+                "capabilities": ["review"],
+            }),
+        )
+        .unwrap();
+    assert_eq!(attached["kind"], "attached");
+    assert_eq!(attached["permissionsInherited"], false);
+    let events = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    let attached_event = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "member.attached")
+        .expect("member.attached event");
+    assert_eq!(attached_event["payload"]["inheritsSessionPermissions"], false);
+    assert_eq!(attached_event["payload"]["delegated"]["capabilities"], json!(["review"]));
+    assert_eq!(attached_event["payload"]["delegated"]["allowedDirs"], json!([]));
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}
