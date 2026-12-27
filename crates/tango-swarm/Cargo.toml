@@ -208,6 +208,10 @@ path = "tests/support/model_proxy.rs"
 name = "model_proxy_runtime"
 path = "tests/support/model_proxy_runtime.rs"
 
+[[test]]
+name = "general_work"
+path = "tests/support/general_work.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
