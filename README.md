@@ -40,8 +40,9 @@ of `docs/reference.md`. The runtime schedules workers, manages Git integration a
 and exposes a local dashboard. Non-Git teams deliver reports for research, documentation,
 localization, product planning and operations. See [evidence memory](docs/swarm-memory.md),
 [team learning](docs/swarm-team-learning.md), [cross-team disputes](docs/swarm-arbitration.md),
-and the Phase 3 [remote transport](docs/swarm-remote-transport.md), [remote worker](docs/swarm-remote-worker.md),
-and [organization design](docs/swarm-organization.md).
+[remote transport](docs/swarm-remote-transport.md), [remote worker](docs/swarm-remote-worker.md),
+and [organization design](docs/swarm-organization.md). The [three-phase acceptance record](docs/swarm-roadmap-acceptance.md)
+identifies the tested builds, environments and limitations.
 
 **🖥️ Terminal UI** — a full-screen TUI: streaming answers, live tool calls with their output,
 a permission dialog for every risky call, session picker, model picker, time travel, all of it.

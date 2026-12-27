@@ -1,5 +1,7 @@
 # Phase 1 Swarm 规格 ↔ 实现缺口审计
 
+> 本文保留历史基线与后续修复过程。最新跨平台测试、编译返工、独立审核和 SSH 故障转移证据见 [2026-12-27 三阶段验收记录](swarm-roadmap-acceptance.md)。
+
 日期：2026-12-26 · 审计基线：`tango/swarm-m0` @ `d30f2a1c`（`681067db` 之上仅测试加固）
 范围：`docs/superpowers/specs/swarm/009–041` 的验收场景与 Phase 1 M0–M4。
 
