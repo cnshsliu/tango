@@ -1,0 +1,228 @@
+[package]
+name = "tango-swarm"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "tango_swarm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tango-swarm-runtime"
+path = "src/main.rs"
+
+[[test]]
+name = "config_paths"
+path = "tests/support/config_paths.rs"
+
+[[test]]
+name = "store_events"
+path = "tests/support/store_events.rs"
+
+[[test]]
+name = "objects"
+path = "tests/support/objects.rs"
+
+[[test]]
+name = "protocol"
+path = "tests/support/protocol.rs"
+
+[[test]]
+name = "ipc_contract"
+path = "tests/support/ipc_contract.rs"
+
+[[test]]
+name = "lifecycle"
+path = "tests/support/lifecycle.rs"
+
+[[test]]
+name = "engine"
+path = "tests/support/engine.rs"
+
+[[test]]
+name = "supervisor"
+path = "tests/support/supervisor.rs"
+
+[[test]]
+name = "backup"
+path = "tests/support/backup.rs"
+
+[[test]]
+name = "restore"
+path = "tests/support/restore.rs"
+
+[[test]]
+name = "upgrade"
+path = "tests/support/upgrade.rs"
+
+[[test]]
+name = "cli"
+path = "tests/support/cli.rs"
+
+[[test]]
+name = "collaboration"
+path = "tests/support/collaboration.rs"
+
+[[test]]
+name = "delivery"
+path = "tests/support/delivery.rs"
+
+[[test]]
+name = "governance"
+path = "tests/support/governance.rs"
+
+[[test]]
+name = "dashboard"
+path = "tests/support/dashboard.rs"
+
+[[test]]
+name = "recovery"
+path = "tests/support/recovery.rs"
+
+[[test]]
+name = "worker_e2e"
+path = "tests/support/worker_e2e.rs"
+
+[[test]]
+name = "worker_supervision"
+path = "tests/support/worker_supervision.rs"
+
+[[test]]
+name = "sandbox_isolation"
+path = "tests/support/sandbox_isolation.rs"
+
+[[test]]
+name = "secrets_broker"
+path = "tests/support/secrets_broker.rs"
+
+[[test]]
+name = "drill"
+path = "tests/support/drill.rs"
+
+[[test]]
+name = "broker_proxy"
+path = "tests/support/broker_proxy.rs"
+
+[[test]]
+name = "planner"
+path = "tests/support/planner.rs"
+
+[[test]]
+name = "acceptance_e2e"
+path = "tests/support/acceptance_e2e.rs"
+
+[[test]]
+name = "concurrency_faults"
+path = "tests/support/concurrency_faults.rs"
+
+[[test]]
+name = "templates"
+path = "tests/support/templates.rs"
+
+[[test]]
+name = "messaging"
+path = "tests/support/messaging.rs"
+
+[[test]]
+name = "scheduling"
+path = "tests/support/scheduling.rs"
+
+[[test]]
+name = "takeover"
+path = "tests/support/takeover.rs"
+
+[[test]]
+name = "goal_versioning"
+path = "tests/support/goal_versioning.rs"
+
+[[test]]
+name = "archive_teams"
+path = "tests/support/archive_teams.rs"
+
+[[test]]
+name = "proposals"
+path = "tests/support/proposals.rs"
+
+[[test]]
+name = "arbitration"
+path = "tests/support/arbitration.rs"
+
+[[test]]
+name = "capability_grants"
+path = "tests/support/capability_grants.rs"
+
+[[test]]
+name = "delegation"
+path = "tests/support/delegation.rs"
+
+[[test]]
+name = "creation"
+path = "tests/support/creation.rs"
+
+[[test]]
+name = "team_learning"
+path = "tests/support/team_learning.rs"
+
+[[test]]
+name = "audit"
+path = "tests/support/audit.rs"
+
+[[test]]
+name = "budget_stall"
+path = "tests/support/budget_stall.rs"
+
+[[test]]
+name = "resource_limits"
+path = "tests/support/resource_limits.rs"
+
+[[test]]
+name = "agent_tools"
+path = "tests/support/agent_tools.rs"
+
+[[test]]
+name = "attempts"
+path = "tests/support/attempts.rs"
+
+[[test]]
+name = "acceptance_version"
+path = "tests/support/acceptance_version.rs"
+
+[[test]]
+name = "handoff_gate"
+path = "tests/support/handoff_gate.rs"
+
+[[test]]
+name = "archive_degradation"
+path = "tests/support/archive_degradation.rs"
+
+[[test]]
+name = "cooperative_pause"
+path = "tests/support/cooperative_pause.rs"
+
+[[test]]
+name = "model_proxy"
+path = "tests/support/model_proxy.rs"
+
+[[test]]
+name = "model_proxy_runtime"
+path = "tests/support/model_proxy_runtime.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+sha2 = "0.10"
+getrandom = "0.2"
+libc = "0.2"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+crossterm = "0.29"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO",
+  "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Security",
+  "Win32_Security_Authorization", "Win32_System_SystemServices",
+  "Win32_System_Threading", "Win32_System_Console", "Win32_System_Diagnostics_Debug",
+  "Win32_Security_Isolation"
+] }

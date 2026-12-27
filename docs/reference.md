@@ -35,6 +35,7 @@ frame, environment variable and TUI key action tango has. The day-to-day guide i
 - [Coding feedback loop](#coding-feedback-loop)
 - [ACP (editors)](#acp-editors)
 - [Desktop app (Tauri)](#desktop-app-tauri)
+- [Swarm Runtime](#swarm-runtime)
 - [Layout](#layout)
 - [Development](#development)
 
@@ -941,7 +942,10 @@ The ones tango reads (beyond the model keys above):
 ## Observability
 
 The bottom status bar keeps the current model's last completed main request rate visible while
-idle or working, for example `42.5 tok/s`. Use `{tps}` in a custom `/statusline`. This is reported
+idle or working, for example `42.5 tok/s`. Use `{tps}` in a custom `/statusline`. Custom
+statuslines may also use `{swarm}` for the compact active-Swarm summary (running/waiting counts and
+the first goal); the default chat status bar shows it only when a local Swarm Runtime root already
+has runtime metadata, without auto-starting a daemon. This is reported
 output tokens divided by the provider request's elapsed seconds, including time to first token,
 not a live estimate. Tool time and earlier failed models are excluded. Quiet calls, planning and
 sub-agents do not supply samples. Switching models or sessions clears the rate; a narrow bar may
@@ -1306,6 +1310,10 @@ is code, never a directive.
 | `?suggest` | may sit inline: `?suggest <text>` | a side suggestion parked in `/todo`, acted on per item — unless it is phrased as a question or an offer, which is shown but not recorded. At the end of a turn it takes the choices panel with an 接受/忽略 (Accept/Dismiss) pair; the panel arms itself, so hovering it leaves the pointer where it is (clicks and ↑↓ / numbers still move it) |
 | `?done` | closes a line (`?done`, `✓ ?done`, `已补测试 ?done`) | retires the to-do the current turn is working on — judged by the work being finished, not by the Enter that sent it. Accepting a suggestion (Accept on its panel, running its row in `/todo`, or answering it in free text) marks the task as worked too, so the reply's `?done` also closes an identical `/todo` note — the same task parked twice leaves the list once |
 
+`/todo <number> [supplement]` runs a note or suggestion with optional instructions for this run only.
+For example, `/todo 2 only test login` leaves the saved note unchanged. A queued note becomes the
+`?done` target when dispatched, not when queued. Choice rows still open their panel instead of sending an answer.
+
 The list is fed by **explicit intent only**: the user's own notes, and the markers above — when the
 mark names an actual task. A reply ending on a bare question mark records nothing (inferring a task
 from trailing punctuation was a guess, and it filled the panel with offers the user never asked to
@@ -1419,6 +1427,746 @@ sidecar; `desktop/package.sh` is tauri's bundler for the Windows setup exe and M
 `.deb`, `.AppImage` and `.rpm`, each built on its own platform (CI's `desktop-bundle` job). The
 frontend is plain ES modules: no bundler, no framework, no npm install.
 
+The rail's 🧩 button embeds the Swarm command center in-window when `swarm.dashboardPort` is
+configured and the Runtime `auth.token` exists: `invoke('swarm_dashboard_url')` builds
+`http://127.0.0.1:<port>/embed#token=<token>`; the embed page sends the fragment token as Bearer
+on API calls. Tauri CSP allows framing only `http://127.0.0.1:*`, and the dashboard's CSP
+`frame-ancestors` allows only itself and Tauri origins.
+
+## Swarm Runtime
+
+> Phase 1 progress: M0 foundation is complete; M1 collaboration (schema v2–v3), M2 worktree/integration
+> delivery, M3 governance/CLI/TUI controls, the token-authenticated local Web Dashboard and its
+> Tauri embedding, worker supervision/sandboxing, secret broker and crash/restore drills are
+> implemented in `tango_swarm`.
+
+The Phase 1 foundation is a separate local process, `tango-swarm-runtime` (crate
+`crates/tango-swarm`, library `tango_swarm`). It owns a single root directory (`--root`, else
+`TANGO_SWARM_HOME`, else `<tango home>/swarm`): an OS file lock (`runtime.lock`/`start.lock`),
+`runtime.json` metadata, `auth.token` (0600, 64 hex chars, never rotated on restart),
+`db/swarm.db` (SQLite WAL, single writer, versioned migrations), the SHA-256 CAS object store,
+`backups/`, `restore/`, `logs/runtime.log`, and `upgrade.json` while an upgrade is pending. IPC
+uses a Unix domain socket at `run/r.sock` (or a short `/tmp/tango-swarm-<uid>-<hash12>.sock`
+fallback) on macOS/Linux and a named pipe `\\.\pipe\tango-swarm-<hash16>` on Windows.
+
+### CLI
+
+```text
+tango-swarm-runtime serve [--root <dir>]
+tango-swarm-runtime connect [--root <dir>]
+tango-swarm-runtime status [--root <dir>] [--json]
+tango-swarm-runtime stop [--root <dir>] [--grace-ms N]
+tango-swarm-runtime doctor [--root <dir>] [--json]
+tango-swarm-runtime backup create [--root <dir>]
+tango-swarm-runtime backup list [--root <dir>] [--json]
+tango-swarm-runtime backup verify [--root <dir>] <backupId>
+tango-swarm-runtime restore [--root <dir>] --backup <backupId> [--shadow <dir>]
+tango-swarm-runtime restore [--root <dir>] --shadow <shadowId> --activate
+tango-swarm-runtime upgrade prepare [--root <dir>] --to-version <v>
+tango-swarm-runtime upgrade rollback [--root <dir>]
+tango-swarm-runtime upgrade status [--root <dir>] [--json]
+```
+
+`connect` starts a runtime on demand if needed (connect-or-start) and prints its status. `status`
+only connects to an existing runtime. `stop` is idempotent when no runtime is running.
+Exit codes: `0` success, `1` general error, `2` usage error, `3` runtime unavailable / failed to
+connect or start, `4` verification failed / corrupt data, `75` upgrade prepared and restart
+permitted (both `upgrade prepare` and the Runtime's own shutdown exit code).
+
+### Configuration and environment
+
+Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCase keys):
+
+| Key | Default | Constraint |
+|---|---|---|
+| `idleExitSeconds` | 60 | 0 disables idle exit |
+| `backupEveryMinutes` | 60 | 0 disables automatic backups |
+| `backupKeep` | 7 | ≥ 1 |
+| `maxConnections` | 32 | > 0; excess connections get `BUSY` |
+| `maxFrameBytes` | 1048576 | 4096..=16 MiB |
+| `upgradeAutoAdopt` | false | When true, an idle Runtime probes `upgradeBinary` (or its replaced executable) for a newer `--version` and prepares adoption on the next idle check |
+| `upgradeBinary` | current executable | Optional candidate executable for idle upgrade adoption |
+| `upgradeCheckSeconds` | 30 | Interval between idle adoption probes; 0 disables probing |
+| `proactiveMessageBudget` | 0 | Maximum proactive proposals per Swarm (0 = unlimited); excess proposals fail with CONFLICT |
+| `proactiveReasoningBudgetCny` | 0 | Maximum summed `payload.estimatedCostCny` of proactive proposals per Swarm in CNY (0 = unlimited); over-budget proposals fail with CONFLICT |
+| `handshakeTimeoutMs` | 2000 | ≥ 100 |
+| `shutdownGraceMs` | 5000 | ≥ 0 |
+| `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
+| `dashboardPort` | 0 | 0 disables the local command-center dashboard; otherwise bound on `127.0.0.1` |
+| `riskPolicy.forbiddenKinds` | `[]` | Action kinds (exact or prefix, e.g. `"email."`) always denied and recorded as `action.denied`, even in autonomous mode |
+| `riskPolicy.requireApprovalKinds` | `[]` | Action kinds that always require explicit approval regardless of declared risk/autonomy |
+| `globalMaxConcurrency` | 0 | Runtime-wide cap on active task leases across all Swarms (≤ 10000); 0 means unlimited. Global slots are filled by the fair-share maintenance scheduler (least-active Swarm first, then lower spend/older creation); queued tasks emit `task.dispatch_waiting` with the limiting reason |
+| `maxRecursionDepth` | 3 | Hard cap on Swarm-of-Swarms delegation depth (0..=16). A child at depth `parent + 1` beyond the cap is rejected regardless of template or Coordinator request |
+| `stallTimeoutMs` | 600000 | Lease progress-stall window (10..=86400000 ms). An active lease with renewals/heartbeats but no stage progress emits `task.stalled`, then `task.stalled_escalated` after a second window; real `task.progress` resets the clock and never treats heartbeat as progress |
+| `modelProxy` | unset | Optional sole upstream for native stdio-relay workers: `{url, secretName, model, connectTimeoutMs?, readTimeoutMs?, writeTimeoutMs?, maxResponseBytes?}`. `url` must be HTTPS or loopback HTTP, `secretName` names a `secret_refs` entry whose `allowedHosts` includes the URL host, and `model` is the provider model id written into requests; defaults 5000/180000/10000 ms and 524288 response bytes (must be below `maxFrameBytes`) |
+
+Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
+`config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
+
+### Protocol (v1)
+
+Every IPC frame is one compact UTF-8 JSON object on a line (`\n` terminated); frames larger than
+`maxFrameBytes` get `FRAME_TOO_LARGE` and the connection closes. Field names are camelCase; unknown
+fields are ignored, unknown `type`s are `INVALID_REQUEST`. Handshake must finish within
+`handshakeTimeoutMs`:
+
+```jsonc
+{"type":"hello","protocolVersion":1,"token":"…","client":{"name":"tango-tui","version":"0.3.0","pid":123}}
+{"type":"hello_ack","protocolVersion":1,"runtimeId":"…","runtimeVersion":"0.3.0","schemaVersion":1,"lastEventSeq":42,"pid":123,"capabilities":["events","backup","upgrade"]}
+{"type":"request","id":"c-1","method":"runtime.status","params":{}}
+{"type":"response","id":"c-1","ok":true,"result":{…}}
+{"type":"response","id":"c-1","ok":false,"error":{"code":"BUSY","message":"…","details":{}}}
+{"type":"cancel","id":"c-1"}
+{"type":"ping"} / {"type":"pong"}
+{"type":"event","subscriptionId":"s-1","seq":43,"eventId":"…","occurredAtMs":1760000000000,"kind":"object.put","payload":{…}}
+{"type":"stream_closed","subscriptionId":"s-1","reason":"lag","lastDeliveredSeq":42}
+```
+
+Tokens compare in constant time. Before `hello`, any other frame (including unknown types) gets
+`UNAUTHENTICATED` and closes; unsupported protocol versions get `UNSUPPORTED_PROTOCOL` with
+`details.supported`. Error codes are fixed: `INVALID_REQUEST`, `UNAUTHENTICATED`,
+`UNSUPPORTED_PROTOCOL`, `FRAME_TOO_LARGE`, `NOT_FOUND`, `CONFLICT`, `FORBIDDEN`, `BUSY`, `SHUTTING_DOWN`,
+`CANCELLED`, `INTERNAL`. Request ids are unique per connection while in flight; duplicate
+concurrent ids get `INVALID_REQUEST`.
+
+v1 methods: `runtime.status` (`{state,runtimeId,pid,runtimeVersion,protocolVersion,schemaVersion,startedAtMs,uptimeMs,lastEventSeq,activeSubscriptions,activeProcesses,lastBackup,disk:{objects,bytes}}`),
+`events.subscribe` (`{afterSeq?:u64,kinds?:[string]}` → `{subscriptionId,replayThroughSeq}`),
+`events.unsubscribe` (`{subscriptionId}` → `{}`), `backup.create` (`{kind?:"manual"|"auto"}` →
+`{backupId,objectCount,databaseBytes}`), `backup.list`, `backup.verify` (`{backupId}` →
+`{ok,errors,checkedObjects,databaseOk}`), `runtime.upgradeStatus` (`{}` → `{state,drain}`), `runtime.prepareUpgrade` (`{targetVersion?,graceMs?}` →
+`{accepted:true}`, then exit 75) and `runtime.shutdown` (`{graceMs?}` → `{accepted:true}`).
+
+Subscriptions replay `seq > afterSeq` (omitting `afterSeq` starts at the current head, returned as
+`replayThroughSeq`) and switch to live without gaps or duplicates. `kinds` filters by exact kind or
+prefix (`task.` matches `task.created`); filtered events do not queue, though the cursor stays
+global. Each subscription has a bounded queue (default 2048 frames / 4 MiB); a consumer that falls
+behind receives `stream_closed {reason:"lag"}` with `lastDeliveredSeq` and can resume from that
+cursor with `afterSeq`. Shutdown pushes `stream_closed {reason:"shutdown"}`. While draining only
+mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final responses still work.
+
+### Phase 1 M1–M3 domain protocol and CLI
+
+Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
+`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
+`resource.setConcurrency`,
+`member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`worker.writerBegin|writerCheck|writerEnd`,
+`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
+`dispute.open|addEvidence|negotiate|decide`,
+`action.begin|update`,
+`approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
+`model.request`,
+`worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
+`team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
+Read methods: `swarm.get|list|goalHistory|define`,
+`resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
+`budget.status`, `audit.query|export`, `handoff.list`, `coordinator.status`, `integration.list`,
+`worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
+`archive.list|get|export`, `team.list|get`, `team.profile|profile.diff`,
+`proposal.list`, `dispute.list|get`, `member.grants`, `member.session.list`,
+`delegation.list|lineage`, `retro.list|get|export`.
+
+**Swarm of Swarms.** `swarm.create` with `parentSwarmId` creates a delegated child with its own
+Coordinator, task graph, members, budget view and audit trail. Delegation requires an explicit
+positive `budgetCny`, reserves that amount from the parent's remaining hard budget (checked again by
+`cost.record`/`setBudget` on the parent), inherits/validates `projectRoot` and `baseRef`, and stores
+lineage, deadline and capability ceilings in `delegations`. The effective capability ceiling is the
+intersection of the parent's own delegation ceiling (or its members' union) with the requested
+`allowedCapabilities`/`allowedDirs`/`allowedTools`; `member.add` with `kind: "attached"` requires an
+explicit `sessionId` and starts with empty grants unless the caller explicitly provides limited
+capabilities/dirs/tools/budget (existing session permissions never carry over automatically);
+`member.attach {swarmId,sessionId,role?,name?,capabilities?,allowedDirs?,allowedTools?,budgetCny?}`
+is the dedicated attached-session entry point and emits `member.attached` with
+`inheritsSessionPermissions: false` and the explicit delegation bundle;
+template roles, `member.add` and `member.grant`
+cannot expand past it and are rejected with `CONFLICT`. `maxConcurrency` defaults to and cannot
+exceed the parent's limit, and depth is hard-capped by `swarm.maxRecursionDepth` (default 3).
+Child costs are written once to `resource_usage` under the child; `budget.status` reports the
+child's allocation plus the parent's `reservedBudgetCny`, `unreservedCny` and rolled-up
+`descendantSpentCny` without double-charging. Schema 9 backfills `direct_spent_cny` from
+`resource_usage` and recomputes descendant-inclusive `spentCny`; only unused active/rework
+allocations remain reserved. Every charge is checked against each ancestor's hard budget and is
+refused under a terminal/closed delegation; resume is refused for an expired delegated subtree
+(cascading resume skips it). Rejecting a delegation cancels its live subtree, revokes leases,
+marks nested delegations rejected to release their reservations, and never refunds actual
+charges. See also
+[Swarm acceptance authority and evidence](swarm-acceptance.md).
+Parent pause recursively revokes leases and safely
+pauses all running descendants (`cascadedFrom` events); resume cascades back, and new
+tasks/delegations under a paused/terminal ancestor are rejected. Passing the child's own acceptance
+does not complete the parent: parent completion waits for no active children/open delegations, and
+the parent decision is recorded with `delegation.decide {delegationId, decision:
+accept|rework|reject|cancel, decidedByMemberId?, reason?, summary?}`. `accept` returns the child
+(with `delegation.accepted`) and re-checks parent completion; `rework` reopens the child and adds a
+rework task with the reason; `cancel` cancels the child subtree and releases the reservation;
+deadlines are swept by maintenance into `delegation.expired` plus safe pause. `delegation.list`
+and `delegation.lineage` expose lineage/ceilings/decisions/descendants.
+
+Built-in Phase 1 team templates: `software-delivery` (version 1) supplies an
+implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
+topology, max concurrency 3, max attempts 3, suggested budget ¥50 and the default plan → verify
+DAG; `research-analysis` (version 1) covers non-code market/competitor research goals with
+`researcher`/`analyst` roles (`research`/`analysis`/`review` capabilities) and no Git DAG. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
+`<projectRoot>/.tango/swarm-templates/*.json` (`source: "project"`; only when `projectRoot` is
+supplied to `template.*` / creation). Same `id+version` is overridden by project over user over
+builtin, `template.get` defaults to the highest version (or an exact `version`), and automatic
+selection scores template tags/id/name/description against the goal. Template JSON is strict:
+unknown fields or attempted permission/credential fields (e.g. `allowedDirs`, grants) are rejected,
+template roles never grant tools/dirs, and a suggested budget above the default ¥100 requires an
+explicit `budgetCny`. `swarm.create` accepts `templateId` (id or `"auto"`) plus `autoTeam`/
+`autoPlan` overrides; explicit caller fields win over template defaults, and template id/version
+are stored on the Swarm with a `template.applied` audit event listing roles and provisioned member
+ids. `template.list` and `template.get` expose the catalog and sources; `template.export` returns a
+validated metadata-only template document (`metadataOnly: true`, no selection/credentials), and
+`template.import` writes a validated user template into `<runtime root>/templates` after stripping
+the export `source` field and rejecting unknown/permission-expansion fields.
+
+`swarm.create` accepts `autoPlan: true` (or an explicit `tasks` array) to insert a planned DAG
+atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`,
+`description?`, `risk?`, `priority?`, `maxAttempts?`, `requiredCapabilities?`, `acceptance?`,
+`dependsOn` refs or existing task ids) or, with `tasks` omitted/`mode: "software"`, the built-in
+software plan (`implement` medium/code task followed by a dependent `verify` low/test task).
+Plans validate refs/dependencies atomically, emit `task.created` + `swarm.planned`, and schedule
+ready roots immediately. With `globalMaxConcurrency` configured, direct dispatch only marks tasks
+ready/queued and the maintenance scheduler fills runtime-wide capacity fairly across Swarms
+(least active leases first, then lower spend and older creation), so a large team cannot starve a
+smaller one; compliance never exceeds either the Swarm or runtime hard cap.
+
+`swarm.setGoal {swarmId, goal, reason?, changedBy?, acceptance?, cancelTaskIds?,
+pauseTaskIds?, revalidateTaskIds?, tasks?, estimatedCostCny?}` increments the Swarm goal version
+atomically. It snapshots prior acceptance criteria/states into a `swarm.goal_updated` audit event
+before resetting current criteria to pending, cancels queued/active tasks (revoking leases),
+pauses tasks, returns completed tasks to rework for revalidation while retaining deliverables,
+can add newly planned tasks, and revokes/pauses all work with `swarm.paused` when the supplied cost
+estimate exceeds the remaining hard budget. Impact lists are validated up front and rejected
+atomically on unknown/duplicate/completed-task conflicts. `swarm.goalHistory {swarmId}` reconstructs
+the version chain (goal, acceptance, operator, reason, timestamp, prior acceptance states) from the
+append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
+same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
+software plan from the shell.
+
+**Unified creation entry.** `swarm.define {goal, templateId?, templateVersion?, autonomy?,
+budgetCny?, acceptance?, tasks?, mode?, projectRoot?, baseRef?, allowedDirs?, allowedTools?}` is a
+read-only preview shared by natural language, interactive wizard and declarative file entry
+points: it matches/recommends a template, lists its roles, normalizes/suggests acceptance criteria
+(warning when inferred), previews planned tasks, reports `suggestedBudgetCny`,
+`missingConfirmations` (e.g. `autonomy`, `budgetCny`) and warnings (e.g. no template matched),
+and returns a `definition` object ready to pass to `swarm.create` after explicit choices. It
+never creates or mutates a Swarm. `tango-swarm-runtime swarm define --goal <text> [--template
+<id|auto>] [--project <dir>] [--base-ref <ref>] [--autonomy <mode>] [--budget <cny>]
+[--file <json|->]` prints that preview; `swarm create --file <json|-> [overrides]` accepts a
+declarative definition matching `swarm.create` fields (strict field set) and requires explicit
+`autonomy`, `budgetCny` and at least one acceptance criterion in the file or CLI overrides.
+Permission claims (`allowedDirs`/`allowedTools`) inside declarative files are stripped with a
+warning and must be granted explicitly after creation (`member.grant`); unknown fields fail with
+exit 2. `swarm wizard [--goal <text>] [--template <id|auto|none>] [--project <dir>]
+[--base-ref <ref>]` runs the interactive flow on stdin/stderr: it shows the recommended
+configuration, requires an explicit autonomy choice, asks for the hard budget (Enter accepts the
+suggestion), then calls the same `swarm.create` RPC. All three paths record `creationSource`
+(`natural`/`wizard`/`file`/`cli`/`api`) in the `swarm.created` audit event and produce equivalent
+Swarm definitions/events once autonomy and budget are fixed.
+
+Completed Swarms are archived automatically by maintenance into
+`<root>/archives/<swarmId>.json` (`swarm.archived` event); archive documents keep goal/acceptance
+history, members' logical role/name/capabilities, tasks, deliverables/evidence, acceptance states,
+integration metadata, approvals, handoffs, Action Ledger entries and key decision events while
+excluding permission grants, secret references, message payloads and budget limits. `archive.list|get|export` inspect them and include an `integrity` block
+(`degraded`, `missingObjectDigests`, `note`) computed against the CAS object store: a missing
+referenced object is reported explicitly as degraded rather than presenting old validation as
+current; Dashboard Teams shows the Swarm/team hierarchy plus member records with grant/revoke/pause controls;
+Tasks renders a dependency graph with critical path and blocked chains plus task records with
+takeover/release/budget/attempt actions; Activity adds messages, decision events and handoffs;
+Resources exposes budget/concurrency adjustment forms. All dashboard mutations proxy through
+Engine RPC and appear in the audit log. `handoff.list` accepts `taskId` or `swarmId`.
+`archive.prune {archiveId?,
+olderThanDays?}` refuses archives whose Swarm is active/has active leases and emits
+`archive.pruned`. `archive.restore {archiveId,budgetCny?}` recreates a completed archive as a new
+Swarm with the archived goal/acceptance and role members (fresh empty permissions, caller budget,
+or default 100 CNY) and emits `archive.restored`; degraded archives are refused. Archived
+deliverable digests and promoted-team experience maintain `object_refs` (`archive`/`team`
+owners); before prune/team.delete GC runs, remaining archive/team JSON references are re-synced
+into `object_refs` (covering legacy documents), so only truly unreferenced objects are reclaimed;
+deliverable/archive/team refs keep shared objects alive. Degraded archives refuse prune until
+objects recover. `team.promote {swarmId,name?}` creates a long-term team profile under
+`<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`
+inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with empty
+`allowedDirs`/`allowedTools` and zero member budget (fresh authorization required, event
+`team.applied`), and `team.delete` removes the profile.
+
+**Goal changes.** `swarm.setGoal` records a new goal version with impact lists; existing
+Action Ledger entries are never deleted (`action_ledger.reconciled_goal_change`, response includes
+`actionLedger.retainedActionIds`); running tasks listed in `pauseTaskIds` with an active registered
+writer enter a per-task cooperative pause (`task.cooperative_pause_requested`, task `paused` with
+`pauseRequested` on `worker.writerCheck`/`lease.renew`) keeping their lease/fenced workspace until
+`lease.pauseAck` or timeout without affecting sibling tasks; unstarted/no-writer tasks revoke
+immediately; passing non-empty `requiredPermissions` pauses the Swarm
+(`pausedForPermissions: true`, `swarm.paused` reason `goal_permission_approval_required`) until the
+new permissions are authorized.
+
+**Retrospectives and evidence-driven team profiles.** Automatic archiving also writes a
+structured retrospective to `<root>/retrospectives/<swarmId>.json` and emits
+`retrospective.generated`. It records outcome facts (state, duration, acceptance counts,
+completed/failed/rework tasks, attempts, first-pass rate, deliverables), CNY spend/cost by kind,
+per-member raw contribution counts (explicitly `contributionRanking: null`, not a ranking),
+model observations from `task_attempts` (`modelStats` per role/model), evidence references and
+data-derived recommendations. Missing/ambiguous evidence is marked `evidenceSufficiency:
+insufficient|limited`, `confidence: low|medium`, `uncertain`, and every retrospective has
+`canInferCausality: false` / `metrics.causalClaim: "none"`; raw messages, credentials, grants and
+raw project paths are excluded (project isolation uses only `projectScopeHash`).
+`retro.list|get|export` inspect or export metadata. Team documents created by `team.promote`
+carry a versioned immutable profile (`currentVersion`, `pinnedVersion`, `autoOptimize`,
+`pendingSuggestion`, `versions[]` with basis, impact prediction, evaluation window, rollback
+point, config and metrics) and `projectScopeHash`; `team.apply` refuses another project scope,
+stores `team_id`/`team_profile_version` on the Swarm, applies the pinned or current profile's role
+model hints, and enforces that new profile versions only affect future runs. `team.profile`
+returns effective version/config; `team.profile.diff {teamId,fromVersion,toVersion}` lists changes;
+`team.profile.pin {teamId,version?,reason?}` fixes a stable version, `team.profile.unpin
+{teamId,applyPending?}` clears the pin, `team.profile.applySuggestion {teamId}` applies a pending
+suggestion only when unpinned, `team.profile.rollback {teamId,toVersion,reason?}` appends a new
+version restoring an old config (clearing pin/pending), and `team.profile.auto {teamId,enabled}`
+pauses/resumes automatic optimization. Automatic optimization needs >= 2 same-project completed
+runs and >= 2 observations per candidate model; it may only change model hints within existing
+roles, retry preference, or tighten independent-review requirements—never add capabilities,
+permission grants, budget/concurrency limits or weaken review. Optimizations create a new version
+(`profile.version_created`) with metrics/diff/rollback, or only a pending suggestion
+(`profile.suggestion_pending`) while pinned.
+
+**Agent tool surface and scoped member sessions.** `member.session.create {swarmId,memberId,ttlMs?}`
+(default 1h, range 1s..=24h) returns a one-time `mst_...` token bound to that member/swarm and
+emits `member.session_created` (only the SHA-256 hash is stored); `member.session.revoke
+{sessionId}` invalidates it immediately (`member.session_revoked`), and `member.session.list`
+shows effective status (`active`/`expired`/`revoked`) without hashes or tokens. All Agent tool
+calls go through `agent.call {memberSessionToken,swarmId,memberId,action,params}`: Runtime verifies
+the scoped token, expiry, membership and lease ownership, then forces caller identity from the
+session (caller-supplied sender/proposer/evaluator ids are ignored). Allowed actions are
+`share_context`, `report_blocker`, `report_risk`, `propose_task`, `propose_split`, `request_help`,
+`request_takeover`, `request_release`, `missing_acceptance`, `send_message`, `task_progress`,
+`deliverable_add`, `task_complete`, `task_fail`, `pause_ack` and `acceptance_evaluate`; privileged operations
+(grants, pause, budget, lifecycle, approvals, secrets, admin RPCs) are rejected with `FORBIDDEN`.
+Allowed calls run the same validation/gates as direct RPCs and emit `agent.called`; every rejected
+`agent.call` (missing/invalid/revoked/expired token, impersonation, wrong lease, disallowed
+action or validation failure) is rolled back and durably recorded as `agent.denied` with
+swarm/member/action/code/message (never the token). Managed worker invocations mint a short-lived
+session for the process (`TANGO_MEMBER_TOKEN`/`TANGO_MEMBER_SESSION_ID`) and revoke it afterwards.
+
+**Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
+updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately
+re-evaluates queued work under the new cap; `swarm.setConcurrency {swarmId,maxConcurrency,
+changedBy?,reason?}` adjusts one Swarm's per-Swarm slot limit (`1..=1000`). Both emit
+`resource.concurrency_changed` / `swarm.concurrency_changed` with before/after values, active
+leases and queue depth. Lowering a cap below active leases never kills running leases: it emits
+`resource.pressure` (`active_leases_exceed_new_limit`) with the wait policy, allows current leases
+to finish and blocks new dispatches until capacity frees; raising the cap (or setting 0) dispatches
+waiting work immediately, preserving all prior events as audit evidence. Runtime overrides reset
+to `config.json` on restart; the adjustment events remain in the log.
+
+**Task hard budgets, infeasibility and stalls.** `task.create` accepts optional `interactive: true` marking a user-interactive task; dispatch
+orders interactive tasks ahead of background work (`interactive DESC, priority DESC`) without
+bypassing concurrency/budget/grant limits. It also accepts optional `requiredDirs`/`requiredTools`
+alongside `requiredCapabilities`; dispatch only chooses idle members whose grants cover every required
+directory (exact/prefix match, `*` allowed) and tool (`*` allowed), leaving tasks `ready` without
+implicitly widening grants. It also accepts `budgetCny` (0 means no task-specific cap); `cost.record {swarmId,taskId,memberId?,amountCny}` enforces Swarm, member and
+task hard caps together in one CNY transaction, writing one `resource_usage` row. Crossing the task
+cap is rejected with `CONFLICT` even when the team budget remains; reaching it pauses the task,
+revokes its active lease (fencing out the old worker), frees the member and emits
+`task.budget_exhausted`. `task.setBudget {taskId,budgetCny,reason?,changedBy?}` cannot lower below
+spent; raising above spent resumes a budget-paused task into normal dispatch with a new attempt/
+fencing token and emits `task.budget_changed`; `swarm.setBudget {swarmId,budgetCny,changedBy?,reason?}` records the operator
+in `swarm.budget_changed` and, when raised while the Swarm is running/created, re-runs dispatch so
+queued or budget-paused work can proceed; `budget.status` lists per-task budget/spent/remaining.
+Proactive proposals (`proposal.create` for `share_context`, etc.) are also routed as `context_ref`
+messages to assignees/active lease holders of the related task(s), excluding the proposer, without
+broadcasting to unrelated members; the response includes `routedMembers`. Proposals remain limited
+by `proactiveMessageBudget`; summed `payload.estimatedCostCny` is bounded by
+`proactiveReasoningBudgetCny`. `propose_split` accepts only plans valid under Swarm maxAttempts,
+and `request_help` tasks go through normal `create_task`/dispatch validation (dependency,
+capability, grant, concurrency and hard-budget checks).
+`action.begin` accepts optional `compensationFor` linking a new compensating action to an existing
+action in the same Swarm (recorded in `action.list`); `action.update` enforces the Action Ledger
+state transitions (`intended→dispatched`, `dispatched/unknown→succeeded|failed|unknown|compensated`,
+`succeeded→compensated`; `denied` is terminal). Broker/model transport failures after dispatch
+record `unknown` rather than `failed`, and on Runtime startup any persisted `dispatched` action is
+reconciled to `unknown` with an `action.reconciled_unknown` event so it is verified instead of
+blindly retried.
+When dispatch finds no member holding required capabilities, the task stays `ready` and emits
+`task.dispatch_waiting` (`reason: "missing_required_capabilities"`, `infeasible: true`,
+`missingCapabilities`, hint) plus `task.infeasible`; Runtime never widens grants implicitly.
+`lease.renew` re-validates task/member state, swarm pause, required capabilities and the Swarm
+hard budget; exhausted budget or revoked capabilities refuse renewal (`CONFLICT`) so workers stop
+instead of extending write authority.
+Leases also track `lastProgressAtMs`; maintenance checks active leases against
+`swarm.stallTimeoutMs` and emits `task.stalled` (plus `member.heartbeat_lost` when the member
+heartbeat is missing/stale beyond the timeout) then `task.stalled_escalated` (with suggested
+`request_status`/`reassign`/`task.takeover`/`pause`) when only heartbeats/renewals occur. Real
+`task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
+progress.
+
+**Cooperative pause and grace periods.** Without active writers, `swarm.pause {swarmId,graceMs?}`
+with zero or omitted grace revokes leases immediately. With a supervised worker or a registered
+writer anywhere in the subtree (even with zero grace), or `graceMs > 0` (≤ 86400000), the Swarm
+and affected descendants enter `pause_requested` with a persisted deadline: new dispatches/tasks/
+members/takeovers are blocked, but existing leases stay valid so workers can persist progress/
+deliverables and reach a safe point. A worker calls `lease.pauseAck {leaseId,fencingToken,note?}`
+(or `agent.call` action `pause_ack`): Runtime records `lease.pause_acknowledged`, releases that
+lease, pauses its task, and retains workspace/identity. Acknowledgement alone cannot finalize
+`swarm.paused` while a supervised worker is starting/running or a registered writer has not
+confirmed process exit. Worker drivers (`worker run`, `worker agent`, `worker agent-loop`,
+`worker review`) call `worker.writerBegin` before spawning their command and only write after
+registration succeeds; `worker.writerCheck` reports whether the grant is still active, and
+`worker.writerEnd` confirms the process tree has stopped (also after a revoked or expired lease).
+Takeover and re-dispatch are refused while the task has an unconfirmed writer. At the deadline
+maintenance signals managed supervisor trees (Windows: Job Object), waits for terminal journal
+entries on a subsequent sweep, then revokes remaining leases and emits `swarm.pause_timeout` and
+`swarm.paused`. A standalone driver polls `worker.writerCheck` and terminates its whole child
+process group (Unix `setsid` / TERM→KILL, Windows tree kill) once pause or lease loss is reported;
+`lease.renew` during `pause_requested` returns `pauseRequested` without extending expiry. The
+Runtime never publishes `paused`, resumes, takes over, or assigns that workspace again until
+`worker.writerEnd` arrives; a crashed driver therefore leaves the workspace blocked (fail closed)
+rather than double-written. `worker.spawn` is blocked during pause and `swarm.resume` is refused
+while supervised or registered writers remain. Otherwise resume cancels a pending request
+(`swarm.pause_cancelled`) or re-dispatches with new fencing after a finalized pause. Explicitly
+relaunch stopped workers after resume. This guard covers Runtime worker drivers and supervised
+workers, not arbitrary commands launched independently of them.
+
+**Structured versioned handoffs.** `handoff.create {taskId,fromMemberId?,toMemberId,package}`
+requires an object payload and a recipient in the Swarm (sender too when supplied), then stores an
+immutable numbered snapshot adding Runtime-generated sections: `task` (title/description/status/
+risk/attempts/acceptance/branch/worktree), `acceptance` (linked Swarm criteria + current states),
+`deliverables` (ids/digests/refs/summaries/evidence), `attempts` (including failed reasons and
+evidence), `validation` (review + latest integration status) and
+`authorizationScopeReference` (recipient role/capabilities/profile version — a reference only,
+never a grant). Caller keys are preserved for concise decisions/remaining steps but cannot replace
+those canonical sections; raw private conversations/credentials are not copied.
+`handoff.acknowledge` accepts only the designated recipient and only the latest version (older
+versions remain queryable but cannot be acknowledged once superseded). If any handoff exists for a
+task, `task.takeover` requires the latest package to be addressed to the takeover target and
+acknowledged first; unacknowledged/misdirected handoffs keep the old lease in place so no two
+writers exist.
+
+**Swarm completion and integration gates.** A Swarm can become `completed` only when every
+required acceptance criterion is satisfied, no non-terminal tasks remain, no active/terminal-blocking
+child Swarms or open delegations remain, and every completed task with a Git branch has its latest
+`integration_queue` entry `merged`. Unmerged/conflicted integrations keep the Swarm running until
+repaired and integrated; `integration.process` re-checks completion after each merge. For linked
+acceptance criteria (`taskId`), an independent evaluator may be a user/reviewer but not the current
+assignee nor any member recorded in `task_attempts` for that task.
+
+**Versioned acceptance evidence.** Acceptance criteria may reference `taskId` (via
+`swarm.create` or `swarm.setGoal`). When a task receives a new deliverable, fails/releases,
+has review rejected, or an integration conflict sends it to rework, Runtime invalidates any
+linked non-pending criterion back to `pending`, clears its current evidence and emits
+`acceptance.invalidated {swarmId,taskId,criterionId,previousStatus,previousEvidence,reason}` so
+prior tests cannot certify the new artifact version; the old evidence remains in the audit event.
+A criterion must be evaluated again against the current deliverable before the Swarm can complete.
+
+**Audit queries and export.** `audit.query` and `audit.export` read the append-only event log
+with stable `seq`/`eventId`, timestamp, kind, actor and payload (`count`/`nextCursor` included).
+Filters: `swarmId`, `taskId`, `memberId`, `actor`, exact `kind` or `kind` ending in `*` for a
+prefix, `kinds[]`, `sinceMs`/`untilMs`, `afterSeq`/`beforeSeq`, and `limit` (query caps at 5000,
+default 500; export caps at 100000, default 50000). Export returns `format: "json"`,
+`filtered: true`, `exportedAtMs` and a redaction note; stored events are already redacted (no
+credentials or private message bodies expanded), and filters are applied by the Runtime before
+export so callers only receive events within their requested scope.
+
+Task creation dispatches automatically to idle, capable members within dependency,
+concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
+monotonic fencing token. Stale or revoked leases are rejected as `CONFLICT`. Completion requires a
+deliverable and `task.quality_gates` records mandatory layers (low `L1`; medium `L1/L2`;
+high `L1/L2/L3/L4`) and L1 deliverable evidence; `task.complete` rejects a deliverable set with
+no objective L1 evidence (requires a digest, refUri, or non-empty structured evidence object —
+bare prose summaries do not pass); medium/high risk tasks require independent review
+(implementer cannot self-review; reviewer must have a reviewer/evaluator role or the `review`
+capability, and high-risk tasks reject `implementer`-role reviewers even with review capability),
+and high-risk reviews require L3/L4 completion through integration plus independent acceptance
+evaluation;
+and acceptance criteria must be satisfied by a non-implementer (or user) before the Swarm becomes
+`completed`. Review can be automated by a reviewer worker: `worker review` fetches a
+`worker.reviewAssignment` (tasks in `review` implemented by another member), runs its command in
+the task worktree with `TANGO_REVIEW=1`, and calls `task.review` with exit status/evidence;
+`worker review-loop` repeats under Runtime supervision. `pause` revokes active leases immediately; `resume` re-dispatches with new tokens.
+`task.takeover {taskId,toMemberId,authorizedBy?}` atomically revokes the current lease (so the
+stale writer is fenced out of progress/completion), validates the target member belongs to the
+Swarm, satisfies required capabilities and holds no other active lease, issues a fresh lease with
+strictly higher fencing token on the same workspace, updates assignee/member states, and emits
+`task.takeover` + `lease.transferred` audit events.
+Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
+`task.attempts_exhausted`. Attempt caps can only be raised/lowered by explicit user RPCs:
+`task.setMaxAttempts {taskId,maxAttempts,changedBy?,reason?}` (must stay within swarm max; raising
+above the current attempt resumes a paused task with a new attempt/fencing token) and
+`swarm.setMaxAttempts {swarmId,maxAttempts,...}` (cannot drop below existing task overrides;
+raising resumes paused tasks that inherit the Swarm cap). Both emit
+`task.attempts_changed`/`swarm.attempts_changed`; historical `task_attempts` rows are never
+cleared, and Agent tool calls cannot invoke either method (`FORBIDDEN`, audited). Messages are durable and idempotent per Swarm key; send validates both
+sender/recipient membership, delivery is recipient-only and idempotent, acceptance distinguishes
+`processed` vs `rejected` terminal decisions (with reason), and queued/delivered messages past
+`expiresAtMs` are swept to `expired` by maintenance or revoked via `message.expire` so offline
+mailboxes cannot execute stale work; `message.list` filters by sender/recipient/intent/status/
+correlation/task. Proactive collaboration uses the same durable ledger via
+`proposal.create {swarmId,proposerMemberId,kind,taskId?,relatedTaskIds?,payload,priority?,
+idempotencyKey?}` (`share_context`, `report_blocker`, `report_risk` auto-priority 10,
+`propose_task`, `propose_split`, `request_help`, `request_takeover`, `request_release`,
+`missing_acceptance`) and `proposal.decide {proposalId,decision,decidedBy,reason?,
+mergeIntoProposalId?}`. Identical content+kind+task proposals deduplicate (including muted/merged
+targets), while `proposal.accept` commits only through validated runtime operations (`create_task`
+/ plan / takeover / release) so budgets, capabilities, quality gates and approvals cannot be
+bypassed; proposals themselves never mutate the task graph. Decisions support
+accept/reject/merge/mute/escalate/defer, preserve evidence/reasons, and `proposal.list` filters by
+status/proposer/task. Multi-team disputes use tiered arbitration:
+`dispute.open {swarmId,title,category,claims,parties?,taskIds?,maxNegotiationRounds?,
+blockTasks?}` records claims/evidence and blocks only the associated task ids (revoking their leases
+and marking them `blocked`; unrelated/dependent-ineligible work keeps running);
+`dispute.negotiate` runs bounded L2 rounds; `dispute.addEvidence` appends evidence and reopens a
+resolved dispute without rewriting prior decisions; `dispute.decide {disputeId,tier,decision,
+chosenClaimId?,decidedBy,reason,evidenceVersion?,independentReviewerMemberId?}` enforces L1
+reproducible objective evidence, L2 negotiation presence, L3 coordinator decisions only after
+negotiation and never overriding reproducible evidence, L4 independent reviewer membership outside
+the disputing parties/authorship, and L5 user-only decisions for scope/permission/budget/security/
+risk disputes. Resolution restores blocked tasks to ready/rework with fresh dispatch while keeping
+decision/evidence history queryable via `dispute.get|list`. Member authorization changes use
+`member.grant` / `member.revoke {memberId, capabilities?, allowedDirs?, allowedTools?,
+grantedBy?, reason?}`: grants are additive and auditable (`member.grants_changed` with
+before/after sets, added/removed entries, approver and reason), revocations require the member to
+hold each entry, and revoking a capability required by an active task immediately revokes its
+lease, fences the old worker, returns the task to rework/ready for dispatch, and emits
+`task.capability_revoked`. `member.grants {memberId}` returns effective capabilities/dirs/tools
+plus change history. High-risk/irreversible
+Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
+transition is terminal. Local `riskPolicy` rules apply before autonomy: forbidden kinds are
+recorded as `denied` with `action.denied` audit events, and listed kinds require approval even when
+declared read-only. Costs are recorded in CNY against hard Swarm/member budgets, and audit
+history is queryable from the append-only event log.
+
+`worktree.create {taskId}` provisions `worktrees/<swarmId>/<taskId>` on branch
+`swarm/<swarmId>/<taskId>`; completed code tasks enter `integration_queue` and
+`integration.process {swarmId}` serially merges them into `swarm/<swarmId>/integration` in an
+isolated integration worktree. The maintenance thread drains queued integrations automatically
+(serial per Swarm); dependent tasks wait until predecessor branches are merged and their own
+worktrees are based on the integration branch so they see the integrated code. Conflicts abort the merge, mark the queue entry `conflict`, emit
+`integration.conflict` / `task.rework_required` and return the task to rework without touching the
+user's branch.
+
+CLI additions:
+
+```text
+tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
+                                 [--project <dir>] [--base-ref <ref>] [--template <id|auto>]
+                                 [--file <json|->] [--root <dir>]
+tango-swarm-runtime swarm define --goal <text> [--template <id|auto>] [--project <dir>]
+                                 [--base-ref <ref>] [--autonomy <mode>] [--budget <cny>]
+                                 [--file <json|->] [--root <dir>]
+tango-swarm-runtime swarm wizard [--goal <text>] [--template <id|auto|none>] [--project <dir>]
+                                 [--base-ref <ref>] [--root <dir>]
+tango-swarm-runtime template list [--project <dir>] [--json] [--root <dir>]
+tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--root <dir>]
+tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
+tango-swarm-runtime swarm list [--json] [--root <dir>]
+tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
+tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
+tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
+tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
+tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
+tango-swarm-runtime swarm set-goal <swarmId> --goal <text> [--reason <text>] [--by <name>] [--root <dir>]
+tango-swarm-runtime swarm goal-history <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime tui [--once] [--root <dir>]
+tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker review --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker review-loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker agent --swarm <id> --member <id> [--program <tango>] [--model <m>] [--root <dir>]
+tango-swarm-runtime worker agent-loop --swarm <id> --member <id> [--program <tango>] [--model <m>] [--root <dir>]
+```
+
+`worker agent` is the native model-worker driver: it builds a structured task prompt from the
+Swarm goal and assignment, invokes the agent program directly (no shell quoting, so newlines in
+the prompt are preserved) inside the same OS sandbox with
+`<program> --format json --yes --cwd <worktree> [--model <m>] <prompt>`, exports
+`TANGO_WORKER_PROMPT`, then auto-commits worktree changes and records the normal deliverable.
+Defaults to `--program tango --model swarm/runtime`. This selects the sandbox-only stdio relay
+(`TANGO_SWARM_MODEL_STDIO=1`); the wrapper retains the session token and forwards only model
+frames to `model.request`. When `swarm.modelProxy` is configured the Runtime authorizes the
+request and returns the SSE body; if unset or refused the call fails closed with a generic child
+error and there is no network fallback. An explicit other model selects direct program invocation. Unix sandbox profiles
+also mask detected Runtime state and host Tango configuration files.
+`worker agent-loop` repeats under lease renewal and Runtime
+supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANGO_HOME`
+(mode 0700 on Unix). If creation fails the agent is not started. Runtime does not link or copy
+`env`, `config.json`, gateway settings or model catalogs from the user's home. In particular,
+providers that depend on those files are not automatically available. The HTTP Secret Broker
+is a separate interface, not an automatic model adapter. A temporary home alone is not an OS
+filesystem sandbox.
+
+The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
+shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),
+Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (`a` approve, `d`
+deny), refresh (`r`) and quit (`q`); connected clients replay events from their cursor through
+`events.subscribe` so disconnects do not lose Activity. On a non-TTY or with `--once` it prints a
+stable text snapshot for scripting/tests. `swarm approvals|approve|deny|events` provide the same
+governance observations and decisions for CLI automation. `tango-swarm-runtime rpc <method>
+[--file <json|->]` is an authenticated generic protocol escape hatch (JSON object from file or
+stdin) covering proposals, disputes, member grants, archives/teams, templates, scheduling and any
+other Runtime method.
+
+`worker.spawn {swarmId,memberId,command?|program?,args?}` starts a Runtime-supervised worker
+process through the cross-platform process-tree supervisor (default: current runtime binary in
+`worker loop` mode), records its process row/ownership, rejects duplicate active workers for a
+member with `CONFLICT`, and broadcasts `process.starting`/`started` + `member.worker_started`;
+`worker stop {memberId,graceMs?}` stops the tree (`member.worker_stopped`), clears the member's
+process id, and `worker.list {swarmId}` shows members' supervised process ids. Managed worker
+processes receive only a minimal sanitized environment (PATH/HOME/TMP/locale/OS system keys);
+host credential variables such as API keys are never inherited. Worker commands run inside an
+OS-enforced sandbox when available: macOS `sandbox-exec` (writes confined to worktree, common Git
+dir and temp; network denied), Linux bubblewrap (`bwrap`, network namespace unshared), and Windows
+AppContainer (`__sandbox_exec` helper creates a per-invocation AppContainer profile with no network
+capabilities, grants the AppContainer SID Modify only on the worktree, common Git dir and scratch
+temp directory (including existing descendants), grants read-execute beside non-system program
+binaries, and revokes the ACLs/deletes the profile after exit). On Windows, classic PowerShell
+(.NET Framework) and MSYS2-based Git for Windows do not initialize inside an AppContainer
+(`STATUS_DLL_INIT_FAILED`); sandboxed Windows worker commands should use native Win32 tools.
+All three deny reading sibling member worktrees
+(macOS profile deny + own-cwd allow; Linux hides sibling worktree dirs with tmpfs mounts; Windows
+AppContainer ACLs never grant them). Environments where the native mechanism is
+unavailable (for example containers without unprivileged namespaces) report degraded status via
+`sandbox.status` and high-risk tasks and high-risk reviews are refused instead of run
+unsandboxed (`sandbox::confinement_refusal`); low/medium tasks remain explicitly degraded in
+deliverable evidence. Outbound network denial is exercised on macOS (`sandbox-exec` deny network),
+Linux (`bwrap --unshare-net`) and Windows AppContainer through loopback connection probes. Deliverable evidence records `sandbox {confined, backend,
+available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
+`worker run` is a headless worker driver: it fetches the member's active assignment, reports
+started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
+`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_TASK_TITLE`, `TANGO_TASK_DESCRIPTION`,
+`TANGO_TASK_RISK`, `TANGO_PROJECT_ROOT`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and
+`TANGO_WORKTREE` set, automatically snapshots/commits any dirty worktree changes (`git add -A`
+plus a worker commit when needed), records a command deliverable with `refUri: git:<sha>` and
+evidence, and completes or fails the task with its lease fencing token. This lets an agent CLI be
+used directly as the worker command, for example
+`--command 'tango --format json "Implement this task: $TANGO_TASK_TITLE\n$TANGO_TASK_DESCRIPTION"'`.
+Failed commands feed the normal retry/attempt-limit path.
+
+### Command-center dashboard
+
+Setting `swarm.dashboardPort` (non-zero) starts a local-only HTTP dashboard on
+`http://127.0.0.1:<port>/`. It requires the Runtime `auth.token`: open
+`http://127.0.0.1:<port>/?token=<auth.token>` once to receive an HttpOnly, SameSite=Strict cookie
+(scripts may instead send `Authorization: Bearer <token>`). Cross-origin requests are rejected;
+state-changing calls go through `POST /api/rpc` with `X-Tango-Dashboard: 1` and a strict method
+allowlist (no shutdown/backup/upgrade methods). The static shell is also served at `/embed`,
+where dashboard JS accepts the token from the URL fragment (`#token=...`) and sends it as Bearer,
+so the desktop app's rail 🧩 button can embed the command center in-window while CSP
+`frame-ancestors` allows only same-origin and Tauri origins. The page renders Overview, Teams,
+Tasks, Activity, Deliverables, Resources and Approvals views from live Runtime state and proxies
+user actions such as pause/resume, create Swarm and approve/deny through the Engine thread, so the
+UI never becomes a second state authority. The create dialog populates its team-template picker from
+`template.list` (plus `auto` goal-based selection) and forwards `templateId` to `swarm.create`. Teams shows effective capability grants plus allowed
+directories/tools; Resources shows global concurrency capacity/queue state and per-Swarm load;
+Approvals also lists proactive proposals (kind/status/priority/decision) and dispute arbitration
+records (category/tier/user-required/blocked tasks/decisions).
+
+### Secret broker references and HTTP proxy
+
+`secret.register {name, source?, variable?, swarmId?, allowedHosts?, injectHeader?,
+injectFormat?}` stores a reference to an environment variable (`source: "env_file"` reads the
+private `~/.tango/env` file with 0600 ownership/permission checks, or `source: "environment"`
+reads the Runtime process environment). Values are never stored in SQLite, event payloads, audit
+rows, backups or Worker environments, and there is no protocol method returning plaintext values;
+`secret.list` reports reference metadata plus `available`, while `secret.revoke` removes the
+reference.
+
+`broker.request {secretName, swarmId, memberId, taskId?, url, method?, body?, idempotencyKey?}`
+performs an outbound HTTP or HTTPS request inside the Runtime process: it validates the member
+belongs to the Swarm and has the `network` capability, enforces the secret's `allowedHosts`
+allowlist and optional Swarm scope, records an Action Ledger intent (`actionKind: "broker.http"`,
+default `risk: "idempotent_write"`) before dispatch. Policy and approval gates apply; retry an
+approved intent with the same `idempotencyKey`, actor, scope, credential reference, request and
+fencing parameters. Changed requests conflict, and completed replays return metadata only.
+Task-scoped requests require an active owned lease. The broker injects `injectHeader` using `injectFormat`
+(default `Authorization: Bearer {value}`), updates the ledger to succeeded/failed, emits
+redacted `broker.completed`/`broker.failed` events, and returns `{ok, actionId, status,
+contentType, body, attempts}` without ever echoing the secret or request headers. Both `http://` and
+`https://` URLs are supported; HTTPS uses rustls with certificate verification and a fixed timeout,
+redirects are never followed (preventing allowlist bypass/credential leakage), responses are
+bounded to 1 MiB, and host allowlist matching accounts for each scheme's default port.
+Provider rate limits (`429`/`503`) are retried within a bounded `maxAttempts` (default 3, 1..=5),
+honoring capped `Retry-After` seconds with exponential small backoff; each retry cycle emits a
+redacted `broker.rate_limited` event and the final status/attempt count is recorded on the Action
+Ledger result, while the request never fails over to hosts outside the secret allowlist.
+
+`model.request {swarmId, memberId, taskId, leaseId, fencingToken, memberSessionToken, body, idempotencyKey?}`
+is the Runtime-arbitrated model path for native stdio-relay workers. Before any upstream contact it
+validates the active member session token, task capability coverage, explicit active lease/fencing
+token, Swarm/ancestor state, and the configured `modelProxy` URL plus `secret_refs` Swarm scope and
+`allowedHosts`. It records an Action Ledger `model.request` intent (`risk: "idempotent_write"`,
+policy/approval gates apply), injects the secret header only inside the Runtime process, rewrites
+the upstream model to `modelProxy.model`, buffers the upstream SSE response up to
+`modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. Prompt text,
+raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
+or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
+Model proxy 429/503 responses are retried up to 3 total attempts with bounded Retry-After
+backoff (tested with two 429s followed by 200 SSE success); a single configured upstream only — no
+unapproved host/model failover — and exhausted/non-2xx responses are passed to the caller as
+failure.
+Non-2xx upstream statuses are passed to the caller, which treats them as failure.
+When policy requires approval (`requireApprovalKinds` includes `model.request`, or a custom
+`action.begin` risk gate), the call returns an `intended` conflict with `approvalId`; the worker
+relay holds the same request and `idempotencyKey`, polls `approval.list` (up to 600 s while its
+lease guard renews separately), and after user approval re-sends the identical scope/digest to
+dispatch the already-approved intent exactly once. Denied or timed-out approvals fail closed;
+completed/failed model actions are not replayable because response bodies are never persisted.
+
+### Acceptance drills
+
+`tests/support/drill.rs` exercises a crash/restore drill end to end: start a real runtime
+process, deliver a task through a Runtime-supervised worker into an isolated worktree, integrate
+it on the Swarm branch, satisfy acceptance, create and verify a backup, SIGKILL the runtime while
+another supervised worker is running, restart on the same root (stale lock metadata recovered,
+orphan marked `unknown` + `process.recovered_orphaned` event), and verify delivery history,
+backups and shadow-restore preparation survive. `tests/support/concurrency_faults.rs` injects a
+lease loss into one of two parallel tasks while its sibling delivers: the sweeper retries it with
+a new attempt/fencing token, the stale lease is fenced out of progress/completion, independent
+review approves both, and both branches auto-integrate without touching the user checkout.
+`tests/support/acceptance_e2e.rs` runs the full parallel plan → review → auto-integration →
+dependent verification → acceptance completion flow. The CI workflow runs the full `tango-swarm`
+suite on Ubuntu, macOS and Windows.
+
+### Backups, restore, upgrades, supervision
+
+`backup.create` takes an online SQLite snapshot (Backup API, `integrity_check`) and copies
+referenced objects into the shared backup CAS after SHA-256 verification; `manifest.json` and a
+`verified.json` sidecar are written atomically. Manifest format v1, kinds `auto`, `manual`,
+`beforeMigration`, `beforeUpgrade`. `manifest.json` also records `gitRefs` (project repo, ref or
+deliverable name, commit) captured from Swarms/deliverables; backup verify and shadow restore fail
+when a recorded Git commit object is missing. Shadow validation also checks task graph/member,
+lease, approval, delegation, secret-reference and acceptance-state references. Retention keeps
+`backupKeep` newest (pre-upgrade/migration
+outrank regular backups at equal timestamps), never removes the last verified backup, and GCs
+unreferenced backup objects. `restore --backup` builds and verifies a shadow under `restore/`
+without touching live state; `restore --shadow … --activate` refuses to run while a Runtime holds
+`runtime.lock`, re-validates the shadow, preserves the replaced live directory as
+`restore/replaced-*`, migrates if needed and emits `restore.activated`. `runtime.prepareUpgrade {targetVersion?,graceMs?}` with active work and `graceMs > 0` enters an
+upgrade drain: all running/created Swarms move to `pause_requested` with the grace deadline, new
+dispatch is blocked while active leases/writers converge to safe points (timeouts revoke leases
+and resume cancelled Swarms on drain timeout), then a checkpoint event is recorded and a verified
+`beforeUpgrade` backup + `upgrade.json` phase `prepared` are written before exit 75. With no
+grace, `upgrade prepare` requires an idle runtime. The next boot checks protocol compatibility
+before touching the database, runs migrations transactionally with a snapshot rollback on failure
+(`rolledBack` and `upgrade.completed` events) or rejects incompatibly; state stays `Migrating`
+with the pre-upgrade snapshot until the new Runtime finishes opening its store and starting the
+Engine (`complete_boot`), so a startup failure after migration restores the snapshot and emits
+`upgrade.startup_failed_rolled_back`. Lease rows carry the Runtime `lease_epoch`: startup bumps the
+epoch, revokes prior active leases (`lease.invalidated_on_restart`, `runtime.epoch_changed`) and
+re-dispatches affected tasks with new fencing tokens; stale leases are rejected with a conflict.
+Idle auto-adopt probes `upgradeBinary`/current executable when enabled, records
+`upgrade.adopted_idle`, prepares the upgrade and exits 75 for the replacement binary to boot.
+`upgrade rollback` restores the pre-upgrade backup offline. The Runtime supervises child process trees cross-platform (Unix `setsid` process
+groups, Windows Job Objects with `KILL_ON_JOB_CLOSE`), journals process lifecycle events through
+the Engine, kills remaining trees during drain, and marks crashed `starting`/`running` rows
+`unknown` with `process.recovered_orphaned` on next start.
+
 ## Layout
 
 ```
@@ -1448,6 +2196,7 @@ tui/src/                     the TUI (a Rust binary that embeds the core): app.r
 crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard
                             binary, run as tango hooks and by CI
 crates/tango-acp/            `tango acp`: the Agent Client Protocol face
+crates/tango-swarm/          the local Swarm Runtime foundation (`tango-swarm-runtime`, Phase 1 M0)
 desktop/src-tauri/           the Tauri window: Backend over the same serve child (own workspace)
 desktop/ui/                  the window's page: ES modules, no bundler, no framework
 ```

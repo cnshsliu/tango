@@ -453,7 +453,13 @@ fn open_with_tasks(
         listeners,
         task_events,
     );
-    let warning = model_note.or_else(|| crate::config::key_problem(&agent.model()));
+    let warning = model_note.or_else(|| {
+        if crate::swarm_model_stdio::enabled() {
+            None
+        } else {
+            crate::config::key_problem(&agent.model())
+        }
+    });
     Ok(Open {
         agent,
         store,
@@ -1852,6 +1858,13 @@ pub fn run(argv: Vec<String>, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
 }
 
 fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, String> {
+    if crate::swarm_model_stdio::enabled() {
+        if let Some(m) = args.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if m != crate::swarm_model_stdio::MODEL_ID {
+                return Err(crate::swarm_model_stdio::refusal_message(m));
+            }
+        }
+    }
     let (perm, abort): (Shared<PermState>, Arc<AtomicBool>) = (
         Arc::new(Mutex::new(PermState::new("ask"))),
         Arc::new(AtomicBool::new(false)),

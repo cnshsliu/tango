@@ -624,6 +624,11 @@ fn stream_with_idle(
     on_retry: &mut dyn FnMut(Value),
     idle: Duration,
 ) -> Result<Value, StreamFail> {
+    if crate::swarm_model_stdio::enabled() {
+        // all model calls go through the stdio protocol; no HTTP, no key lookup, no retries
+        let _ = (on_retry, idle);
+        return crate::swarm_model_stdio::stream(r, on_event);
+    }
     let max = crate::modelutil::retry_count(r.spec, r.retries);
     let mid = mid_stream_retry(r.spec);
     let mut attempt: u64 = 0;

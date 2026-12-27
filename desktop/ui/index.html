@@ -13,6 +13,7 @@
           <span class="wordmark">tango</span>
           <button id="new-session" class="ghost" title="新会话 / New session">＋</button>
           <button id="open-folder" class="ghost" title="在某个文件夹里开新会话 / New session in a folder">📁</button>
+          <button id="swarm-view" class="ghost" title="Swarm 指挥中心 / Swarm command center">🧩</button>
         </header>
         <div id="session-list" class="session-list"></div>
         <div class="rail-foot">
@@ -76,6 +77,15 @@
       <p id="update-body"></p>
       <a id="update-notes" href="#">Release notes · 更新说明</a>
       <button id="update-go" class="update-go"></button>
+    </div>
+
+    <div id="swarm-modal" class="swarm-modal hidden" role="dialog" aria-label="Swarm command center">
+      <div class="swarm-bar">
+        <span>Swarm 指挥中心 · Command center</span>
+        <span class="spacer"></span>
+        <button id="swarm-close" class="ghost" title="关闭 / Close">关闭 · Close</button>
+      </div>
+      <iframe id="swarm-frame" title="Swarm dashboard" src="about:blank"></iframe>
     </div>
 
     <div id="toast" class="toast hidden"></div>

@@ -31,6 +31,10 @@ const el = {
   sessionList: $('session-list'),
   newSession: $('new-session'),
   openFolder: $('open-folder'),
+  swarmView: $('swarm-view'),
+  swarmModal: $('swarm-modal'),
+  swarmFrame: $('swarm-frame'),
+  swarmClose: $('swarm-close'),
   choices: $('choices'),
   todos: $('todos'),
   todosCount: $('todos-count'),
@@ -304,6 +308,26 @@ async function openFolder() {
   } catch (e) {
     toast(String(e), 5000);
   }
+}
+
+/** The Swarm command center, embedded in the window (same Tauri shell). */
+async function openSwarmDashboard() {
+  try {
+    const url = await invoke('swarm_dashboard_url');
+    if (!url) {
+      toast('Swarm 指挥中心未启用：配置 swarm.dashboardPort 并启动 runtime / Swarm dashboard is not configured', 6000);
+      return;
+    }
+    el.swarmFrame.src = url;
+    el.swarmModal.classList.remove('hidden');
+  } catch (e) {
+    toast(String(e), 5000);
+  }
+}
+
+function closeSwarmDashboard() {
+  el.swarmModal.classList.add('hidden');
+  el.swarmFrame.src = 'about:blank';
 }
 
 function shortId(id) {
@@ -877,6 +901,8 @@ el.interrupt.addEventListener('click', () => {
 });
 el.newSession.addEventListener('click', newSession);
 el.openFolder.addEventListener('click', openFolder);
+el.swarmView.addEventListener('click', openSwarmDashboard);
+el.swarmClose.addEventListener('click', closeSwarmDashboard);
 el.model.addEventListener('click', showPicker);
 el.mode.addEventListener('click', showModes);
 el.queueBtn.addEventListener('click', () => {

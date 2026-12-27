@@ -71,6 +71,28 @@ jobs:
   # The desktop shell: its backend is tested against the real serve (no window), and the page's
   # pure pieces under Node. On macOS: the Windows and Linux desktop packages are built and
   # installed by the `desktop-bundle` job below; its crate's tests have not been run there yet.
+  swarm-runtime:
+    name: swarm runtime (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: install bubblewrap sandbox (ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      - run: cargo test --locked -p tango-swarm
+      - run: cargo build --release --locked -p tango-swarm
+
   desktop:
     name: desktop shell
     runs-on: macos-15

@@ -11,6 +11,7 @@ the [README](../README.md) and the [reference](reference.md).
   - [Worktrees](#worktrees)
   - [Time travel](#time-travel)
   - [Permissions](#permissions)
+- [Swarm Runtime (Phase 1 · M0)](#swarm-runtime-phase-1--m0)
 - [Slash-command reference](#slash-command-reference)
 
 ## Get started
@@ -829,6 +830,119 @@ Until you say yes they stay off; everything else in the file applies right away.
 remembered per repo (worktrees included). `/trust` shows the state and asks again; `/trust yes`
 or `/trust no` changes it and restarts the session's backend.
 
+## Swarm Runtime (Phase 1 · M0)
+
+M0 delivers the local **Runtime foundation** only: Swarm orchestration, the task graph,
+Coordinator/Workers, worktrees and the dashboard do not exist yet (they are M1–M4). The
+foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
+event log, object store, IPC and protocol described in `docs/reference.md` ("Swarm Runtime").
+
+- **Start on demand:** `tango-swarm-runtime connect --root <dir>` probes the endpoint, starts a
+  detached runtime if needed, completes the authenticated handshake and prints `runtime.status`.
+  Clients and UIs never own runtime state; closing them does not stop an active runtime.
+- **Inspect and stop:** `status [--json]` connects only to a running runtime. `doctor [--json]`
+  inspects config, token permissions, metadata, DB integrity/schema, objects, backups and pending
+  upgrade state without modifying live data (exit 4 when unhealthy). `stop` asks for graceful
+  shutdown (idempotent when stopped). The runtime also exits after `idleExitSeconds` with no
+  subscriptions, mutations, backups or supervised processes, and on SIGTERM/SIGINT/Windows
+  console close events.
+- **Backups:** automatic backups run every `backupEveryMinutes` (`backupKeep` retention);
+  `backup create` takes a verified online snapshot, `backup list` shows manifests, and
+  `backup verify <id>` re-checks database and object hashes (exit 4 on corruption).
+- **Restore:** `restore --backup <id>` prepares and verifies a shadow directory without touching
+  live state; `restore --shadow <id> --activate` is an explicit offline switch that refuses a
+  running runtime, re-validates the shadow, and keeps the replaced data under `restore/replaced-*`.
+- **Upgrades:** `upgrade prepare --to-version <v>` requires an idle runtime, takes a verified
+  pre-upgrade backup, writes `upgrade.json`, stops the runtime and exits **75**. Replace the
+  binary, then the next start either migrates (with snapshot rollback on failure and a
+  `rolledBack` diagnostic state) or refuses an incompatible protocol before touching the DB.
+  `upgrade rollback` restores the pre-upgrade backup offline; `upgrade status --json` reports
+  the current state.
+- **Operations:** supervisable process trees are recorded in `supervised_processes` with
+  `process.starting`/`started`/`exited`/`stopped`/`failed` events; crash leftovers become
+  `unknown` with `process.recovered_orphaned` and unrelated PIDs are never killed.
+
+### Phase 1 collaboration, delivery and governance (M1–M3 backend)
+
+M1–M3 backend primitives are available over the same Runtime protocol and CLI:
+`swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events/messages`,
+`swarm plan <id> --file <json|-> | --mode software`,
+`swarm takeover <taskId> --to <memberId>`, `swarm set-goal <id> --goal <text>` and
+`swarm goal-history <id>`, built-in/custom `template list/show`,
+`swarm create --template software-delivery|auto`, generic authenticated
+`rpc <method> [--file <json|->]` for any protocol surface, plus the interactive
+`tui` observer (Swarms, Tasks, Approvals, Activity; `p` pause/resume, `a`/`d` approve/deny with
+`y` confirmation, event replay on reconnect, or `--once` for a text snapshot). Automatic
+dependency-aware dispatch with
+capability/budget/concurrency checks and optional runtime-wide `globalMaxConcurrency` fair-share
+capacity (live-adjustable via `resource.setConcurrency`/`swarm.setConcurrency` with pressure and
+queue evidence), `autoPlan`/`swarm.plan` DAG creation for goal decomposition,
+leases with fencing tokens and attempt caps, structured
+progress/deliverable/review and acceptance gates (`worker review`/`review-loop` automate
+independent review; `worker agent`/`agent-loop` run a Tango one-shot model session as the
+worker inside the sandboxed worktree), structured messages with delivery/processed/rejected/
+expired lifecycle and idempotent correlation chains, proactive proposals/requests with
+deduplication, mute/merge/escalation and Coordinator actions committed only through Runtime
+validation, tiered dispute arbitration with evidence priority, bounded negotiation, independent
+review, user-only escalation and task-scoped blocking, auditable additive member capability
+grants/revocations with active-lease fencing, automatic completed-Swarm archives (with explicit
+degraded-integrity reporting when referenced objects are missing) and
+reusable long-term team profiles that never carry permission grants/credentials/budgets,
+automatic structured retrospectives with raw evidence/cost/model statistics (no causal claims or
+member rankings; uncertain when evidence is thin) and immutable versioned team profiles:
+repeated same-project runs can optimize model hints/retry preference without changing
+capabilities, permissions, budgets or independent review, with diff/pin/pending-suggestion/
+rollback/pause-auto controls and project-scope isolation,
+recursive Swarm-of-Swarms delegation with hard `swarm.maxRecursionDepth`, parent reserved budgets
+charged once in the global ledger, inherited/narrowed capability ceilings that template/member
+grants cannot expand, parent-pause cascade and deadline sweeps, and parent acceptance/rework
+decisions (`delegation.decide/list/lineage`); unified creation entry through `swarm define`
+(read-only preview of matched template, roles, suggested acceptance/budget/plan and missing
+confirmations), `swarm create --file <json|->` (strict declarative definition; explicit
+autonomy/budget/acceptance required, permission fields stripped unless granted afterwards) and
+`swarm wizard` (interactive configuration confirmation), all calling the same `swarm.create`
+validation and audit path,
+versioned goal updates with impact actions/history, versioned acceptance evidence invalidation on
+new deliverables/rework so stale test results cannot certify a newer artifact, completion gated on
+all branchful tasks' latest integration being merged and independent (non-attempting) evaluators,
+fenced takeover, durable approval-gated
+high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
+kinds, CNY hard budgets at Swarm/member/task level (task caps pause/fence exhausted work and resume after adjustment), capability-infeasible and heartbeat-live stall detection/escalation, cooperative pause requests
+with persisted grace deadlines/safe-point acknowledgement/cancel/timeout revocation and no
+double-writer lease transfer, user-only attempt-cap
+adjustments that preserve history (`task.setMaxAttempts`/`swarm.setMaxAttempts`), structured
+immutable versioned handoff snapshots with recipient/latest-version acknowledgement gating
+takeover lease transfer, isolated Git
+worktrees per task and serial integration into the Swarm branch with conflict rework; completed
+branches are auto-integrated by the maintenance thread and dependent tasks branch from the
+integration branch. Set
+`swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
+the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
+Approvals). The New Swarm dialog can apply a built-in, user or project team template (`template.list`
+populates it at open time) or let the Runtime auto-select one from the goal text. Runtime-managed workers can be launched with `worker.spawn` / stopped with
+`worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
+commands in worktrees with fenced leases and renews them while commands execute. The desktop
+window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as
+Bearer, CSP restricted to Tauri origins). Member-scoped Agent tool sessions (`member.session.create`/`revoke`) let workers and
+authorized members propose work, message, report progress/deliverables and complete/fail tasks via
+`agent.call` with forced caller identity; privileged methods are rejected and every allowed or
+denied call is audited (`agent.called`/`agent.denied`). Managed worker environments are sanitized, broker
+references never persist/expose values, authorized HTTP/HTTPS broker requests inject credentials
+only inside the Runtime with redirects disabled and bounded responses, and macOS/Linux/Windows
+workers run under OS-enforced write/network confinement (with explicit degraded status where the
+native mechanism is unavailable).
+
+`broker.request` goes through the same Action Ledger begin path as every other governed action:
+the `broker.http` intent is created by the shared policy gate, so `swarm.riskPolicy`
+`forbiddenKinds` denies it (`action.denied`, no outbound request) and `requireApprovalKinds`
+(or a high-risk declaration) creates a pending approval that must be approved before the HTTP
+call is dispatched. Task-scoped requests (`taskId`) require an active lease owned by the calling
+member — pass `leaseId` + `fencingToken` for an explicit fence — and requests carrying an
+`idempotencyKey` reuse the original action instead of sending a second request: pending approvals
+stay gated until decided, in-flight duplicates conflict, and completed duplicates return the
+recorded outcome with `duplicate: true` without touching the network. An approval-gated request
+is retried with the same `idempotencyKey` after `approval.decide` approves it.
+
 ## Using Tango inside an editor (ACP)
 
 Zed and other editors that speak the [Agent Client Protocol](https://agentclientprotocol.com/)
@@ -1094,7 +1208,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/btw <question>` | Ask about the current context without tools. The answer isn't saved. *Waits for the turn* |
 | `/solo <prompt>` | Send just this prompt with no context at all — no history, no system prompt, no tools. The answer opens in a read-only viewer and isn't saved. *Waits for the turn* |
 | `/solo-sys <prompt>` | The same bare request but with the system prompt (working rules, environment) — no conversation history, no tools. *Waits for the turn* |
-| `/todo [内容\|编号\|rm 编号\|update\|show\|hide]` | **The list holds explicit to-do items only** — things to DO. It is fed by what you write (`/todo 买菜`, and the notes kept per directory in `~/.tango/todos.json`) and by what the model marks itself (`?choice` → ❓, `?suggest`, `?todos`) — **provided the mark names something**. A `?choice` block that opens with no question of its own is not parked either: the panel titles itself 「Tango 在等你选择」, and that sentence describes the interface rather than any decision, so it can title a panel that is on screen right now but must not sit in the list as an item to do. The panel still arms from the bare block (the ask stays answerable, and the options remain in the chat); only the row is skipped. Nothing is inferred from punctuation any more: a reply that merely ends on a question mark records nothing, and an offer to do something extra (「要不要我顺手把权重预先下载好？」, `Shall I also pre-download it?`) records nothing either — the answer to an offer is usually 不用了, and a row reads as work you owe. The sentence stays fully visible in the chat; only the list skips it. The shape rule applies to the model's own blocks too, so a `?todos` line phrased as a question or an offer is skipped **out loud** (`（N 条是提问或提议，不是待办，未记入）`) rather than dropped silently, and a question-shaped `?suggest` says the same thing. It is deliberately narrow to the model's own first person, so a line about what the *work* needs (`预下载 DINOv3 权重`, `这个字段要必填吗，先按必填处理`) is never mistaken for an offer. `/todo` (bare) opens the **manager inside the input box**; `/todo 2` **goes and does row 2** (Enter on a note sends its text as the next prompt, plus a `?done` instruction only the model sees — the note stays marked ⚙ until the reply actually carries `?done`, so completion is judged by the work, not by the Enter); **`/todo rm 2` drops row 2** by number; **`/todo clear` empties the whole list** — and because that includes your own saved notes, it is a two-send action: the first says how many rows of each kind would go and warns the notes leave `todos.json` too, the second does it. The arm holds the *count*, so if the list changed in between the second send re-arms instead of clearing on the strength of a confirmation about a different list; Esc cancels it, as with `/editlast`. **`/todo update` has the model review the whole list** against what the session actually did and answer with `?prune` (rows already solved along the way, or moot — one number per line) and optionally `?todos` (new steps the work turned up). The panel stands above the input by default whenever anything is on the list (`/todo hide` closes it and is remembered). In the manager the kept `/someday` ideas sit under a `── 备查 ──` rule with `[转待办]`/`[删除]`, removed **by id** rather than by number so a list that changed underneath cannot delete the wrong row; `x` ([完成]) completes a note by hand and removes it from the list and the file, `d` drops a row without completing it, and the manager closes on its own if that was the last one. Esc/`q` closes it; typing `/` steps the list aside so a command can be written without closing it first. For `/todo update` the review prompt numbers rows exactly as the panel shows them, and the numbers are resolved against the list **as sent**, so a list that shifted underneath cannot move a deletion onto an innocent row; the review is consumed once, so a replayed `?prune` (a `/resume` redraw) deletes nothing, and a `?prune` with no review pending is ignored rather than obeyed. An empty list sends no prompt. |
+| `/todo [内容\|编号[补充]\|rm 编号\|update\|show\|hide]` | **The list holds explicit to-do items only** — things to DO. It is fed by what you write (`/todo 买菜`, and the notes kept per directory in `~/.tango/todos.json`) and by what the model marks itself (`?choice` → ❓, `?suggest`, `?todos`) — **provided the mark names something**. A `?choice` block that opens with no question of its own is not parked either: the panel titles itself 「Tango 在等你选择」, and that sentence describes the interface rather than any decision, so it can title a panel that is on screen right now but must not sit in the list as an item to do. The panel still arms from the bare block (the ask stays answerable, and the options remain in the chat); only the row is skipped. Nothing is inferred from punctuation any more: a reply that merely ends on a question mark records nothing, and an offer to do something extra (「要不要我顺手把权重预先下载好？」, `Shall I also pre-download it?`) records nothing either — the answer to an offer is usually 不用了, and a row reads as work you owe. The sentence stays fully visible in the chat; only the list skips it. The shape rule applies to the model's own blocks too, so a `?todos` line phrased as a question or an offer is skipped **out loud** (`（N 条是提问或提议，不是待办，未记入）`) rather than dropped silently, and a question-shaped `?suggest` says the same thing. It is deliberately narrow to the model's own first person, so a line about what the *work* needs (`预下载 DINOv3 权重`, `这个字段要必填吗，先按必填处理`) is never mistaken for an offer. `/todo` (bare) opens the **manager inside the input box**; `/todo 2` **goes and does row 2**, and `/todo 2 只跑登录测试` adds a one-run supplement after the original task (the saved row and `?done` identity remain the original note) (Enter on a note sends its text as the next prompt, plus a `?done` instruction only the model sees — the note stays marked ⚙ until the reply actually carries `?done`, so completion is judged by the work, not by the Enter); **`/todo rm 2` drops row 2** by number; **`/todo clear` empties the whole list** — and because that includes your own saved notes, it is a two-send action: the first says how many rows of each kind would go and warns the notes leave `todos.json` too, the second does it. The arm holds the *count*, so if the list changed in between the second send re-arms instead of clearing on the strength of a confirmation about a different list; Esc cancels it, as with `/editlast`. **`/todo update` has the model review the whole list** against what the session actually did and answer with `?prune` (rows already solved along the way, or moot — one number per line) and optionally `?todos` (new steps the work turned up). The panel stands above the input by default whenever anything is on the list (`/todo hide` closes it and is remembered). In the manager the kept `/someday` ideas sit under a `── 备查 ──` rule with `[转待办]`/`[删除]`, removed **by id** rather than by number so a list that changed underneath cannot delete the wrong row; `x` ([完成]) completes a note by hand and removes it from the list and the file, `d` drops a row without completing it, and the manager closes on its own if that was the last one. Esc/`q` closes it; typing `/` steps the list aside so a command can be written without closing it first. For `/todo update` the review prompt numbers rows exactly as the panel shows them, and the numbers are resolved against the list **as sent**, so a list that shifted underneath cannot move a deletion onto an innocent row; the review is consumed once, so a replayed `?prune` (a `/resume` redraw) deletes nothing, and a `?prune` with no review pending is ignored rather than obeyed. An empty list sends no prompt. |
 
 ### Context, memory and skills
 
@@ -1152,7 +1266,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/hygiene` | The skills/MCP manager: lists **every** skill and MCP server in three groups — 闲置 idle (unused ≥ `hygieneDays`, default 14), 已关闭 closed, 活跃 active — each header with its count and estimated token cost per request, biggest savings first. Type to filter; Enter on a row closes it (or reopens a closed one, ✓ marks closed). Action rows: 关闭全部闲置 closes all idle items reversibly, 重开全部已关闭 brings everything back, 闲置阈值 steps the idle threshold with ←→ (7/14/30/60/90, saved to `hygieneDays`), 自动提醒 toggles the idle reminder (`hygieneSnooze`). Closing a skill drops it from the system prompt at once; an MCP server's close/reopen applies after `/restart` |
 | `/bubble-fill [on\|off]` | Tint the user bubble's background (config `bubbleFill`). Default off: the bubble is a rounded border only, no fill; bare toggles |
 | `/bubble [on\|off]` | User messages as right-aligned bubbles (on) or full-width (off) |
-| `/statusline [tpl\|off]` | Custom status bar, e.g. `/statusline {model} {tps} {pct} {cost}`. Like the default bottom bar, `{tps}` shows the current model's latest main response speed (e.g. `42.5 tok/s`), even while idle. It stays blank until a timed response reports output tokens. |
+| `/statusline [tpl\|off]` | Custom status bar, e.g. `/statusline {model} {tps} {pct} {cost} {swarm}`. The default chat status bar also shows a compact Swarm summary (`swarm N▶ …`) when a local Swarm Runtime is already configured/running; `{swarm}` exposes the same text in custom statuslines. Like the default bottom bar, `{tps}` shows the current model's latest main response speed (e.g. `42.5 tok/s`), even while idle. It stays blank until a timed response reports output tokens. |
 | `/language [zh\|en\|auto]` | The language of Tango's own text — menus, pickers, hints, notices, the words of the work text above the input — in Chinese or English; the model's answers, tool output and command names are never translated. Bare: a picker (自动 · 中文 · English). With an argument it switches at once and saves it to config.json, so the next start keeps it; what is already on screen stays as it was. `auto` (the default) reads `LC_ALL`, `LC_MESSAGES`, `LANG` in that order: a `zh` locale is Chinese, anything else English — a shell with `LANG=en_US.UTF-8` gets English until you say `/language zh`. `tango --language zh` covers one run without saving |
 | `/theme [dark\|light\|auto]` | Switch theme (saved). Bare: picker. `auto` follows the terminal background (OSC 11 at startup, then `COLORFGBG`) |
 | `/mouse [on\|off]` | Mouse capture. Off gives native terminal selection |

@@ -56,6 +56,7 @@ pub mod session_search;
 pub mod shell;
 pub mod skills;
 pub mod spin;
+pub mod swarm_model_stdio;
 pub mod task;
 pub mod thinktag;
 pub mod tool_brief;

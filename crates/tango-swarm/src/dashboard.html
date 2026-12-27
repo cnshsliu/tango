@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tango Swarm Command Center</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #2b3442;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #4f9cf9; --good: #3fb950;
+    --warn: #d29922; --bad: #f85149; --purple: #bc8cff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+  header .pill { padding: 3px 10px; border-radius: 999px; background: var(--panel2); color: var(--muted); font-size: 12px; }
+  header .pill.running { color: var(--good); border: 1px solid #245332; }
+  header .spacer { flex: 1; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 22px; background: #111722; border-bottom: 1px solid var(--line); }
+  select, input, button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px; font-size: 13px; }
+  button { cursor: pointer; }
+  button.primary { background: #1f6feb; border-color: #388bfd; }
+  button.good { border-color: #2ea043; color: #7ee787; }
+  button.bad { border-color: #da3633; color: #ffa198; }
+  button:hover { filter: brightness(1.15); }
+  nav { display: flex; gap: 4px; padding: 10px 22px 0; background: #111722; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  nav button { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); padding: 9px 14px; }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); }
+  main { padding: 20px 22px 40px; max-width: 1400px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); }
+  .card .big { font-size: 26px; font-weight: 650; }
+  .card .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); background: #121925; }
+  tr:last-child td { border-bottom: none; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: var(--panel2); border: 1px solid var(--line); }
+  .badge.completed, .badge.merged, .badge.satisfied, .badge.approved, .badge.idle { color: var(--good); border-color: #245332; }
+  .badge.in_progress, .badge.assigned, .badge.review, .badge.guarded, .badge.running, .badge.busy { color: var(--accent); border-color: #234b7a; }
+  .badge.paused, .badge.pending, .badge.rework, .badge.pause_requested, .badge.blocked, .badge.pending_approval { color: var(--warn); border-color: #5c4615; }
+  .badge.failed, .badge.conflict, .badge.cancelled, .badge.denied, .badge.exhausted { color: var(--bad); border-color: #6e221f; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .empty { color: var(--muted); padding: 18px; text-align: center; background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; }
+  #activity-list { max-height: 560px; overflow-y: auto; }
+  .event { display: grid; grid-template-columns: 76px 170px 1fr; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .event:last-child { border-bottom: none; }
+  .event .kind { color: var(--purple); font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  .event .payload { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  .form-row { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+  .form-row label { color: var(--muted); font-size: 12px; }
+  .section-title { margin: 18px 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+  .task-graph { display: flex; align-items: stretch; gap: 10px; overflow-x: auto; padding: 8px 0; }
+  .graph-col { display: flex; flex-direction: column; gap: 8px; min-width: 180px; }
+  .graph-node { display: flex; flex-direction: column; gap: 5px; text-align: left; background: var(--panel); border: 1px solid var(--line); }
+  .graph-node.critical { border-color: var(--bad); box-shadow: 0 0 0 1px rgba(248,81,73,.35); }
+  .graph-arrow { display: flex; align-items: center; color: var(--muted); }
+  .graph-node span { font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚙︎ Tango Swarm</h1>
+  <span id="runtime-state" class="pill">loading</span>
+  <span id="runtime-meta" class="pill"></span>
+  <div class="spacer"></div>
+  <span id="swarm-summary" class="muted"></span>
+</header>
+<div class="toolbar">
+  <label for="swarm-select" class="muted">Swarm</label>
+  <select id="swarm-select"></select>
+  <button class="primary" id="new-swarm-btn">New Swarm</button>
+  <button id="pause-btn">Pause</button>
+  <button id="resume-btn">Resume</button>
+  <span class="spacer" style="flex:1"></span>
+  <span id="last-refresh" class="muted mono"></span>
+</div>
+<nav id="tabs">
+  <button data-view="overview" class="active">Overview</button>
+  <button data-view="teams">Teams</button>
+  <button data-view="tasks">Tasks</button>
+  <button data-view="activity">Activity</button>
+  <button data-view="deliverables">Deliverables</button>
+  <button data-view="resources">Resources</button>
+  <button data-view="approvals">Approvals</button>
+</nav>
+<main id="content"></main>
+
+<dialog id="new-swarm-dialog">
+  <form method="dialog" id="new-swarm-form">
+    <h3 style="margin-top:0">Create Swarm</h3>
+    <div class="form-row"><label>Goal</label><input id="goal-input" required placeholder="Deliver a tested feature…"></div>
+    <div class="form-row"><label>Team template</label>
+      <select id="template-input">
+        <option value="">— none —</option>
+        <option value="auto">auto-select from goal</option>
+      </select>
+    </div>
+    <div class="form-row"><label>Autonomy</label>
+      <select id="autonomy-input"><option value="guarded">guarded</option><option value="autonomous">autonomous</option><option value="supervised">supervised</option></select>
+    </div>
+    <div class="form-row"><label>Hard budget (CNY)</label><input id="budget-input" type="number" min="0" step="0.5" value="50"></div>
+    <div class="form-row"><label>Project root (optional Git repo)</label><input id="project-input" placeholder="/path/to/repo"></div>
+    <div class="form-row"><label>Base ref</label><input id="base-input" placeholder="main"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="cancel-swarm-btn">Cancel</button>
+      <button type="submit" class="primary">Create</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="detail-dialog">
+  <div style="min-width:480px;max-width:760px">
+    <div class="row" style="justify-content:space-between"><h3 id="detail-title" style="margin:0">Record</h3><button id="detail-close">Close</button></div>
+    <div id="detail-body" style="margin-top:12px"></div>
+  </div>
+</dialog>
+
+<script>
+const state = { runtime: null, swarms: [], swarmId: null, view: 'overview', swarm: null, coordinator: null,
+  deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, templates: [], events: [], messages: [], handoffs: [], lastSeq: 0, loading: false };
+
+function esc(v) { return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function badge(v) { return `<span class="badge ${esc(v)}">${esc(String(v).replaceAll('_',' '))}</span>`; }
+function money(v) { return `¥${Number(v ?? 0).toFixed(2)}`; }
+function time(ms) { if (!ms) return '—'; return new Date(ms).toLocaleTimeString(); }
+
+let embedToken = (() => {
+  const m = /(?:^|[#&])token=([^&]+)/.exec(location.hash || '');
+  if (!m) return '';
+  const token = decodeURIComponent(m[1]);
+  try { sessionStorage.setItem('tango.swarm.token', token); } catch (_) {}
+  history.replaceState(null, '', location.pathname);
+  return token;
+})();
+function authToken() {
+  if (embedToken) return embedToken;
+  try { return sessionStorage.getItem('tango.swarm.token') || ''; } catch (_) { return ''; }
+}
+
+async function rpc(method, params = {}) {
+  const headers = { 'Content-Type': 'application/json', 'X-Tango-Dashboard': '1' };
+  const token = authToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch('/api/rpc', { method: 'POST', headers, body: JSON.stringify({ method, params }) });
+  const data = await res.json().catch(() => ({ ok: false, error: { message: 'invalid response' } }));
+  if (!data.ok) throw new Error((data.error && data.error.message) || 'RPC failed');
+  return data.result;
+}
+
+async function refresh(quiet = false) {
+  if (state.loading) return;
+  state.loading = true;
+  try {
+    const [runtime, swarmsRes, templatesRes] = await Promise.all([rpc('runtime.status'), rpc('swarm.list'), rpc('template.list', {})]);
+    state.runtime = runtime;
+    state.swarms = swarmsRes.swarms || [];
+    state.templates = templatesRes.templates || [];
+    if (!state.swarmId || !state.swarms.some(s => s.swarmId === state.swarmId)) {
+      state.swarmId = state.swarms.length ? state.swarms[0].swarmId : null;
+    }
+    if (state.swarmId) {
+      const sid = state.swarmId;
+      const [bundle, coord, dels, budget, approvals, proposals, disputes, resources, events, messages, handoffs] = await Promise.all([
+        rpc('swarm.get', { swarmId: sid }),
+        rpc('coordinator.status', { swarmId: sid }),
+        rpc('deliverable.list', { swarmId: sid }),
+        rpc('budget.status', { swarmId: sid }),
+        rpc('approval.list', { swarmId: sid }),
+        rpc('proposal.list', { swarmId: sid }),
+        rpc('dispute.list', { swarmId: sid }),
+        rpc('resource.status', {}),
+        rpc('audit.query', { swarmId: sid, afterSeq: 0, limit: 1000 }),
+        rpc('message.list', { swarmId: sid }).catch(() => ({ messages: [] })),
+        rpc('handoff.list', { swarmId: sid }).catch(() => ({ handoffs: [] }))
+      ]);
+      state.swarm = bundle; state.coordinator = coord;
+      state.deliverables = dels.deliverables || []; state.budget = budget;
+      state.approvals = approvals.approvals || [];
+      state.proposals = proposals.proposals || []; state.disputes = disputes.disputes || [];
+      state.resources = resources; state.events = events.events || [];
+      state.messages = messages.messages || []; state.handoffs = handoffs.handoffs || [];
+      state.lastSeq = state.events.length ? state.events[state.events.length - 1].seq : 0;
+    } else {
+      state.swarm = null; state.coordinator = null; state.deliverables = []; state.budget = null; state.approvals = [];
+      state.proposals = []; state.disputes = []; state.resources = null; state.events = [];
+    }
+    renderChrome();
+    if (!quiet) render();
+    updateSocket();
+  } catch (err) {
+    document.getElementById('runtime-state').textContent = 'error';
+    document.getElementById('runtime-state').title = err.message;
+  } finally { state.loading = false; }
+}
+
+async function pollEvents() {
+  if (state.loading || !state.swarmId) return;
+  try {
+    const res = await rpc('audit.query', { swarmId: state.swarmId, afterSeq: state.lastSeq, limit: 300 });
+    const fresh = res.events || [];
+    if (fresh.length) {
+      state.events = state.events.concat(fresh).slice(-1000);
+      state.lastSeq = fresh[fresh.length - 1].seq;
+      if (state.view === 'activity') render();
+    }
+  } catch (_) {}
+}
+
+function renderChrome() {
+  const rt = state.runtime || {};
+  const pill = document.getElementById('runtime-state');
+  pill.textContent = rt.state || 'unavailable';
+  pill.className = `pill ${rt.state || ''}`;
+  document.getElementById('runtime-meta').textContent = rt.runtimeVersion ? `v${rt.runtimeVersion} · schema ${rt.schemaVersion}` : '';
+  const sel = document.getElementById('swarm-select');
+  sel.innerHTML = state.swarms.length ? state.swarms.map(s =>
+    `<option value="${esc(s.swarmId)}" ${s.swarmId === state.swarmId ? 'selected' : ''}>${esc(s.goal.slice(0, 48))} (${esc(s.state)})</option>`
+  ).join('') : '<option value="">no swarms yet</option>';
+  const sw = state.swarm && state.swarm.swarm;
+  document.getElementById('swarm-summary').textContent = sw ? `${sw.goal}` : 'Create a Swarm to begin';
+  document.getElementById('last-refresh').textContent = 'updated ' + new Date().toLocaleTimeString();
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+}
+
+function render() {
+  const root = document.getElementById('content');
+  switch (state.view) {
+    case 'overview': root.innerHTML = viewOverview(); break;
+    case 'teams': root.innerHTML = viewTeams(); break;
+    case 'tasks': root.innerHTML = viewTasks(); break;
+    case 'activity': root.innerHTML = viewActivity(); break;
+    case 'deliverables': root.innerHTML = viewDeliverables(); break;
+    case 'resources': root.innerHTML = viewResources(); break;
+    case 'approvals': root.innerHTML = viewApprovals(); break;
+  }
+  bindActions();
+}
+
+function viewOverview() {
+  const s = state.swarm && state.swarm.swarm;
+  if (!s) return '<div class="empty">No Swarm selected. Click “New Swarm” to create one.</div>';
+  const c = state.coordinator || {};
+  const criteria = state.swarm.acceptanceStates || [];
+  const done = criteria.filter(x => x.status === 'satisfied').length;
+  return `
+    <div class="grid">
+      <div class="card"><h3>State</h3><div class="big">${badge(s.state)}</div><div class="sub">${esc(s.autonomy)} · ${esc(s.topology)}</div></div>
+      <div class="card"><h3>Goal</h3><div style="font-size:15px;line-height:1.45">${esc(s.goal)}</div><div class="sub mono">${esc(s.swarmId)}</div></div>
+      <div class="card"><h3>Budget</h3><div class="big">${money(s.spentCny)} <span class="muted" style="font-size:14px">/ ${money(s.budgetCny)}</span></div><div class="sub">hard CNY limit · ${esc(s.autonomy)}</div></div>
+      <div class="card"><h3>Progress</h3><div class="big">${c.completedTasks || 0}<span class="muted" style="font-size:14px"> / ${(c.completedTasks || 0) + (c.activeTasks || 0) + (c.pendingTasks || 0) + (c.failedTasks || 0)} tasks</span></div><div class="sub">${c.activeLeases || 0} active leases</div></div>
+      <div class="card"><h3>Acceptance</h3><div class="big">${done} / ${criteria.length}</div><div class="sub">required criteria satisfied</div></div>
+      <div class="card"><h3>Integration</h3><div class="mono">${esc(s.integrationBranch || '—')}</div><div class="sub">user branch is never modified automatically</div></div>
+    </div>
+    <div class="section-title">Acceptance criteria</div>
+    ${criteria.length ? `<table><thead><tr><th>Criterion</th><th>Status</th><th>Updated</th><th>By</th></tr></thead><tbody>
+      ${criteria.map(x => `<tr><td class="mono">${esc(x.criterionId)}</td><td>${badge(x.status)}</td><td>${time(x.updatedAtMs)}</td><td>${esc(x.updatedBy || '—')}</td></tr>`).join('')}
+    </tbody></table>` : '<div class="empty">No acceptance criteria configured.</div>'}
+  `;
+}
+
+function swarmHierarchy() {
+  const byId = new Map(state.swarms.map(sw => [sw.swarmId, sw]));
+  const children = new Map();
+  for (const sw of state.swarms) {
+    const parent = sw.parentSwarmId || sw.parent_swarm_id || '';
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(sw);
+  }
+  const rows = [];
+  function walk(parent, depth) {
+    for (const sw of (children.get(parent) || [])) {
+      if (!byId.has(sw.swarmId)) continue;
+      rows.push({ sw, depth });
+      walk(sw.swarmId, depth + 1);
+    }
+  }
+  const roots = state.swarms.filter(sw => !sw.parentSwarmId || !byId.has(sw.parentSwarmId));
+  for (const root of roots) { rows.push({ sw: root, depth: 0 }); walk(root.swarmId, 1); }
+  if (!rows.length) for (const sw of state.swarms) rows.push({ sw, depth: 0 });
+  return rows;
+}
+
+function viewTeams() {
+  const members = (state.swarm && state.swarm.members) || [];
+  const hierarchy = swarmHierarchy().map(({sw, depth}) =>
+    `<tr><td style="padding-left:${12 + depth * 22}px"><strong>${depth ? '└ ' : ''}${esc(sw.goal)}</strong><div class="mono muted">${esc(sw.swarmId)}</div></td><td>${badge(sw.state)}</td><td>${esc(sw.autonomy || '—')}</td><td>${esc(sw.templateId || '—')}</td><td class="mono">${state.swarmId === sw.swarmId ? 'selected' : '—'}</td></tr>`
+  ).join('');
+  const byRole = {};
+  for (const m of members) (byRole[m.role] ||= []).push(m);
+  const roleSummary = Object.keys(byRole).sort().map(role => `<span class="badge">${esc(role)} · ${byRole[role].length}</span>`).join(' ');
+  return `<div class="section-title">Team / Swarm hierarchy</div>
+  <table id="team-hierarchy"><thead><tr><th>Swarm / team</th><th>State</th><th>Autonomy</th><th>Template</th><th>Context</th></tr></thead><tbody>${hierarchy || '<tr><td colspan="5" class="muted">No swarms</td></tr>'}</tbody></table>
+  <div class="section-title">Current team roles ${roleSummary}</div>
+  <table id="member-table"><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Allowed dirs</th><th>Allowed tools</th><th>Budget</th><th>Last heartbeat</th><th>Record</th></tr></thead><tbody>
+    ${members.map(m => `<tr><td><strong>${esc(m.name)}</strong><div class="mono muted">${esc(m.memberId)}</div></td>
+      <td>${esc(m.role)}</td><td>${esc(m.kind)}</td><td>${badge(m.status)}</td><td>${esc(m.model || '—')}</td>
+      <td class="mono">${esc((m.capabilities || []).join(', ') || '—')}</td>
+      <td class="mono">${esc((m.allowedDirs || []).join(', ') || '—')}</td>
+      <td class="mono">${esc((m.allowedTools || []).join(', ') || '—')}</td>
+      <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td>
+      <td><button data-member-detail="${esc(m.memberId)}">Open</button></td></tr>`).join('') || '<tr><td colspan="11" class="muted">No members</td></tr>'}
+  </tbody></table>`;
+}
+function taskGraph(tasks) {
+  const byId = new Map(tasks.map(t => [t.taskId, t]));
+  const memo = new Map();
+  function critical(t, seen = new Set()) {
+    if (memo.has(t.taskId)) return memo.get(t.taskId);
+    if (seen.has(t.taskId)) return { length: 1, path: [t.taskId] };
+    seen.add(t.taskId);
+    let best = { length: 1, path: [t.taskId] };
+    for (const dep of (t.dependencies || [])) {
+      const parent = byId.get(dep);
+      if (!parent) continue;
+      const candidate = critical(parent, new Set(seen));
+      if (candidate.length + 1 > best.length) best = { length: candidate.length + 1, path: [...candidate.path, t.taskId] };
+    }
+    memo.set(t.taskId, best);
+    return best;
+  }
+  let criticalPath = [];
+  for (const t of tasks) {
+    const c = critical(t);
+    if (c.length > criticalPath.length) criticalPath = c.path;
+  }
+  const levels = new Map();
+  function level(t, seen = new Set()) {
+    if (levels.has(t.taskId)) return levels.get(t.taskId);
+    if (seen.has(t.taskId)) return 0;
+    seen.add(t.taskId);
+    let l = 0;
+    for (const dep of (t.dependencies || [])) { const p = byId.get(dep); if (p) l = Math.max(l, level(p, new Set(seen)) + 1); }
+    levels.set(t.taskId, l);
+    return l;
+  }
+  for (const t of tasks) level(t);
+  const maxLevel = Math.max(0, ...levels.values());
+  const cols = [];
+  for (let i = 0; i <= maxLevel; i++) cols.push(tasks.filter(t => levels.get(t.taskId) === i));
+  const graph = cols.map((col, idx) => `<div class="graph-col"><div class="muted mono">L${idx}</div>${col.map(t => {
+    const crit = criticalPath.includes(t.taskId);
+    return `<button class="graph-node ${crit ? 'critical' : ''}" data-task-detail="${esc(t.taskId)}"><strong>${esc(t.title)}</strong><span>${badge(t.status)}${crit ? ' <span class="badge failed">critical</span>' : ''}</span><span class="mono muted">${(t.dependencies || []).map(d => '← ' + d.slice(-6)).join(' ') || 'root'}</span></button>`;
+  }).join('') || '<div class="muted">—</div>'}</div>`).join('<div class="graph-arrow">→</div>');
+  return `<div id="task-graph" class="task-graph">${graph || '<div class="empty">No task graph</div>'}</div>
+    <div class="sub muted">Critical path: ${criticalPath.length ? criticalPath.map(id => esc(byId.get(id)?.title || id)).join(' → ') : '—'}</div>
+    <div class="sub muted">Blocked chain: ${tasks.filter(t => t.status === 'blocked' || (t.dependencies || []).some(d => byId.get(d) && byId.get(d).status !== 'completed')).map(t => esc(t.title)).join(', ') || 'none'}</div>`;
+}
+
+function viewTasks() {
+  const tasks = (state.swarm && state.swarm.tasks) || [];
+  return `${taskGraph(tasks)}
+  <div class="section-title">Task records</div>
+  <table id="task-table"><thead><tr><th>Task</th><th>State / Dependencies</th><th>Risk</th><th>Assignee</th><th>Attempt</th><th>Lease</th><th>Review</th><th>Actions</th></tr></thead><tbody>
+    ${tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="mono muted">${esc(t.taskId)}</div></td>
+      <td>${badge(t.status)}<div class="mono muted">${esc((t.dependencies || []).join(', ') || 'no deps')}</div></td><td>${badge(t.risk)}</td><td class="mono">${esc(t.assigneeMemberId || '—')}</td>
+      <td>${t.attempt}${t.maxAttempts ? ' / ' + t.maxAttempts : ''}</td><td class="mono">${esc(t.leaseId || '—')}</td>
+      <td>${t.reviewPassed ? '✓ ' + esc(t.reviewedBy || '') : '—'}</td>
+      <td><button data-task-detail="${esc(t.taskId)}">Open</button></td></tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks</td></tr>'}
+  </tbody></table>`;
+}
+function viewActivity() {
+  const decisions = state.events.filter(e => /(approval|proposal|dispute|decision|handoff)/.test(e.kind));
+  return `<div class="section-title">Realtime events</div><input id="event-filter" placeholder="filter events by kind or payload">
+  <div id="activity-list">${state.events.length ? state.events.slice().reverse().map(e =>
+    `<div class="event" data-kind="${esc(e.kind)}"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
+  ).join('') : '<div class="empty">No events yet</div>'}</div>
+  <div class="section-title">Messages & communication (${state.messages.length})</div>
+  <table id="message-table"><thead><tr><th>Message</th><th>Intent</th><th>From → To</th><th>Task / Correlation</th><th>Status</th><th>Payload</th></tr></thead><tbody>
+    ${state.messages.slice().reverse().map(m => `<tr><td class="mono">${esc(m.messageId)}</td><td>${esc(m.intent)}</td><td class="mono">${esc((m.senderMemberId || '—') + ' → ' + (m.recipientMemberId || m.groupName || 'all'))}</td><td class="mono">${esc((m.taskId || '—') + ' / ' + (m.correlationId || '—'))}</td><td>${badge(m.status)}</td><td class="mono">${esc(JSON.stringify(m.payload || {})).slice(0, 220)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No messages</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Decisions (${decisions.length})</div>
+  <div class="row">${decisions.slice(-20).map(e => `<span class="badge">${esc(e.kind)}</span>`).join('') || '<span class="muted">No decisions yet</span>'}</div>
+  <div class="section-title">Handoffs (${state.handoffs.length})</div>
+  <table id="handoff-table"><thead><tr><th>Handoff</th><th>Task</th><th>Version</th><th>From → To</th><th>Acknowledged</th><th>Created</th></tr></thead><tbody>
+    ${state.handoffs.map(h => `<tr><td class="mono">${esc(h.handoffId || h.id || '—')}</td><td class="mono">${esc(h.taskId)}</td><td>v${h.version}</td><td class="mono">${esc((h.fromMemberId || '—') + ' → ' + (h.toMemberId || '—'))}</td><td>${h.acknowledgedAtMs ? time(h.acknowledgedAtMs) : 'pending'}</td><td>${time(h.createdAtMs)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No handoffs</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewDeliverables() {
+  return `<table><thead><tr><th>Deliverable</th><th>Task</th><th>Kind</th><th>Reference</th><th>Summary</th><th>Created</th></tr></thead><tbody>
+    ${state.deliverables.map(d => `<tr><td class="mono">${esc(d.deliverableId)}</td><td class="mono">${esc(d.taskId)}</td>
+      <td>${esc(d.kind)}</td><td class="mono">${esc(d.digest || d.refUri || '—')}</td><td>${esc(d.summary || '—')}</td><td>${time(d.createdAtMs)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No deliverables yet</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewResources() {
+  const b = state.budget || { budgetCny: 0, spentCny: 0, remainingCny: 0, members: [] };
+  const g = state.resources || {};
+  const pct = b.budgetCny > 0 ? Math.min(100, Math.round((b.spentCny / b.budgetCny) * 100)) : 0;
+  const barColor = pct > 90 ? 'var(--bad)' : pct > 70 ? 'var(--warn)' : 'var(--good)';
+  const cap = g.globalMaxConcurrency || 0;
+  return `<div class="grid">
+    <div class="card"><h3>Spent</h3><div class="big">${money(b.spentCny)}</div><div class="sub">of ${money(b.budgetCny)} hard budget</div>
+      <div style="height:8px;background:#222c3a;border-radius:4px;margin-top:12px"><div style="height:8px;width:${pct}%;background:${barColor};border-radius:4px"></div></div></div>
+    <div class="card"><h3>Remaining</h3><div class="big">${money(b.remainingCny)}</div><div class="sub">costs recorded in CNY</div></div>
+    <div class="card"><h3>Concurrency</h3><div class="big">${(state.coordinator || {}).activeLeases || 0}</div><div class="sub">active leases · max ${state.swarm?.swarm.maxConcurrency || '—'} · global ${cap || '∞'} · queued ${g.queuedTasks ?? 0}</div>${(g.globalCapacityReached) ? '<div class="sub" style="color:var(--warn)">global capacity reached — tasks queued</div>' : ''}</div>
+    <div class="card"><h3>Runtime</h3><div class="big">${state.runtime?.activeProcesses ?? 0}</div><div class="sub">supervised processes · ${state.runtime?.activeSubscriptions ?? 0} subscriptions</div></div>
+  </div>
+  <div class="section-title">Swarm load</div>
+  <table><thead><tr><th>Swarm</th><th>State</th><th>Active leases</th><th>Max</th><th>Waiting tasks</th><th>Spent / budget</th></tr></thead><tbody>
+    ${(g.swarms || []).map(s => `<tr><td class="mono">${esc(s.swarmId)}</td><td>${badge(s.state)}</td><td>${s.activeLeases}</td><td>${s.maxConcurrency}</td><td>${s.waitingTasks}</td><td>${money(s.spentCny)} / ${s.budgetCny ? money(s.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No swarms</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Adjust budget & concurrency</div>
+  <div class="row card">
+    <label>Swarm budget (CNY) <input id="budget-adjust-input" type="number" min="0" step="0.5" value="${b.budgetCny ?? 0}"></label>
+    <button class="primary" id="budget-adjust-btn">Set budget</button>
+    <label>Swarm concurrency <input id="concurrency-adjust-input" type="number" min="1" step="1" value="${state.swarm?.swarm.maxConcurrency || 1}"></label>
+    <button id="concurrency-adjust-btn">Set concurrency</button>
+  </div>
+  <div class="section-title">Member budgets</div>
+  <table><thead><tr><th>Member</th><th>Spent</th><th>Budget</th></tr></thead><tbody>
+    ${(b.members || []).map(m => `<tr><td class="mono">${esc(m.memberId)}</td><td>${money(m.spentCny)}</td><td>${m.budgetCny ? money(m.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No members</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewApprovals() {
+  const proposals = state.proposals || [];
+  const disputes = state.disputes || [];
+  return `<div class="section-title">Pending & decided approvals</div>
+  <table><thead><tr><th>Approval</th><th>Kind</th><th>Requested by</th><th>Subject</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+    ${state.approvals.map(a => `<tr><td class="mono">${esc(a.approvalId)}</td><td>${esc(a.kind)}</td><td>${esc(a.requestedBy || '—')}</td>
+      <td class="mono">${esc(JSON.stringify(a.subject)).slice(0, 160)}</td><td>${badge(a.status)}</td>
+      <td>${a.status === 'pending' ? `<div class="row"><button class="good" data-approve="${esc(a.approvalId)}">Approve</button><button class="bad" data-deny="${esc(a.approvalId)}">Deny</button></div>` : esc(a.decidedBy ? `by ${a.decidedBy}` : '—')}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No approvals</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Proactive proposals</div>
+  <table><thead><tr><th>Proposal</th><th>Kind</th><th>Proposer</th><th>Task</th><th>Status</th><th>Priority</th><th>Decision</th></tr></thead><tbody>
+    ${proposals.map(p => `<tr><td class="mono">${esc(p.proposalId)}<div class="muted">${esc(p.contentDigest || '').slice(0, 12)}</div></td>
+      <td>${esc(p.kind)}</td><td class="mono">${esc(p.proposerMemberId || '—')}</td><td class="mono">${esc(p.taskId || '—')}</td>
+      <td>${badge(p.status)}</td><td>${p.priority ?? 0}</td>
+      <td>${p.decidedBy ? `${esc(p.decision || '')} by ${esc(p.decidedBy)}${p.reason ? ' · ' + esc(p.reason) : ''}` : '—'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No proposals</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Dispute arbitration</div>
+  <table><thead><tr><th>Dispute</th><th>Title</th><th>Category</th><th>Tier</th><th>Status</th><th>Blocked tasks</th><th>Decisions</th></tr></thead><tbody>
+    ${disputes.map(d => `<tr><td class="mono">${esc(d.disputeId)}</td><td>${esc(d.title)}</td><td>${esc(d.category)}${d.requiresUser ? ' · user required' : ''}</td>
+      <td>${esc(d.tier || 'L1')}</td><td>${badge(d.status)}</td>
+      <td class="mono">${esc(((d.blockedTasks || []).map(b => b.taskId).join(', ')) || '—')}</td>
+      <td>${(d.decisions || []).length}${(d.decisions || []).length ? ` · ${esc(d.decisions[d.decisions.length - 1].tier || '')} ${esc(d.decisions[d.decisions.length - 1].decision || '')} — ${esc(d.decisions[d.decisions.length - 1].reason || '')}` : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No disputes</td></tr>'}
+  </tbody></table>`;
+}
+
+function updateSocket() {
+  if (state.view === 'activity') {
+    const list = document.getElementById('activity-list');
+    if (list) list.innerHTML = state.events.length ? state.events.slice().reverse().map(e =>
+      `<div class="event"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
+    ).join('') : '<div class="empty">No events yet</div>';
+  }
+}
+
+async function openRecord(kind, id) {
+  const dialog = document.getElementById('detail-dialog');
+  const title = document.getElementById('detail-title');
+  const body = document.getElementById('detail-body');
+  try {
+    if (kind === 'task') {
+      const detail = await rpc('task.get', { taskId: id });
+      const task = detail.task || {};
+      title.textContent = 'Task ' + (task.title || id);
+      const blockers = (detail.dependencies || []).filter(d => (detail.tasks || []).find(t => t.taskId === d && t.status !== 'completed'));
+      body.innerHTML = `<div class="row">${badge(task.status)} ${badge(task.risk)} <span class="mono">${esc(id)}</span></div>
+        <p>${esc(task.description || '')}</p>
+        <table><tbody>
+          <tr><th>Assignee</th><td class="mono">${esc(task.assigneeMemberId || '—')}</td></tr>
+          <tr><th>Lease</th><td class="mono">${esc(task.leaseId || '—')}</td></tr>
+          <tr><th>Branch / worktree</th><td class="mono">${esc((task.branch || '—') + ' / ' + (task.worktreePath || '—'))}</td></tr>
+          <tr><th>Dependencies</th><td class="mono">${esc((detail.dependencies || []).join(', ') || 'none')}</td></tr>
+          <tr><th>Blockers</th><td class="mono">${esc(blockers.join(', ') || 'none')}</td></tr>
+          <tr><th>Acceptance</th><td class="mono">${esc(JSON.stringify(detail.acceptanceStates || []))}</td></tr>
+        </tbody></table>
+        <div class="row" style="margin-top:12px">
+          <select id="takeover-member">${((state.swarm && state.swarm.members) || []).map(m => `<option value="${esc(m.memberId)}">${esc(m.name)} (${esc(m.role)})</option>`).join('')}</select>
+          <button id="task-takeover-btn" data-task="${esc(id)}">Take over lease</button>
+          ${task.leaseId ? `<button class="bad" id="task-release-btn" data-lease="${esc(task.leaseId)}" data-token="${Number((detail.leases || []).slice(-1)[0]?.fencingToken || 0)}">Release lease</button>` : ''}
+          <button id="task-budget-btn" data-task="${esc(id)}">Set task budget</button>
+          <button id="task-attempts-btn" data-task="${esc(id)}">Set max attempts</button>
+        </div>`;
+      bindTaskDetailActions();
+    } else if (kind === 'member') {
+      const grants = await rpc('member.grants', { memberId: id }).catch(() => ({}));
+      const member = ((state.swarm && state.swarm.members) || []).find(m => m.memberId === id) || { memberId: id };
+      title.textContent = 'Member ' + (member.name || id);
+      body.innerHTML = `<table><tbody>
+        ${Object.entries(member).map(([k, v]) => `<tr><th>${esc(k)}</th><td class="mono">${esc(typeof v === 'object' ? JSON.stringify(v) : String(v))}</td></tr>`).join('')}
+        <tr><th>Grants history</th><td class="mono">${esc(JSON.stringify(grants))}</td></tr>
+      </tbody></table>
+      <div class="row" style="margin-top:12px">
+        <input id="grant-cap-input" placeholder="capability to grant"><button id="member-grant-btn" data-member="${esc(id)}">Grant capability</button>
+        <input id="revoke-cap-input" placeholder="capability to revoke"><button class="bad" id="member-revoke-btn" data-member="${esc(id)}">Revoke</button>
+        <button id="member-pause-btn" data-member="${esc(id)}">Pause member</button>
+        <button id="member-resume-btn" data-member="${esc(id)}">Resume member</button>
+      </div>`;
+      bindMemberDetailActions();
+    }
+    if (!dialog.open) dialog.showModal();
+  } catch (err) { title.textContent = 'Error'; body.textContent = err.message; if (!dialog.open) dialog.showModal(); }
+}
+
+function bindTaskDetailActions() {
+  document.querySelectorAll('#task-takeover-btn').forEach(btn => btn.onclick = async () => {
+    const toMemberId = document.getElementById('takeover-member').value;
+    await rpc('task.takeover', { taskId: btn.dataset.task, toMemberId, authorizedBy: 'dashboard-user' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#task-release-btn').forEach(btn => btn.onclick = async () => {
+    await rpc('task.release', { leaseId: btn.dataset.lease, fencingToken: Number(btn.dataset.token), reason: 'released in dashboard' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#task-budget-btn').forEach(btn => btn.onclick = async () => {
+    const value = window.prompt('Task hard budget CNY (0 = no cap)');
+    if (value === null) return;
+    await rpc('task.setBudget', { taskId: btn.dataset.task, budgetCny: Number(value), changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#task-attempts-btn').forEach(btn => btn.onclick = async () => {
+    const value = window.prompt('Task max attempts');
+    if (value === null) return;
+    await rpc('task.setMaxAttempts', { taskId: btn.dataset.task, maxAttempts: Number(value), changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+}
+
+function bindMemberDetailActions() {
+  document.querySelectorAll('#member-grant-btn').forEach(btn => btn.onclick = async () => {
+    const capability = document.getElementById('grant-cap-input').value.trim();
+    if (!capability) return;
+    await rpc('member.grant', { memberId: btn.dataset.member, capability, grantedBy: 'dashboard-user', reason: 'dashboard grant' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#member-revoke-btn').forEach(btn => btn.onclick = async () => {
+    const capability = document.getElementById('revoke-cap-input').value.trim();
+    if (!capability) return;
+    await rpc('member.revoke', { memberId: btn.dataset.member, capability, grantedBy: 'dashboard-user', reason: 'dashboard revoke' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#member-pause-btn').forEach(btn => btn.onclick = async () => {
+    await rpc('member.setStatus', { memberId: btn.dataset.member, status: 'paused' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#member-resume-btn').forEach(btn => btn.onclick = async () => {
+    await rpc('member.setStatus', { memberId: btn.dataset.member, status: 'idle' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+}
+
+function bindActions() {
+  document.querySelectorAll('[data-task-detail]').forEach(btn => btn.onclick = () => openRecord('task', btn.dataset.taskDetail));
+  document.querySelectorAll('[data-member-detail]').forEach(btn => btn.onclick = () => openRecord('member', btn.dataset.memberDetail));
+  const budgetBtn = document.getElementById('budget-adjust-btn');
+  if (budgetBtn) budgetBtn.onclick = async () => {
+    const budgetCny = Number(document.getElementById('budget-adjust-input').value);
+    await rpc('swarm.setBudget', { swarmId: state.swarmId, budgetCny, changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    refresh();
+  };
+  const concurrencyBtn = document.getElementById('concurrency-adjust-btn');
+  if (concurrencyBtn) concurrencyBtn.onclick = async () => {
+    const maxConcurrency = Number(document.getElementById('concurrency-adjust-input').value);
+    await rpc('swarm.setConcurrency', { swarmId: state.swarmId, maxConcurrency, changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    refresh();
+  };
+  const filter = document.getElementById('event-filter');
+  if (filter) filter.oninput = () => {
+    const needle = filter.value.toLowerCase();
+    document.querySelectorAll('#activity-list .event').forEach(row => row.style.display = row.textContent.toLowerCase().includes(needle) ? '' : 'none');
+  };
+  document.querySelectorAll('[data-approve]').forEach(btn => btn.onclick = async () => {
+    await rpc('approval.decide', { approvalId: btn.dataset.approve, approved: true, decidedBy: 'dashboard-user', reason: 'approved in dashboard' });
+    refresh();
+  });
+  document.querySelectorAll('[data-deny]').forEach(btn => btn.onclick = async () => {
+    await rpc('approval.decide', { approvalId: btn.dataset.deny, approved: false, decidedBy: 'dashboard-user', reason: 'denied in dashboard' });
+    refresh();
+  });
+}
+
+document.querySelectorAll('#tabs button').forEach(btn => btn.onclick = () => {
+  state.view = btn.dataset.view;
+  renderChrome(); render();
+});
+document.getElementById('swarm-select').onchange = e => { state.swarmId = e.target.value || null; refresh(); };
+document.getElementById('pause-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.pause', { swarmId: state.swarmId }); refresh(); } };
+document.getElementById('resume-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.resume', { swarmId: state.swarmId }); refresh(); } };
+const dialog = document.getElementById('new-swarm-dialog');
+function populateTemplatePicker() {
+  const sel = document.getElementById('template-input');
+  const current = sel.value;
+  const options = ['<option value="">— none —</option>', '<option value="auto">auto-select from goal</option>'];
+  for (const tpl of state.templates) {
+    options.push(`<option value="${esc(tpl.id)}">${esc(tpl.name)} v${tpl.version} · ${esc(tpl.source)} · ${esc((tpl.roles || []).length)} roles</option>`);
+  }
+  sel.innerHTML = options.join('');
+  if ([...sel.options].some(o => o.value === current)) sel.value = current;
+}
+document.getElementById('new-swarm-btn').onclick = async () => {
+  try { const res = await rpc('template.list', {}); state.templates = res.templates || []; } catch (_) {}
+  populateTemplatePicker();
+  dialog.showModal();
+};
+document.getElementById('cancel-swarm-btn').onclick = () => dialog.close();
+document.getElementById('detail-close').onclick = () => document.getElementById('detail-dialog').close();
+document.getElementById('new-swarm-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const params = { goal: document.getElementById('goal-input').value.trim(), autonomy: document.getElementById('autonomy-input').value,
+    budgetCny: Number(document.getElementById('budget-input').value), maxAttempts: 3 };
+  const template = document.getElementById('template-input').value;
+  if (template) {
+    params.templateId = template;
+    // Template suggested budgets/limits apply unless the user edits the explicit fields.
+    delete params.maxAttempts;
+  }
+  const project = document.getElementById('project-input').value.trim();
+  const base = document.getElementById('base-input').value.trim();
+  if (project) params.projectRoot = project;
+  if (base) params.baseRef = base;
+  try {
+    const created = await rpc('swarm.create', params);
+    state.swarmId = created.swarmId;
+    dialog.close();
+    await refresh();
+  } catch (err) { document.getElementById('swarm-summary').textContent = 'create failed: ' + err.message; }
+};
+
+refresh();
+setInterval(() => refresh(true), 3000);
+setInterval(pollEvents, 1500);
+</script>
+</body>
+</html>
