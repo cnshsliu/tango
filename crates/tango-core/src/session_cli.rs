@@ -518,7 +518,8 @@ mod tests {
         write_session(&dir, "aaa2", "/a", "2026-11-03T00:00:00Z", "2026-11-03T00:00:00Z");
         write_session(&dir, "bbb1", "/b", "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z");
         write_session(&dir, "pin1", "/c", "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z");
-        write_session(&dir, "new1", "/d", "2026-12-19T00:00:00Z", "2026-12-19T00:00:00Z");
+        let fresh = crate::session::iso_of(std::time::SystemTime::now());
+        write_session(&dir, "new1", "/d", &fresh, &fresh);
         sidx::overlay_set(&dir, "pin1", "pinned", json!(true)).unwrap();
         let a = args(&["sessions", "gc", "--idle", "7d", "--trash"]);
         assert_eq!(gc(&a, &["--trash".to_string()]).unwrap(), 0);
