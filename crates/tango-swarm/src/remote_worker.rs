@@ -1919,35 +1919,97 @@ mod tests {
             json!({"sessionId":"sess-1","swarmId":"swarm-9","memberId":"member-9","reserveCny":3.0})
         );
         // Every key we send must survive the gateway's reserved-key filter, or the
-        // session dies before the claim is ever made.
-        for method in [
-            connect_params(&scoped, &sandbox::status()),
-            params.clone(),
-            disconnect_params("sess-1"),
-        ] {
-            for key in method.as_object().unwrap().keys() {
-                let lower = key.to_ascii_lowercase();
+        // session is killed before the claim is ever made. The list mirrors
+        // `remote_transport::is_reserved_key` (exact, case-insensitive match). The one
+        // reserved name we do use is `sessionId`, which the gateway strips from the
+        // params *before* validating and re-injects from its own pinned session — so a
+        // worker cannot forge it, and sending it is required for every non-connect call.
+        const TRANSPORT_RESERVED: &[&str] = &[
+            "nodeid",
+            "sessionid",
+            "token",
+            "auth",
+            "authtoken",
+            "secret",
+            "password",
+            "key",
+            "apikey",
+            "privatekey",
+            "publickey",
+            "authorizedkeys",
+            "authorized_keys",
+            "knownhosts",
+            "known_hosts",
+            "knownhostsfile",
+            "identityfile",
+            "identity_file",
+            "identity",
+            "ssh",
+            "sshcommand",
+            "command",
+            "args",
+            "shell",
+            "pty",
+            "stdin",
+            "stdout",
+            "stderr",
+            "db",
+            "database",
+            "sqlite",
+            "path",
+            "filepath",
+            "root",
+            "swarmroot",
+            "home",
+            "homepath",
+        ];
+        let assignment = Assignment {
+            lease_id: "lease-1".into(),
+            fencing_token: 4,
+            ..bare_assignment()
+        };
+        let outbound = [
+            (
+                "remote.connect",
+                connect_params(&scoped, &sandbox::status()),
+            ),
+            ("remote.claim", params.clone()),
+            ("remote.heartbeat", lease_params("sess-1", &assignment)),
+            (
+                "remote.finish",
+                finish_params("sess-1", &assignment, "report body"),
+            ),
+            ("remote.fail", fail_params("sess-1", &assignment, "why")),
+            ("remote.disconnect", disconnect_params("sess-1")),
+        ];
+        for (method, payload) in outbound {
+            let reserved: Vec<&str> = payload
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .filter(|key| {
+                    let lower = key.to_ascii_lowercase();
+                    lower != "sessionid" && TRANSPORT_RESERVED.contains(&lower.as_str())
+                })
+                .collect();
+            assert!(reserved.is_empty(), "{method} would send {reserved:?}");
+            // Param keys must also satisfy the gateway's key grammar.
+            for key in payload.as_object().unwrap().keys() {
+                let mut chars = key.chars();
                 assert!(
-                    !matches!(
-                        lower.as_str(),
-                        "token"
-                            | "auth"
-                            | "authtoken"
-                            | "secret"
-                            | "password"
-                            | "key"
-                            | "command"
-                            | "path"
-                            | "root"
-                            | "home"
-                            | "nodeid"
-                            | "identity"
-                            | "ssh"
-                    ),
-                    "worker would send the reserved key {key}"
+                    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                        && key.len() <= 64,
+                    "{method} key {key:?} is not a legal param key"
                 );
             }
+            assert!(fits_wire(&payload), "{method} params do not fit the frame");
         }
+        // `remote.connect` must not offer a sessionId at all (SESSION_FORBIDDEN).
+        assert!(connect_params(&scoped, &sandbox::status())
+            .get("sessionId")
+            .is_none());
         cleanup(&scratch);
     }
 
