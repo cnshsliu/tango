@@ -438,7 +438,7 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
                 "review",
                 &swarm_id,
                 &reviewer,
-                review_command(),
+                &review_command().replace("artifact=report.md", expected),
             );
             assert_eq!(reviewed["taskId"], task_id, "{reviewed}");
             assert_eq!(reviewed["approved"], true, "{reviewed}");
