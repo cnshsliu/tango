@@ -13,19 +13,29 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_tango-swarm-runtime")
 }
 
-fn worker_command() -> &'static str {
+fn review_command(expected: &str) -> String {
     if cfg!(windows) {
-        "(echo cwd=%CD%) & (echo # Market analysis report> report.md) & (echo artifact=report.md>> report.md) & (type report.md)"
+        format!("if not exist report.md exit /b 1 & findstr /C:\"{expected}\" report.md >nul")
     } else {
-        "printf 'cwd=' && pwd && printf '# Market analysis report\\nartifact=report.md\\nverified evidence\\n' > report.md && cat report.md"
+        format!(
+            "test -f report.md && grep -Fq {} report.md",
+            shell_quote(expected)
+        )
     }
 }
 
-fn review_command() -> &'static str {
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn report_command(content: &str) -> String {
     if cfg!(windows) {
-        "if not exist report.md exit /b 1 & findstr /C:\"artifact=report.md\" report.md >nul"
+        format!("(echo cwd=%CD%) & (echo {content}> report.md) & (type report.md)")
     } else {
-        "test -f report.md && grep -q 'artifact=report.md' report.md"
+        format!(
+            "printf 'cwd=' && pwd && printf '%s\\n' {} > report.md && cat report.md",
+            shell_quote(content)
+        )
     }
 }
 
@@ -274,7 +284,7 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
                 "acceptance": [
                     {
                         "id": "c1",
-                        "text": "Evidence-backed research report is delivered and independently reviewed"
+                        "text": format!("Deliver an independently reviewed report for: {goal}")
                     }
                 ],
             }),
@@ -371,8 +381,8 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
             "task.create",
             json!({
                 "swarmId": swarm_id,
-                "title": "Independently review market analysis findings",
-                "description": "Produce an evidence-backed report in the task workspace and submit it for independent review",
+                "title": format!("Prepare the {template} report for independent review"),
+                "description": format!("Produce the {template} report in the task workspace and submit it for independent review"),
                 "risk": "medium",
                 "requiredCapabilities": ["analysis"],
             }),
@@ -383,8 +393,7 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
         .to_string();
 
     let mut executed_cwds: Vec<PathBuf> = Vec::new();
-    let mut saw_self_review_blocked = false;
-    let mut saw_independent_review = false;
+    let mut reviewed_report = None;
     let mut iterations = 0usize;
     loop {
         iterations += 1;
@@ -407,7 +416,14 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
 
         if let Some(row) = rows.iter().find(|task| task["status"] == "review") {
             let task_id = row["taskId"].as_str().unwrap().to_string();
+            // Planned tasks can also require review. Check each report; only the
+            // designated medium-risk task below supplies the acceptance ID.
             let task = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+            let attempt = task["task"]["attempt"].as_i64().unwrap();
+            let report = published_report(&c, &task_id);
+            let content = format!("{expected} task={task_id} end");
+            let bytes = cas_bytes(&root_path, &report.1);
+            assert_eq!(std::str::from_utf8(&bytes).unwrap().trim(), content);
             let implementer = task["task"]["assigneeMemberId"]
                 .as_str()
                 .expect("review task keeps its implementer assignee")
@@ -428,8 +444,6 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
                 tango_swarm::protocol::ErrorCode::Conflict,
                 "implementer self-review must be rejected: {self_review}"
             );
-            saw_self_review_blocked = true;
-
             let reviewer = pick_independent_reviewer(&detail, &implementer);
             let reviewed = run_worker(
                 &t,
@@ -438,7 +452,7 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
                 "review",
                 &swarm_id,
                 &reviewer,
-                &review_command().replace("artifact=report.md", expected),
+                &review_command(&content),
             );
             assert_eq!(reviewed["taskId"], task_id, "{reviewed}");
             assert_eq!(reviewed["approved"], true, "{reviewed}");
@@ -452,7 +466,11 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
                 "independent review must not use the implementer identity"
             );
             assert!(final_task["task"]["branch"].is_null());
-            saw_independent_review = true;
+            assert_eq!(final_task["task"]["attempt"].as_i64().unwrap(), attempt);
+            assert_eq!(published_report(&c, &task_id), report);
+            if task_id == review_task_id {
+                assert!(reviewed_report.replace(report.0).is_none());
+            }
             continue;
         }
 
@@ -483,7 +501,7 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
                 "run",
                 &swarm_id,
                 &member,
-                &worker_command().replace("Market analysis report", expected),
+                &report_command(&format!("{expected} task={task_id} end")),
             );
             assert_eq!(delivered["taskId"], task_id, "{delivered}");
             assert!(
@@ -521,14 +539,8 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
         panic!("research lifecycle stalled with tasks: {rows:#?}");
     }
 
-    assert!(
-        saw_self_review_blocked,
-        "self-review path was never exercised"
-    );
-    assert!(
-        saw_independent_review,
-        "independent review of the medium-risk task never ran"
-    );
+    let reviewed_report_id = reviewed_report
+        .expect("the medium-risk task must be independently reviewed after rejecting self-review");
     assert!(
         !executed_cwds.is_empty(),
         "worker command output should report the task workspace cwd"
@@ -593,9 +605,13 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
 
     assert_no_git_or_integration_artifacts(&c, &root_path, &swarm_id);
 
-    // Bind acceptance evidence to a current deliverable and complete the Swarm.
-    let latest_deliverable = &deliverables[0];
-    let latest_deliverable_id = latest_deliverable["deliverableId"].as_str().unwrap();
+    // Never accept a different task's report simply because it sorts first.
+    let reviewed = deliverables
+        .iter()
+        .find(|d| d["deliverableId"] == reviewed_report_id)
+        .expect("reviewed report must be listed");
+    assert_eq!(reviewed["taskId"], review_task_id);
+    assert_eq!(reviewed["kind"], "report");
     c.request(
         "acceptance.evaluate",
         json!({
@@ -604,8 +620,8 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
             "status": "satisfied",
             "evaluatedBy": "user",
             "evidence": {
-                "deliverableId": latest_deliverable_id,
-                "summary": "Research report delivered, independently reviewed, no Git artifacts required",
+                "deliverableId": reviewed_report_id,
+                "summary": format!("{template} report delivered and independently reviewed"),
             },
         }),
     )
@@ -633,7 +649,7 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
         .find(|state| state["criterionId"] == "c1")
         .expect("acceptance state c1");
     assert_eq!(state["status"], "satisfied");
-    assert_eq!(state["evidence"]["deliverableId"], latest_deliverable_id);
+    assert_eq!(state["evidence"]["deliverableId"], reviewed_report_id);
 
     let audit = c
         .request("audit.query", json!({ "swarmId": swarm_id, "limit": 1000 }))
@@ -660,7 +676,6 @@ fn run_scenario(template: &str, goal: &str, expected: &str) {
     assert!(events
         .iter()
         .any(|event| event["kind"] == "swarm.completed"));
-    let _ = review_task_id;
 
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();
@@ -756,13 +771,22 @@ fn research_analysis_requires_objective_evidence_and_independent_review_without_
     let report_digest = tango_swarm::objects::sha256_hex(
         b"# Market analysis\nsource: vendor pricing page checked 2026-12-27\n",
     );
-    c.request("deliverable.add", json!({
-        "taskId": low_task, "leaseId": low_lease, "fencingToken": low_token,
-        "kind": "summary", "digest": report_digest, "evidence": {"sources": 42}
-    })).unwrap();
-    let fabricated = c.request("task.complete", json!({
-        "leaseId": low_lease, "fencingToken": low_token
-    })).unwrap_err();
+    c.request(
+        "deliverable.add",
+        json!({
+            "taskId": low_task, "leaseId": low_lease, "fencingToken": low_token,
+            "kind": "summary", "digest": report_digest, "evidence": {"sources": 42}
+        }),
+    )
+    .unwrap();
+    let fabricated = c
+        .request(
+            "task.complete",
+            json!({
+                "leaseId": low_lease, "fencingToken": low_token
+            }),
+        )
+        .unwrap_err();
     assert_eq!(fabricated.code, tango_swarm::protocol::ErrorCode::Conflict);
     c.request(
         "deliverable.add",
@@ -1001,9 +1025,7 @@ fn try_run_worker(
 
 /// The report deliverable bound to a task's current attempt, as the Runtime stored it.
 fn published_report(c: &Client, task_id: &str) -> (String, String) {
-    let detail = c
-        .request("task.get", json!({ "taskId": task_id }))
-        .unwrap();
+    let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
     for deliverable in detail["deliverables"].as_array().unwrap().iter().rev() {
         if deliverable["kind"] != "report" {
             continue;
@@ -1094,7 +1116,9 @@ fn probe_command() -> &'static str {
 fn consume_command(staged: &str) -> String {
     if cfg!(windows) {
         let path = staged.replace('/', "\\");
-        format!(r#"(echo source=dag-handoff)>report.md && type "{path}" >>report.md && type report.md"#)
+        format!(
+            r#"(echo source=dag-handoff)>report.md && type "{path}" >>report.md && type report.md"#
+        )
     } else {
         format!(
             "test -f '{staged}' && printf '# Synthesis\\nsource=dag-handoff\\n' > report.md \
@@ -1119,9 +1143,9 @@ fn research_swarm(c: &Client, goal: &str) -> String {
         }),
     )
     .unwrap()["swarmId"]
-    .as_str()
-    .unwrap()
-    .to_string()
+        .as_str()
+        .unwrap()
+        .to_string()
 }
 
 #[test]
@@ -1157,7 +1181,10 @@ fn verified_dependency_report_is_handed_into_the_dependent_worker_workspace() {
     // A task with no dependencies is handed nothing, and a producer keeps its own
     // report as its only artifact.
     assert_eq!(
-        producer_assignment["dependencyReports"].as_array().unwrap().len(),
+        producer_assignment["dependencyReports"]
+            .as_array()
+            .unwrap()
+            .len(),
         0
     );
 
@@ -1338,23 +1365,26 @@ fn general_work_fails_closed_on_missing_report_and_unverified_dependency_cas() {
         &solo_member,
         chatty,
     );
-    assert_ne!(code, 0, "a general task without report.md must fail: {output}");
+    assert_ne!(
+        code, 0,
+        "a general task without report.md must fail: {output}"
+    );
     assert!(
         output.contains("must publish a report file"),
         "worker must refuse the stdout fallback: {output}"
     );
-    let solo_detail = c
-        .request("task.get", json!({ "taskId": solo_id }))
-        .unwrap();
+    let solo_detail = c.request("task.get", json!({ "taskId": solo_id })).unwrap();
     assert_eq!(
         solo_detail["deliverables"].as_array().unwrap().len(),
         0,
         "stdout must never be published as a general-work deliverable"
     );
     assert_ne!(solo_detail["task"]["status"], "completed");
-    assert!(!attempt_workspace(&root_path, &swarm_id, &solo_id, solo_attempt)
-        .join("report.md")
-        .exists());
+    assert!(
+        !attempt_workspace(&root_path, &swarm_id, &solo_id, solo_attempt)
+            .join("report.md")
+            .exists()
+    );
     let audit = c
         .request("audit.query", json!({ "swarmId": swarm_id, "limit": 1000 }))
         .unwrap();
@@ -1415,7 +1445,10 @@ fn general_work_fails_closed_on_missing_report_and_unverified_dependency_cas() {
         .to_string();
     let (child_member, child_attempt, child_assignment) =
         wait_for_assignment(&c, &swarm_id, &child_id);
-    let handed = child_assignment["dependencyReports"].as_array().unwrap().clone();
+    let handed = child_assignment["dependencyReports"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(handed.len(), 1);
     assert_eq!(handed[0]["verified"], true, "{handed:#?}");
     assert_eq!(handed[0]["digest"], solo_digest);
@@ -1461,10 +1494,7 @@ fn general_work_fails_closed_on_missing_report_and_unverified_dependency_cas() {
         code, 0,
         "an unverified dependency report must stop the run: {output}"
     );
-    assert!(
-        output.contains("has no verified report"),
-        "{output}"
-    );
+    assert!(output.contains("has no verified report"), "{output}");
     let child_ws = attempt_workspace(&root_path, &swarm_id, &child_id, child_attempt);
     assert!(
         !child_ws.join("dependencies").exists(),
@@ -1540,7 +1570,13 @@ fn agent_prompt_for_a_dependent_general_task_describes_the_handoff_as_untrusted_
     let caller = t.path.join("caller");
     std::fs::create_dir_all(&caller).unwrap();
     std::fs::create_dir_all(t.config_home()).unwrap();
-    for file in ["env", "models.json", "gateways.json", "config.json", "local-models.json"] {
+    for file in [
+        "env",
+        "models.json",
+        "gateways.json",
+        "config.json",
+        "local-models.json",
+    ] {
         std::fs::write(t.config_home().join(file), "{}\n").unwrap();
     }
     let fake_agent = t.path.join("fake-agent");
