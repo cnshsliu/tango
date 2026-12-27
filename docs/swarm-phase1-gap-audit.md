@@ -346,7 +346,7 @@
 - **027 对象引用**：交付物/归档/团队经验登记 `object_refs`，`archive.prune`/`team.delete` 释放引用并触发 CAS GC，降级归档拒绝 prune。
 - **036/039**：停滞检测新增 `member.heartbeat_lost`；model proxy 对 429/503 做最多 3 次有界退避重试（单上游，无未授权模型切换）。
 - **017/035**：`task.review` 要求 reviewer 具备 reviewer/evaluator 角色或 `review` 能力（implementer 无 review 能力拒绝）；macOS sandbox-exec / Linux bwrap 测试新增 loopback 出站连接阻塞探针（`net-probe.txt=blocked`）。
-- **032 目标变更**：新增 `requiredPermissions` 触发权限暂停、保留并核对 Action Ledger（`action_ledger.reconciled_goal_change` + `actionLedger.retainedActionIds`）；新增测试。
+- **032 目标变更**：新增 `requiredPermissions` 触发权限暂停、保留并核对 Action Ledger（`action_ledger.reconciled_goal_change` + `actionLedger.retainedActionIds`）；`pauseTaskIds` 对有活跃 writer 的任务改为逐任务协作暂停（迁移 13 `pause_requested_at_ms`，writerCheck/renew 返回 `pauseRequested`，`lease.pauseAck` 释放租约，不影响兄弟任务）；补齐约束测试。
 - **027 归档恢复**：新增 `archive.restore` 从归档创建新 Swarm（重新授权/预算）；prune/team.delete 对象 GC 仍未完全实现。
 - **031 主动协作**：提案按关联任务成员定向路由为 `context_ref` 消息（`routedMembers`），配置 `proactiveMessageBudget` 与 `proactiveReasoningBudgetCny` 限制提案数与估算推理成本；新增 `propose_split`/`request_help` 的 maxAttempts/硬预算约束测试及路由测试。
 - **034 Dashboard/TUI**：主聊天状态栏新增紧凑 Swarm 摘要（`swarm N▶ …`，自定义 statusline `{swarm}`），仅在已有 Runtime 元数据时查询、不自动启动 daemon；Dashboard 增加 Swarm/团队层级、任务依赖图与关键路径/阻塞链、任务与成员记录及接管/释放/预算/尝试/授权操作、Activity 的消息/决策/交接视图、Resources 预算/并发调整、详情 dialog；测试断言 Dashboard 操作进入审计；浏览器截图验证见后续说明。

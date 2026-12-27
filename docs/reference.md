@@ -1653,7 +1653,11 @@ inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with e
 
 **Goal changes.** `swarm.setGoal` records a new goal version with impact lists; existing
 Action Ledger entries are never deleted (`action_ledger.reconciled_goal_change`, response includes
-`actionLedger.retainedActionIds`), and passing non-empty `requiredPermissions` pauses the Swarm
+`actionLedger.retainedActionIds`); running tasks listed in `pauseTaskIds` with an active registered
+writer enter a per-task cooperative pause (`task.cooperative_pause_requested`, task `paused` with
+`pauseRequested` on `worker.writerCheck`/`lease.renew`) keeping their lease/fenced workspace until
+`lease.pauseAck` or timeout without affecting sibling tasks; unstarted/no-writer tasks revoke
+immediately; passing non-empty `requiredPermissions` pauses the Swarm
 (`pausedForPermissions: true`, `swarm.paused` reason `goal_permission_approval_required`) until the
 new permissions are authorized.
 

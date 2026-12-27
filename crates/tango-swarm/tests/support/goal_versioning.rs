@@ -438,3 +438,133 @@ fn goal_change_retains_action_ledger_and_pauses_for_new_permissions() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn goal_pause_uses_cooperative_task_pause_without_affecting_siblings() {
+    let t = common::TestRoot::new("goal-coop-task-pause");
+    let root = tango_swarm::paths::SwarmRoot::at(&t.path);
+    let srv = tango_swarm::lifecycle::RunningServer::start(
+        tango_swarm::lifecycle::ServerOptions::new(
+            root.clone(),
+            tango_swarm::config::SwarmConfig::default(),
+        ),
+    )
+    .unwrap();
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "v1", "autonomy": "guarded", "budgetCny": 10}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m1 = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "m1", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m2 = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "m2", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t1 = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "one", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t2 = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "two", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let d1 = c.request("task.get", json!({"taskId": t1})).unwrap();
+    let d2 = c.request("task.get", json!({"taskId": t2})).unwrap();
+    let (paused_task, paused_detail, sibling, sibling_member, paused_member) =
+        if d1["task"]["assigneeMemberId"].as_str() == Some(m1.as_str()) {
+            (t1.as_str(), &d1, t2.as_str(), m2.as_str(), m1.as_str())
+        } else {
+            (t2.as_str(), &d2, t1.as_str(), m1.as_str(), m2.as_str())
+        };
+    let _ = paused_member;
+    let lease_id = paused_detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = paused_detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    let writer = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": paused_detail["task"]["assigneeMemberId"],
+                "taskId": paused_task,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let changed = c
+        .request(
+            "swarm.setGoal",
+            json!({
+                "swarmId": swarm_id,
+                "goal": "v2 without one feature",
+                "reason": "remove one",
+                "changedBy": "user",
+                "pauseTaskIds": [paused_task],
+            }),
+        )
+        .unwrap();
+    assert_eq!(changed["pausedForBudget"], false);
+    let after = c.request("task.get", json!({"taskId": paused_task})).unwrap();
+    assert_eq!(after["task"]["status"], "paused");
+    assert_eq!(after["task"]["leaseId"], lease_id, "cooperative pause keeps lease until ack");
+    let check = c
+        .request("worker.writerCheck", json!({"writerId": writer}))
+        .unwrap();
+    assert_eq!(check["pauseRequested"], true, "{check}");
+    let renewed = c
+        .request(
+            "lease.renew",
+            json!({"leaseId": lease_id, "fencingToken": token, "ttlMs": 30_000}),
+        )
+        .unwrap();
+    assert_eq!(renewed["pauseRequested"], true);
+    let sibling_before = c.request("task.get", json!({"taskId": sibling})).unwrap();
+    assert_eq!(sibling_before["task"]["status"], "assigned");
+    assert_eq!(sibling_before["task"]["assigneeMemberId"], sibling_member);
+    c.request(
+        "lease.pauseAck",
+        json!({"leaseId": lease_id, "fencingToken": token, "note": "safe stop"}),
+    )
+    .unwrap();
+    let released = c.request("task.get", json!({"taskId": paused_task})).unwrap();
+    assert_eq!(released["task"]["leaseId"], serde_json::Value::Null);
+    assert_eq!(released["task"]["status"], "paused");
+    c.request("worker.writerEnd", json!({"writerId": writer}))
+        .unwrap();
+    let sibling_after = c.request("task.get", json!({"taskId": sibling})).unwrap();
+    assert_eq!(sibling_after["task"]["status"], "assigned");
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

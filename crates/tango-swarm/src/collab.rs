@@ -3831,8 +3831,21 @@ fn writer_check(
             |r| r.get(0),
         )
         .map_err(internal)?;
+    let task_paused: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id=?1 AND \
+             (pause_requested_at_ms IS NOT NULL OR status='paused')",
+            params![writer.task_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
     Ok((
-        json!({ "active": active, "swarmState": swarm_state_name }),
+        json!({
+            "active": active,
+            "swarmState": swarm_state_name,
+            "pauseRequested": task_paused > 0,
+            "taskPauseRequested": task_paused > 0,
+        }),
         Vec::new(),
     ))
 }
@@ -4025,7 +4038,14 @@ fn renew_lease(
     } else if member_caps_json.is_none() {
         return Err(conflict("lease member is stopped or missing"));
     }
-    if swarm_state_name == "pause_requested" {
+    let task_pause_requested: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id=?1 AND pause_requested_at_ms IS NOT NULL",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if swarm_state_name == "pause_requested" || task_pause_requested > 0 {
         // A pause request stops extending write authority; the lease remains usable only
         // until its existing expiry or the cooperative deadline for saving a safe point.
         return Ok((
@@ -4034,6 +4054,7 @@ fn renew_lease(
                 "expiresAtMs": lease.expires_at_ms,
                 "pauseRequested": true,
                 "swarmState": swarm_state_name,
+                "taskId": lease.task_id,
             }),
             Vec::new(),
         ));
@@ -5315,7 +5336,14 @@ fn pause_ack(
             |r| r.get(0),
         )
         .map_err(internal)?;
-    if swarm_state_name != "pause_requested" {
+    let task_pause_requested: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id=?1 AND pause_requested_at_ms IS NOT NULL",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if swarm_state_name != "pause_requested" && task_pause_requested == 0 {
         return Err(conflict(format!(
             "swarm is {swarm_state_name}, not pause_requested"
         )));
@@ -5323,15 +5351,15 @@ fn pause_ack(
     let note = opt_str(object, "note").unwrap_or("");
     end_lease(tx, &lease.lease_id, "released", now_ms)?;
     tx.execute(
-        "UPDATE tasks SET status='paused', lease_id=NULL, assignee_member_id=NULL, \
-         updated_at_ms=?1 WHERE id=?2",
+        "UPDATE tasks SET status='paused', pause_requested_at_ms=NULL, lease_id=NULL, \
+         assignee_member_id=NULL, updated_at_ms=?1 WHERE id=?2",
         params![now_ms, lease.task_id],
     )
     .map_err(tx_err)?;
     tx.execute(
-        "UPDATE swarm_members SET status='paused', updated_at_ms=?1 \
-         WHERE id=?2 AND swarm_id=?3 AND status='busy'",
-        params![now_ms, lease.member_id, lease.swarm_id],
+        "UPDATE swarm_members SET status=CASE WHEN ?4='pause_requested' THEN 'paused' ELSE 'idle' END, \
+         updated_at_ms=?1 WHERE id=?2 AND swarm_id=?3 AND status='busy'",
+        params![now_ms, lease.member_id, lease.swarm_id, swarm_state_name],
     )
     .map_err(tx_err)?;
     let mut events = vec![
@@ -6086,6 +6114,26 @@ fn set_goal(
             )));
         }
         if status == "paused" {
+            continue;
+        }
+        if active_writer_on_task(tx, task_id)? {
+            // Cooperative per-task pause: keep the lease and fenced writer authority
+            // until the worker acknowledges safe stop; do not touch sibling tasks.
+            tx.execute(
+                "UPDATE tasks SET status='paused', pause_requested_at_ms=?1, updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "task.cooperative_pause_requested",
+                json!({
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "reason": "goal_changed",
+                    "workspaceRetained": true,
+                }),
+            ));
+            paused.push(task_id.clone());
             continue;
         }
         tx.execute(
