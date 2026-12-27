@@ -689,12 +689,17 @@ fn program_command_with_optional_workspace(
                 "--ro-bind",
                 "/",
                 "/",
-                "--dev-bind",
-                "/dev",
+                // A recursive device bind also makes host /dev/shm writable.
+                "--dev",
                 "/dev",
                 "--proc",
                 "/proc",
             ]);
+            if Path::new("/dev/shm").is_dir() {
+                // Keep RAM-backed checkouts visible; only the explicit workspace
+                // and Git binds below may regain write access.
+                cmd.args(["--ro-bind", "/dev/shm", "/dev/shm"]);
+            }
             let cwd_text = cwd.display().to_string();
             if let Some(task_workspace) = task_workspace_root {
                 let workspace_canonical = canonical_or_self(task_workspace);
@@ -1073,6 +1078,8 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
         assert!(args.iter().any(|arg| arg == "--unshare-net"));
+        assert!(!args.iter().any(|arg| arg == "--dev-bind"));
+        assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]));
         let has_bind = |path: &Path| {
             path_variants(path).iter().any(|variant| {
                 let text = variant.display().to_string();
