@@ -11,9 +11,19 @@ use crate::paths::SwarmRoot;
 
 const MIN_EVIDENCE_RUNS: usize = 2;
 const MIN_MODEL_OBSERVATIONS: i64 = 2;
+/// The only retry strategies the optimizer may select.
+const ALLOWED_RETRY_STRATEGIES: [&str; 2] = ["same_member", "fresh_member_when_available"];
 
 fn invalid(message: impl Into<String>) -> String {
     message.into()
+}
+
+fn guardrail_violation(what: &str) -> String {
+    // Wording matters: `profile_error` maps "must be" errors to Conflict so user-facing RPCs
+    // report a policy refusal rather than an internal failure.
+    invalid(format!(
+        "profile suggestion must be limited to non-privileged optimization fields; {what} is not permitted by the guardrails"
+    ))
 }
 
 fn read_team(root: &SwarmRoot, team_id: &str) -> Result<Value, String> {
@@ -111,9 +121,50 @@ fn profile_mut(team: &mut Value) -> Result<&mut serde_json::Map<String, Value>, 
             }],
         });
     }
-    team.get_mut("profile")
+    let profile = team
+        .get_mut("profile")
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| invalid("team profile is not an object"))
+        .ok_or_else(|| invalid("team profile is not an object"))?;
+    ensure_model_policy(profile)?;
+    Ok(profile)
+}
+
+/// Models listed in a role config are the models the team already runs under its existing
+/// authorization. Seeding the policy from them (once, lazily — including for legacy profiles)
+/// means automatic optimization can never introduce a model class the team was never granted,
+/// regardless of how much faster an unlisted model looks in the observations.
+fn ensure_model_policy(profile: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    let has_models = profile
+        .get("modelPolicy")
+        .and_then(|policy| policy.get("allowedModels"))
+        .and_then(Value::as_array)
+        .map(|models| !models.is_empty())
+        .unwrap_or(false);
+    if has_models {
+        return Ok(());
+    }
+    let version = current_version(profile)?;
+    let config = version_by_number(profile, version)?["config"].clone();
+    let mut models: Vec<String> = config["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|role| role["model"].as_str().map(str::to_string))
+        .filter(|model| !model.is_empty())
+        .collect();
+    models.sort();
+    models.dedup();
+    if !models.is_empty() {
+        profile.insert(
+            "modelPolicy".into(),
+            json!({
+                "allowedModels": models,
+                "seededFrom": "models already present in the team's role configuration",
+                "note": "automatic optimization cannot select models outside this set; widening it is a user decision",
+            }),
+        );
+    }
+    Ok(())
 }
 
 fn version_by_number<'a>(
@@ -321,6 +372,12 @@ fn apply_pending_locked(
         .get("proposedConfig")
         .cloned()
         .ok_or_else(|| invalid("pending suggestion has no proposedConfig"))?;
+    // Guardrails are re-checked at apply time: suggestions written by older runtimes or
+    // altered team documents can only take effect when their diff stays within the
+    // non-privileged optimization fields.
+    let current_cfg = current_config(profile)?;
+    let allowed = allowed_models(profile, &current_cfg);
+    validate_profile_change(&current_cfg, &proposed, &allowed)?;
     let new_version = current + 1;
     let basis = pending.get("basis").cloned().unwrap_or_else(|| json!({}));
     let metrics = pending
@@ -380,22 +437,37 @@ pub fn unpin_profile(
     )];
     let mut applied_version = Value::Null;
     if apply_pending && profile.get("pendingSuggestion").map(Value::is_object) == Some(true) {
-        let (previous, new_version, proposed, pending) =
-            apply_pending_locked(team_id, profile, now_ms)?;
-        applied_version = json!(new_version);
-        events.push((
-            "profile.version_created".into(),
-            json!({
-                "teamId": team_id,
-                "version": new_version,
-                "previousVersion": previous,
-                "source": "suggestion_applied",
-                "changes": pending.get("diff").cloned().unwrap_or_else(|| json!([])),
-                "rollbackVersion": previous,
-                "evaluationWindow": pending.get("evaluationWindow").cloned().unwrap_or(Value::Null),
-            }),
-        ));
-        let _ = proposed;
+        match apply_pending_locked(team_id, profile, now_ms) {
+            Ok((previous, new_version, proposed, pending)) => {
+                applied_version = json!(new_version);
+                events.push((
+                    "profile.version_created".into(),
+                    json!({
+                        "teamId": team_id,
+                        "version": new_version,
+                        "previousVersion": previous,
+                        "source": "suggestion_applied",
+                        "changes": pending.get("diff").cloned().unwrap_or_else(|| json!([])),
+                        "rollbackVersion": previous,
+                        "evaluationWindow": pending.get("evaluationWindow").cloned().unwrap_or(Value::Null),
+                    }),
+                ));
+                let _ = proposed;
+            }
+            Err(reason) => {
+                // Old entries and altered documents must not block the user's unpin: discard
+                // the inapplicable suggestion explicitly and keep auditing the reason.
+                profile.insert("pendingSuggestion".into(), Value::Null);
+                events.push((
+                    "profile.suggestion_discarded".into(),
+                    json!({
+                        "teamId": team_id,
+                        "reason": reason,
+                        "atMs": now_ms,
+                    }),
+                ));
+            }
+        }
     }
     let final_current = current_version(profile)?;
     write_team(root, team_id, &team)?;
@@ -566,7 +638,7 @@ struct ModelAggregate {
     first_attempt_completions: i64,
 }
 
-fn aggregate_model_stats(retros: &[Value]) -> Vec<ModelAggregate> {
+fn aggregate_model_stats(retros: &[&Value]) -> Vec<ModelAggregate> {
     let mut out: Vec<ModelAggregate> = Vec::new();
     for retro in retros {
         for stat in retro["modelStats"].as_array().into_iter().flatten() {
@@ -604,17 +676,203 @@ fn aggregate_model_stats(retros: &[Value]) -> Vec<ModelAggregate> {
     out
 }
 
-fn safest_profile_candidate(current: &Value, retros: &[Value], stats: &[ModelAggregate]) -> Value {
+/// Resolves the model allowlist for optimization decisions: the seeded `modelPolicy`, falling
+/// back to the models already present in the current config's roles (identical for legacy
+/// profiles that predate explicit policy seeding).
+fn allowed_models(
+    profile: &serde_json::Map<String, Value>,
+    current_cfg: &Value,
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if let Some(models) = profile
+        .get("modelPolicy")
+        .and_then(|policy| policy.get("allowedModels"))
+        .and_then(Value::as_array)
+    {
+        for model in models {
+            if let Some(name) = model.as_str().filter(|s| !s.is_empty()) {
+                out.insert(name.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        for role in current_cfg["roles"].as_array().into_iter().flatten() {
+            if let Some(model) = role["model"].as_str().filter(|s| !s.is_empty()) {
+                out.insert(model.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Per-role comparability verdict across the evidence-sufficient runs. A role is only
+/// comparable when every contributing run carries comparability data and reports exactly the
+/// same (non-empty) task capability-shape set for it — otherwise the runs did different kinds
+/// of work and ranking models across them would compare unrelated task types.
+fn compute_role_comparability(contributing: &[&Value], role_names: &[String]) -> Vec<Value> {
+    let legacy = contributing
+        .iter()
+        .any(|retro| retro.get("roleComparability").and_then(Value::as_array).is_none());
+    let mut unique_roles = role_names.to_vec();
+    unique_roles.sort();
+    unique_roles.dedup();
+    unique_roles
+        .iter()
+        .map(|role| {
+            if legacy {
+                return json!({
+                    "role": role,
+                    "comparable": false,
+                    "reason": "a contributing retrospective predates role comparability data; refusing to compare",
+                });
+            }
+            let shape_sets: Vec<Option<std::collections::BTreeSet<String>>> = contributing
+                .iter()
+                .map(|retro| {
+                    retro["roleComparability"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["role"].as_str() == Some(role.as_str()))
+                        .map(|entry| {
+                            entry["shapes"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default()
+                                .iter()
+                                .filter_map(|shape| {
+                                    shape["capabilities"]
+                                        .as_array()
+                                        .map(|caps| serde_json::to_string(caps).unwrap_or_default())
+                                })
+                                .collect::<std::collections::BTreeSet<String>>()
+                        })
+                })
+                .collect();
+            if shape_sets.iter().any(|set| set.is_none()) {
+                return json!({
+                    "role": role,
+                    "comparable": false,
+                    "reason": "role not observed with tasks in every evidence-sufficient run",
+                });
+            }
+            let sets: Vec<std::collections::BTreeSet<String>> =
+                shape_sets.into_iter().flatten().collect();
+            let first = &sets[0];
+            let same = sets.iter().all(|set| set == first);
+            if same && !first.is_empty() {
+                json!({ "role": role, "comparable": true, "shapeCount": first.len() })
+            } else {
+                json!({
+                    "role": role,
+                    "comparable": false,
+                    "reason": "task capability shapes differ across the contributing runs; the runs did different kinds of work",
+                })
+            }
+        })
+        .collect()
+}
+
+/// Guardrail check for any proposed profile change (used both when the optimizer generates a
+/// candidate and when a pending suggestion is applied, so entries written by older runtimes or
+/// hand-tampered documents can never bypass the policy). Only model hints within the team's
+/// authorized model set, the retry strategy, and a strict tightening of the independent-review
+/// requirement may change; capabilities, names, topology, grants and budgets never do.
+fn validate_profile_change(
+    current: &Value,
+    proposed: &Value,
+    allowed: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    for change in diff_json(current, proposed) {
+        let path = change["path"].as_str().unwrap_or("");
+        if path == "modelPreferences" || path.starts_with("modelPreferences.") {
+            continue;
+        }
+        if path == "assignmentPreferences.retryStrategy" {
+            let to = change["to"].as_str().unwrap_or("");
+            if !ALLOWED_RETRY_STRATEGIES.contains(&to) {
+                return Err(guardrail_violation(&format!(
+                    "assignmentPreferences.retryStrategy value {to:?}"
+                )));
+            }
+            continue;
+        }
+        if path == "verification.requireIndependentReview" {
+            if change["to"].as_bool() != Some(true) {
+                return Err(guardrail_violation(
+                    "verification.requireIndependentReview can only be tightened to true",
+                ));
+            }
+            continue;
+        }
+        if path == "roles" {
+            roles_within_guardrails(&change["from"], &change["to"], allowed)?;
+            continue;
+        }
+        return Err(guardrail_violation(path));
+    }
+    Ok(())
+}
+
+fn roles_within_guardrails(
+    from: &Value,
+    to: &Value,
+    allowed: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let (Some(from_roles), Some(to_roles)) = (from.as_array(), to.as_array()) else {
+        return Err(guardrail_violation("roles must remain an array"));
+    };
+    if from_roles.len() != to_roles.len() {
+        return Err(guardrail_violation("roles cannot be added or removed"));
+    }
+    for (from_role, to_role) in from_roles.iter().zip(to_roles.iter()) {
+        for field in ["role", "name", "capabilities"] {
+            if from_role[field] != to_role[field] {
+                return Err(guardrail_violation(&format!("roles[].{field} cannot change")));
+            }
+        }
+        if from_role["model"] != to_role["model"] {
+            let model = to_role["model"].as_str().unwrap_or("");
+            if !allowed.contains(model) {
+                return Err(guardrail_violation(
+                    "roles[].model must stay within the team's authorized model set",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn safest_profile_candidate(
+    current: &Value,
+    retros: &[&Value],
+    stats: &[ModelAggregate],
+    comparability: &[Value],
+    allowed: &std::collections::BTreeSet<String>,
+) -> Value {
     let mut candidate = current.clone();
     let roles = candidate["roles"].clone();
-    // 1. Model preference: only when at least two models for a role each have >= 2 observations.
-    let role_names: Vec<String> = roles
+    // 1. Model preference: only when at least two models for a role each have >= 2
+    //    observations drawn from evidence-sufficient runs whose task shapes are comparable
+    //    for that role, and only when the preferred model is within the team's authorized
+    //    model policy (speed can never smuggle in an unauthorized model class).
+    let mut role_names: Vec<String> = roles
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|r| r["role"].as_str().map(str::to_string))
         .collect();
+    role_names.sort();
+    role_names.dedup();
     for role_name in role_names {
+        let comparable = comparability
+            .iter()
+            .find(|entry| entry["role"].as_str() == Some(role_name.as_str()))
+            .map(|entry| entry["comparable"].as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        if !comparable {
+            continue;
+        }
         let mut candidates: Vec<&ModelAggregate> = stats
             .iter()
             .filter(|s| s.role == role_name && s.attempts >= MIN_MODEL_OBSERVATIONS)
@@ -637,6 +895,9 @@ fn safest_profile_candidate(current: &Value, retros: &[Value], stats: &[ModelAgg
         });
         let best = candidates[0];
         let runner_up = candidates[1];
+        if !allowed.contains(&best.model) {
+            continue;
+        }
         let best_rate = best.first_attempt_completions as f64 / best.attempts.max(1) as f64;
         let other_rate =
             runner_up.first_attempt_completions as f64 / runner_up.attempts.max(1) as f64;
@@ -657,7 +918,7 @@ fn safest_profile_candidate(current: &Value, retros: &[Value], stats: &[ModelAgg
             }
         }
     }
-    // 2. Retry strategy from observed attempts (safe scheduling preference only).
+    // 2. Retry strategy from observed attempts (safe, shape-agnostic scheduling preference).
     let completed: f64 = retros
         .iter()
         .map(|r| r["metrics"]["tasksCompleted"].as_f64().unwrap_or(0.0))
@@ -745,7 +1006,17 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
                         .unwrap_or(Value::Null)
         })
         .collect();
-    let scoped_count = scoped.len();
+    let _scoped_count = scoped.len();
+    // Only evidence-sufficient runs enter the comparison pool; thinner runs stay as recorded
+    // measurements but can never complete a reproduction requirement or supply observations.
+    let contributing: Vec<&Value> = scoped
+        .iter()
+        .filter(|doc| doc["evidenceSufficiency"].as_str() == Some("sufficient"))
+        .collect();
+    let contributing_count = contributing.len();
+    let usable_for_optimization = contributing
+        .iter()
+        .any(|doc| doc["retrospectiveId"] == retro["retrospectiveId"]);
     let profile = profile_mut(&mut team)?;
     let current = current_version(profile)?;
     let effective = profile
@@ -763,6 +1034,7 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
             "modelStats": retro["modelStats"],
             "confidence": retro["confidence"],
             "evidenceSufficiency": retro["evidenceSufficiency"],
+            "usableForOptimization": usable_for_optimization,
         }));
         if evaluations.len() > 200 {
             let drain = evaluations.len() - 200;
@@ -773,12 +1045,12 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
         .get("autoOptimize")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let events = if !auto_optimize || scoped_count < MIN_EVIDENCE_RUNS {
+    let events = if !auto_optimize || contributing_count < MIN_EVIDENCE_RUNS {
         write_team(root, team_id, &team)?;
         Vec::new()
     } else {
-        let stats = aggregate_model_stats(&scoped);
-        let total_completed: i64 = scoped
+        let stats = aggregate_model_stats(&contributing);
+        let total_completed: i64 = contributing
             .iter()
             .map(|r| r["metrics"]["tasksCompleted"].as_i64().unwrap_or(0))
             .sum();
@@ -787,18 +1059,46 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
             return Ok(Vec::new());
         }
         let current_cfg = current_config(profile)?;
-        let candidate = safest_profile_candidate(&current_cfg, &scoped, &stats);
+        let allowed = allowed_models(profile, &current_cfg);
+        let role_names: Vec<String> = current_cfg["roles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["role"].as_str().map(str::to_string))
+            .collect();
+        let comparability = compute_role_comparability(&contributing, &role_names);
+        let candidate = safest_profile_candidate(
+            &current_cfg,
+            &contributing,
+            &stats,
+            &comparability,
+            &allowed,
+        );
         if candidate == current_cfg {
             write_team(root, team_id, &team)?;
             return Ok(Vec::new());
         }
+        // Defensive self-check: even if candidate construction above ever regressed, a
+        // guardrail-violating candidate is never persisted as a version or suggestion.
+        if let Err(reason) = validate_profile_change(&current_cfg, &candidate, &allowed) {
+            write_team(root, team_id, &team)?;
+            return Ok(vec![(
+                "profile.optimization_blocked".into(),
+                json!({
+                    "teamId": team_id,
+                    "swarmId": retro["swarmId"],
+                    "reason": reason,
+                    "atMs": now_ms,
+                }),
+            )]);
+        }
         let changes = diff_json(&current_cfg, &candidate);
         let avg_attempts = {
-            let completed: f64 = scoped
+            let completed: f64 = contributing
                 .iter()
                 .map(|r| r["metrics"]["tasksCompleted"].as_f64().unwrap_or(0.0))
                 .sum();
-            let attempts: f64 = scoped
+            let attempts: f64 = contributing
                 .iter()
                 .map(|r| {
                     r["metrics"]["averageAttempts"].as_f64().unwrap_or(0.0)
@@ -812,11 +1112,11 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
             }
         };
         let first_pass_rate = {
-            let completed: f64 = scoped
+            let completed: f64 = contributing
                 .iter()
                 .map(|r| r["metrics"]["tasksCompleted"].as_f64().unwrap_or(0.0))
                 .sum();
-            let first: f64 = scoped
+            let first: f64 = contributing
                 .iter()
                 .map(|r| {
                     r["metrics"]["firstPassRate"].as_f64().unwrap_or(0.0)
@@ -830,7 +1130,7 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
             }
         };
         let basis_metrics = json!({
-            "observedRuns": scoped_count,
+            "observedRuns": contributing_count,
             "tasksCompleted": total_completed,
             "averageAttempts": avg_attempts,
             "firstPassRate": first_pass_rate,
@@ -842,20 +1142,30 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
                 "firstAttemptCompletions": s.first_attempt_completions,
             })).collect::<Vec<_>>(),
         });
-        let retrospective_ids: Vec<Value> = scoped
+        let retrospective_ids: Vec<Value> = contributing
             .iter()
             .filter_map(|r| r["retrospectiveId"].as_str().map(Value::from))
             .collect();
+        let comparability_block = json!({
+            "comparableRuns": contributing_count,
+            "roles": comparability,
+        });
         let suggestion = json!({
             "proposedConfig": candidate,
             "baseVersion": current,
             "diff": changes,
             "basis": {
-                "reason": "repeated-run retrospective comparison within the same project scope",
-                "observedRuns": scoped_count,
+                "reason": "repeated comparable evidence-backed runs within the same project scope",
+                "observedRuns": contributing_count,
                 "retrospectiveIds": retrospective_ids,
                 "metrics": basis_metrics,
-                "evidenceDesign": "observational comparison; preference change does not claim causality",
+                "evidenceGate": {
+                    "minRuns": MIN_EVIDENCE_RUNS,
+                    "requiredSufficiency": "sufficient",
+                    "minObservationsPerModel": MIN_MODEL_OBSERVATIONS,
+                },
+                "comparability": comparability_block,
+                "evidenceDesign": "observational comparison across comparable task shapes; preference change does not claim causality",
             },
             "impactPrediction": "prefer the better-observed model hints and retry preference; capabilities, permissions, budgets and independent review requirements are unchanged",
             "evaluationWindow": {"runs": 2, "completedRuns": 0, "startedAtMs": now_ms},
@@ -872,7 +1182,8 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
                     "teamName": team["name"],
                     "pinnedVersion": pinned,
                     "baseVersion": current,
-                    "observedRuns": scoped_count,
+                    "observedRuns": contributing_count,
+                    "comparableRuns": contributing_count,
                     "changes": changes,
                     "metrics": basis_metrics,
                     "atMs": now_ms,
@@ -908,7 +1219,8 @@ pub fn apply_retrospective(root: &SwarmRoot, retro: &Value, now_ms: i64) -> Resu
                     "version": new_version,
                     "previousVersion": current,
                     "source": "retrospective_optimization",
-                    "observedRuns": scoped_count,
+                    "observedRuns": contributing_count,
+                    "comparableRuns": contributing_count,
                     "changes": changes,
                     "rollbackVersion": current,
                     "evaluationWindow": suggestion["evaluationWindow"],
