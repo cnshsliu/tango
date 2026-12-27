@@ -13195,11 +13195,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     return false;
                 }
                 // hover lights the option under the mouse — the ❯ pointer and highlight
-                // follow, like the pickers. The own-answer line is not a choice row, so
-                // typing an answer there is untouched; number+Enter still picks (it has a
-                // free-text line, so digits are never instant hotkeys).
+                // follow, like the pickers. A suggestion panel is the exception: it arms
+                // itself at the end of a turn, so the mouse merely crossing it must not
+                // move the pointer (Enter would then settle on whatever was hovered);
+                // clicks and ↑↓ / numbers still work there. The own-answer line is not a
+                // choice row, so typing an answer there is untouched; number+Enter still
+                // picks (it has a free-text line, so digits are never instant hotkeys).
                 if self.choices.is_some()
                     && !self.choices_collapsed
+                    && !self
+                        .choices
+                        .as_ref()
+                        .is_some_and(|c| c.suggest.is_some())
                     && let MouseEventKind::Moved = m.kind
                 {
                     let pos = Position::new(m.column, m.row);
@@ -46035,6 +46042,102 @@ mod tests {
             1,
             "a typed digit did not pick"
         );
+    }
+
+    /// A suggestion panel arms itself at the end of a turn: the mouse hovering it must not
+    /// move the selection (hover-following is a picker behaviour), while a click still picks
+    /// and ↑↓ / numbers still work.
+    #[test]
+    fn suggestion_panel_hover_does_not_move_the_selection() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "主体已完成。?suggest 顺手补个回归测试\n继续下一步。".into();
+        app.commit_stream();
+        app.arm_pending_panel();
+        let c = app.choices.as_ref().unwrap();
+        assert!(c.suggest.is_some());
+        assert_eq!(c.sel, 0, "the suggestion panel opens on Accept");
+        let mut t = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        // hover the second row (Dismiss): the pointer stays on Accept
+        let row1 = app.choice_rows.iter().find(|(_, i)| *i == 1).unwrap().0;
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, row1.x + 2, row1.y);
+        assert_eq!(
+            app.choices.as_ref().unwrap().sel,
+            0,
+            "hover never moves the suggestion panel's pointer"
+        );
+        // a click on that row still picks it: Dismiss retires the suggestion, nothing is sent
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            row1.x + 2,
+            row1.y,
+        );
+        assert!(
+            app.todos.is_empty(),
+            "the clicked option retires the suggestion: {:?}",
+            app.todos
+        );
+        assert!(
+            app.choices.is_none(),
+            "the dismissed panel stays gone"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
+    fn suggestion_panel_hover_screenshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "主体已完成。?suggest 顺手补个回归测试\n继续下一步。".into();
+        app.commit_stream();
+        app.arm_pending_panel();
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        // the mouse rests on the Dismiss row: the pointer must stay on Accept
+        let row1 = app.choice_rows.iter().find(|(_, i)| *i == 1).unwrap().0;
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, row1.x + 4, row1.y);
+        term.draw(|f| app.draw(f)).unwrap();
+        let (w, h) = (100u16, 24u16);
+        let buf = term.backend().buffer();
+        let css = |c: ratatui::style::Color, default: &str| -> String {
+            match c {
+                ratatui::style::Color::Black => "#000000",
+                ratatui::style::Color::White => "#ffffff",
+                ratatui::style::Color::Gray => "#aaaaaa",
+                ratatui::style::Color::DarkGray => "#555555",
+                ratatui::style::Color::Red => "#ff5555",
+                ratatui::style::Color::Green => "#55ff55",
+                ratatui::style::Color::Yellow => "#ffff55",
+                ratatui::style::Color::Blue => "#5555ff",
+                ratatui::style::Color::Magenta => "#ff55ff",
+                ratatui::style::Color::Cyan => "#55ffff",
+                _ => default,
+            }
+            .to_string()
+        };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+        for y in 0..h {
+            html.push_str("<div style='white-space:pre'>");
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                html.push_str(&format!(
+                    "<span style='color:{};background:{}'>{}</span>",
+                    css(cell.fg, "#ddd"),
+                    css(cell.bg, "#000"),
+                    esc(cell.symbol())
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        std::fs::create_dir_all("/tmp/tango-shots").unwrap();
+        std::fs::write("/tmp/tango-shots/suggestion-hover-no-follow.html", html).unwrap();
     }
 
     /// The choices panel grows to show every line it owns — the question text, every option,
