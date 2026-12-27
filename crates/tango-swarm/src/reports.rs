@@ -7,6 +7,14 @@ use crate::protocol::{ErrorCode, RpcError};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
+fn current_report(tx: &Transaction<'_>, task: &str) -> Result<Option<(String, String)>, RpcError> {
+    tx.query_row(
+        "SELECT d.id,d.digest FROM deliverables d JOIN tasks t ON t.id=d.task_id WHERE d.task_id=?1 AND d.kind='report' AND d.digest IS NOT NULL AND d.ref_uri=('cas:sha256:'||d.digest) AND EXISTS(SELECT 1 FROM object_refs r WHERE r.owner_kind='deliverable' AND r.owner_id=d.id AND r.digest=d.digest AND r.role=('report:'||t.attempt)) ORDER BY d.created_at_ms DESC,d.rowid DESC LIMIT 1",
+        [task],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(internal)
+}
+
 fn internal(err: impl std::fmt::Display) -> RpcError {
     RpcError::new(ErrorCode::Internal, format!("report storage: {err}"))
 }
@@ -25,11 +33,30 @@ pub(crate) fn write(
     let request = if nested { &args["params"] } else { args };
     let store = ObjectStore::new(root);
     if nested || method == "deliverable.add" {
-        if request["refUri"].as_str().is_some_and(|uri| uri.starts_with("cas:sha256:"))
-            && request.get("reportText").is_none() {
+        let general = tx
+            .query_row(
+                "SELECT workspace_kind='general' FROM tasks WHERE id=?1",
+                [request["taskId"].as_str().unwrap_or_default()],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .unwrap_or(false);
+        if request.get("reportText").is_none()
+            && (request["refUri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("cas:sha256:"))
+                || general && request["kind"] == "report")
+        {
             return Err(RpcError::new(
                 ErrorCode::Conflict,
-                "research report deliverables require runtime-owned reportText",
+                "report deliverables require runtime-owned reportText",
+            ));
+        }
+        if general && request["evidence"]["report"]["source"] == "stdout" {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "missing report.md; stdout is not a report artifact",
             ));
         }
     }
@@ -77,9 +104,13 @@ pub(crate) fn write(
         )
         .map_err(internal)?;
         tx.execute("DELETE FROM object_refs WHERE owner_kind='deliverable' AND owner_id=?1 AND role='content'", [&id]).map_err(internal)?;
-        tx.execute("INSERT INTO object_refs(owner_kind,owner_id,role,digest,created_at_ms)
+        tx.execute(
+            "INSERT INTO object_refs(owner_kind,owner_id,role,digest,created_at_ms)
                     SELECT 'deliverable',d.id,'report:'||t.attempt,?2,?3 FROM deliverables d
-                    JOIN tasks t ON t.id=d.task_id WHERE d.id=?1",params![id,digest,now]).map_err(internal)?;
+                    JOIN tasks t ON t.id=d.task_id WHERE d.id=?1",
+            params![id, digest, now],
+        )
+        .map_err(internal)?;
         events.push(NewEvent::new("object.put",json!({"digest":digest,"size":size,"ownerKind":"deliverable","ownerId":id,"role":"content","taskId":request["taskId"]})));
         value["digest"] = json!(digest);
         return Ok((value, events));
@@ -106,11 +137,57 @@ pub(crate) fn write(
             _ => continue,
         };
         for task in tasks {
-            let digest: Option<String> = tx.query_row("SELECT digest FROM deliverables WHERE task_id=?1 AND kind='report' AND ref_uri LIKE 'cas:sha256:%' ORDER BY created_at_ms DESC,rowid DESC LIMIT 1",[task],|r| r.get(0)).optional().map_err(internal)?;
-            if let Some(digest) = digest {
+            let general: bool = tx
+                .query_row(
+                    "SELECT workspace_kind='general' FROM tasks WHERE id=?1",
+                    [&task],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let report = current_report(tx, &task)?;
+            if general && report.is_none() {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "current attempt requires a runtime-published report",
+                ));
+            }
+            if let Some((deliverable_id, digest)) = report {
                 store.read_verified(&digest).map_err(|_| {
                     RpcError::new(ErrorCode::Conflict, "stored report is missing or changed")
                 })?;
+                if general && event.kind == "task.reviewed" && event.payload["approved"] == true {
+                    let producer: Option<String> = tx
+                        .query_row(
+                            "SELECT member_id FROM deliverables WHERE id=?1",
+                            [&deliverable_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(internal)?
+                        .flatten();
+                    if producer.as_deref() == event.payload["reviewerMemberId"].as_str() {
+                        return Err(RpcError::new(
+                            ErrorCode::Conflict,
+                            "report producer cannot independently review their own artifact",
+                        ));
+                    }
+                    let evidence = &event.payload["evidence"];
+                    let reviewed = evidence["digest"]
+                        .as_str()
+                        .or_else(|| evidence["report"]["digest"].as_str());
+                    if reviewed != Some(digest.as_str()) {
+                        return Err(RpcError::new(
+                            ErrorCode::Conflict,
+                            "review must identify the current report digest",
+                        ));
+                    }
+                    if evidence["report"]["verified"] == false {
+                        return Err(RpcError::new(
+                            ErrorCode::Conflict,
+                            "review must verify the stored report artifact",
+                        ));
+                    }
+                }
             }
         }
     }

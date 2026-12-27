@@ -692,7 +692,7 @@ fn research_analysis_requires_objective_evidence_and_independent_review_without_
             "taskId": low_task,
             "leaseId": low_lease,
             "fencingToken": low_token,
-            "kind": "report",
+            "kind": "summary",
             "summary": "Prose-only claim without sources or structured evidence",
         }),
     )
@@ -712,6 +712,14 @@ fn research_analysis_requires_objective_evidence_and_independent_review_without_
     let report_digest = tango_swarm::objects::sha256_hex(
         b"# Market analysis\nsource: vendor pricing page checked 2026-12-27\n",
     );
+    c.request("deliverable.add", json!({
+        "taskId": low_task, "leaseId": low_lease, "fencingToken": low_token,
+        "kind": "summary", "digest": report_digest, "evidence": {"sources": 42}
+    })).unwrap();
+    let fabricated = c.request("task.complete", json!({
+        "leaseId": low_lease, "fencingToken": low_token
+    })).unwrap_err();
+    assert_eq!(fabricated.code, tango_swarm::protocol::ErrorCode::Conflict);
     c.request(
         "deliverable.add",
         json!({
@@ -719,6 +727,7 @@ fn research_analysis_requires_objective_evidence_and_independent_review_without_
             "leaseId": low_lease,
             "fencingToken": low_token,
             "kind": "report",
+            "reportText": "# Market analysis\nsource: vendor pricing page checked 2026-12-27\n",
             "digest": report_digest,
             "summary": "Market analysis report with cited sources",
             "evidence": {
@@ -789,6 +798,7 @@ fn research_analysis_requires_objective_evidence_and_independent_review_without_
                 "leaseId": medium_lease,
                 "fencingToken": medium_token,
                 "kind": "report",
+                "reportText": "# Competitor comparison\nvendor | price | date\n",
                 "digest": analysis_digest,
                 "summary": "Competitor pricing comparison with sourced dates",
                 "evidence": {
