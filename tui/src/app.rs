@@ -5530,6 +5530,9 @@ impl App {
         if let Some(text) = &c.suggest {
             self.retire_panel_item(&c);
             if pick.label == t("接受", "Accept") {
+                // the suggestion names a task: mark it as the worked to-do so the reply's
+                // ?done also closes an identical /todo note (the same thing parked twice)
+                self.working_todo = Some(text.clone());
                 self.submit_text(
                     serve,
                     tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
@@ -5645,12 +5648,20 @@ impl App {
             && quotes(&c.question)
         {
             self.retire_panel_item(&c);
+            // the suggestion was answered in free text: the work is still this task, so a
+            // ?done in the reply closes an identical /todo note too
+            if let Some(s) = c.suggest {
+                self.working_todo = Some(s);
+            }
             self.choices = None; // the panel on screen was that ask: it is answered, not parked
             return;
         }
         self.todos.retain(|t| match &t.kind {
             TodoKind::Choice { question, .. } => !quotes(question),
             TodoKind::Suggest { text } => {
+                if quotes(&format!("建议：{text}")) || quotes(&format!("Suggestion: {text}")) {
+                    self.working_todo = Some(text.clone());
+                }
                 !(quotes(&format!("建议：{text}")) || quotes(&format!("Suggestion: {text}")))
             }
             _ => true,
@@ -5743,6 +5754,9 @@ impl App {
     fn run_suggestion(&mut self, serve: &mut Serve, idx: usize) {
         if let Some(TodoKind::Suggest { text }) = self.todos.get(idx).map(|t| t.kind.clone()) {
             self.todos.remove(idx);
+            // same as accepting on the panel: the work is this task, so the reply's ?done
+            // closes an identical /todo note too
+            self.working_todo = Some(text.clone());
             self.submit_text(
                 serve,
                 tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
@@ -43529,6 +43543,10 @@ mod tests {
             "the words go out alone"
         );
         assert!(
+            app.working_todo.as_deref() == Some("顺手补个回归测试"),
+            "the free-text answer also works the suggested task, so a later ?done closes an identical note"
+        );
+        assert!(
             app.todos.is_empty(),
             "the answered suggestion leaves the todo list: {:?}",
             app.todos
@@ -45439,6 +45457,102 @@ mod tests {
             .as_ref()
             .expect("next suggestion takes the panel");
         assert!(c.question.contains("第二条"), "{}", c.question);
+    }
+
+    /// The same task parked twice — a `/todo` note and an identical `?suggest` row. Accepting
+    /// the suggestion works the task, so the reply's `?done` must also close the note (it used
+    /// to stay: nothing ever set the worked marker on the suggestion path).
+    #[test]
+    fn accepting_a_suggestion_closes_the_identical_todo_note() {
+        let dir = std::env::temp_dir().join(format!(
+            "tango-suggest-done-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.busy = true;
+        app.prompt_id = 7;
+        app.stream = "?suggest 修登录 bug".into();
+        app.commit_stream();
+        app.frame(
+            serde_json::json!({"type": "result", "id": 7, "ok": true}),
+            &mut serve,
+        );
+        assert_eq!(app.todos.len(), 2, "the note and the suggestion are rows of their own");
+        app.pick_choice(&mut serve, 0); // Accept
+        assert!(
+            app.working_todo.as_deref() == Some("修登录 bug"),
+            "the accepted suggestion is the task being worked"
+        );
+        assert!(
+            app.todos.iter().any(|t| matches!(&t.kind,
+                TodoKind::Note { text, done: false } if text == "修登录 bug")),
+            "the note stays listed while the work runs"
+        );
+        // the reply judges the work done
+        app.stream = "修好了，测试过了 ?done".into();
+        app.commit_stream();
+        assert!(
+            !app.todos.iter().any(|t| matches!(&t.kind,
+                TodoKind::Note { text, .. } if text == "修登录 bug")),
+            "?done closes the identical note"
+        );
+        assert!(
+            !std::fs::read_to_string(dir.join("todos.json"))
+                .unwrap_or_default()
+                .contains("修登录"),
+            "and the saved file no longer holds it"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Same, through the `/todo` manager's row: running a suggestion row marks the task, so a
+    /// `?done` in the reply closes an identical note.
+    #[test]
+    fn running_a_suggestion_row_marks_the_identical_note_for_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "tango-suggest-run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 查 decode 变慢", &mut serve);
+        app.todos.push(TodoItem {
+            kind: TodoKind::Suggest { text: "查 decode 变慢".into() },
+        });
+        let idx = app
+            .todos
+            .iter()
+            .position(|t| matches!(&t.kind, TodoKind::Suggest { .. }))
+            .expect("a suggestion row to run");
+        app.run_suggestion(&mut serve, idx);
+        assert!(
+            app.working_todo.as_deref() == Some("查 decode 变慢"),
+            "running the row works the task"
+        );
+        app.stream = "查清了 ?done".into();
+        app.commit_stream();
+        assert!(
+            !app.todos.iter().any(|t| matches!(&t.kind,
+                TodoKind::Note { text, .. } if text == "查 decode 变慢")),
+            "?done closes the identical note"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
