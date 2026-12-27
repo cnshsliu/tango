@@ -454,3 +454,80 @@ fn research_template_define_create_and_plan_share_general_dag_without_git() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn scenario_templates_plan_the_shared_research_dag_with_plan_and_parity() {
+    let (_t, srv, c) = start("plan-scenarios");
+    let scenarios = [
+        ("documentation", "write the operator manual for the billing dashboard"),
+        ("localization", "translate the release notes into Japanese"),
+        ("product-planning", "draft the H1 product roadmap and requirements"),
+        ("operations", "write the postmortem for the database outage"),
+    ];
+    for (template_id, goal) in scenarios {
+        let created = c
+            .request(
+                "swarm.create",
+                json!({
+                    "goal": goal,
+                    "templateId": template_id,
+                    "autonomy": "guarded",
+                    "budgetCny": 20,
+                    "acceptance": [{"text": "deliverable cites sources"}],
+                }),
+            )
+            .unwrap();
+        assert_eq!(created["template"]["id"], template_id);
+        assert_eq!(created["integrationBranch"], Value::Null, "{template_id}");
+        assert_research_dag(&normalized_stored_plan(&c, &created));
+    }
+
+    // swarm.plan with autoPlan disabled still uses the scenario template's research strategy.
+    let deferred = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "produce the postmortem for the queue outage",
+                "templateId": "operations",
+                "autoPlan": false,
+                "autonomy": "guarded",
+                "budgetCny": 20,
+            }),
+        )
+        .unwrap();
+    assert_eq!(deferred["tasks"], json!([]));
+    let deferred_id = deferred["swarmId"].as_str().unwrap();
+    let planned = c
+        .request("swarm.plan", json!({ "swarmId": deferred_id }))
+        .unwrap();
+    assert_eq!(planned["mode"], "research");
+    assert_eq!(planned["tasks"].as_array().unwrap().len(), 4);
+    assert_research_dag(&normalized_stored_plan(&c, &planned));
+
+    // swarm.define and swarm.create share the exact scenario DAG and roles.
+    let params = json!({
+        "goal": "draft the H2 product roadmap and requirements",
+        "templateId": "product-planning",
+        "autonomy": "guarded",
+        "budgetCny": 25,
+        "acceptance": [{"text": "priorities cite evidence"}],
+    });
+    let preview = c.request("swarm.define", params.clone()).unwrap();
+    assert_eq!(preview["definition"]["templateId"], "product-planning");
+    assert_eq!(preview["definition"]["templateVersion"], 1);
+    assert_eq!(preview["definition"]["autoPlan"], true);
+    let preview_plan = normalized_preview_plan(&preview);
+    assert_research_dag(&preview_plan);
+    let created = c.request("swarm.create", params).unwrap();
+    assert_eq!(created["template"]["id"], "product-planning");
+    assert_eq!(created["template"]["roles"], preview["template"]["roles"]);
+    assert_eq!(
+        normalized_stored_plan(&c, &created),
+        preview_plan,
+        "define/create scenario plan parity"
+    );
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
