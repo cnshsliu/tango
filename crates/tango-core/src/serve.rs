@@ -98,6 +98,10 @@ struct Goal {
     paused: bool,
     rounds: u32,
     max_rounds: u32,
+    /// bumped by every change (set, off, pause, resume, max, an external adopt): a queued
+    /// auto-continuation carries the gen it was enqueued with, and one whose gen is stale is
+    /// retired at the head of the queue instead of spending a model call on a goal that moved on
+    gen: u32,
 }
 
 /// Everything both lanes read or change.
@@ -2768,6 +2772,16 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
     }
 
     fn prompt(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
+        // a queued goal continuation whose goal moved on since it was enqueued (/goal off,
+        // pause, a new goal, an external adopt): retire it at the head of the queue — no
+        // model call — so off really ends the goal and the queued round cannot wake it
+        let stale_goal = cmd["goalGen"]
+            .as_u64()
+            .is_some_and(|g| self.goal.lock().unwrap().gen != g as u32);
+        if stale_goal {
+            self.ok(cmd, json!({"goalRetired": true}));
+            return;
+        }
         let text = cmd["text"].as_str().unwrap_or("").to_string();
         let paths: Vec<String> = cmd["images"]
             .as_array()

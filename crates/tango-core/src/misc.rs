@@ -145,3 +145,18 @@ pub fn goal_achieved(ans: &str) -> bool {
 pub fn goal_prompt(text: &str) -> String {
     format!("继续推进目标：{text}。全程 autopilot：不要停下来询问或等待确认，一直做到目标达成；完成后明确说明。")
 }
+
+/// The done-check's verdicts beyond YES/NO. BLOCKED: everything left waits on an external
+/// condition (an authorization, a credential, missing real data, a human input) and no
+/// executable step can advance it — the goal pauses instead of spinning. STALLED: the last
+/// rounds only repeated the same read-only lookups or rephrased one conclusion — no real
+/// progress either, so the unlimited-round autopilot cannot idle forever.
+pub fn goal_blocked(ans: &str) -> bool {
+    let s = crate::jsstr::trim(ans);
+    s.to_ascii_uppercase().starts_with("BLOCKED") || s.starts_with("阻塞")
+}
+
+pub fn goal_stalled(ans: &str) -> bool {
+    let s = crate::jsstr::trim(ans);
+    s.to_ascii_uppercase().starts_with("STALLED") || s.starts_with("停滞")
+}

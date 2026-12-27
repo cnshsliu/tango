@@ -378,11 +378,18 @@ impl Serve {
         }
     }
 
-    /// /goal auto-continuation: ask (no tools) whether the goal is done; continue or clear.
+    /// /goal auto-continuation: ask (no tools) whether the goal is done, blocked or stalled;
+    /// continue, pause or clear.
     pub(super) fn maybe_continue_goal(&self, agent: &mut A) {
-        let (text, paused, rounds, max) = {
+        let (text, paused, rounds, max, gen) = {
             let g = self.goal.lock().unwrap();
-            (g.text.clone(), g.paused, g.rounds, g.max_rounds)
+            (
+                g.text.clone(),
+                g.paused,
+                g.rounds,
+                g.max_rounds,
+                g.gen,
+            )
         };
         let Some(text) = text.filter(|_| !paused) else {
             return;
@@ -402,9 +409,12 @@ impl Serve {
         // On the session model on purpose, unlike the flow decision: this verdict rides the whole
         // context to judge work the session model itself claims is finished. A wrong YES stops the
         // autopilot, a wrong NO spends another full round — so one short call saved here is priced
-        // against a whole round, and it happens once per round, not once per turn.
+        // against a whole round, and it happens once per round, not once per turn. The verdict is
+        // four-way: the model has seen the whole history, so it can also say the goal is blocked
+        // on something external or that the last rounds only repeated themselves — both pause
+        // instead of spending another round on it.
         let Ok(check) = agent.ask_quiet(&format!(
-            "目标是否已达成？目标：{text}\n只回答 YES 或 NO。"
+            "目标是否已达成？目标：{text}\n选一个词回答（只回答该词）：YES＝已达成；BLOCKED＝剩余项全部被外部条件阻塞（授权、凭证、缺真实数据或等人工输入），没有任何可执行的工具步骤能推进它们；STALLED＝还有剩余项，但最近几轮只在重复同样的只读检查、或换措辞重述同一个结论，没有实际新进展；NO＝还有可推进的步骤。"
         )) else {
             return;
         };
@@ -426,6 +436,32 @@ impl Serve {
             {
                 return;
             }
+        }
+        // blocked / stalled: keep the goal, pause it, tell the person once — the next round
+        // would only repeat the same blocked report (or the same read-only lookups)
+        let (blocked, stalled) = (
+            crate::misc::goal_blocked(&ans),
+            crate::misc::goal_stalled(&ans),
+        );
+        if blocked || stalled {
+            {
+                let mut g = self.goal.lock().unwrap();
+                g.paused = true;
+            }
+            self.persist_goal();
+            let notice = if blocked {
+                self.ui(
+                    &format!("⏸ goal 已暂停：剩余项被外部条件阻塞，没有可执行步骤（{text}）· /goal resume 恢复，/goal off 清除"),
+                    &format!("⏸ Goal paused: the rest waits on external conditions, nothing executable is left ({text}) · /goal resume, /goal off"),
+                )
+            } else {
+                self.ui(
+                    &format!("⏸ goal 已暂停：连续几轮没有新进展（{text}）· /goal resume 恢复，/goal off 清除"),
+                    &format!("⏸ Goal paused: the last rounds made no new progress ({text}) · /goal resume, /goal off"),
+                )
+            };
+            self.notice(notice);
+            return;
         }
         if crate::misc::goal_achieved(&ans) {
             self.notice(self.ui(
@@ -449,7 +485,9 @@ impl Serve {
             &format!("● goal 自动继续（第 {r}/{max} 轮）：{text}"),
             &format!("● goal auto-continue (round {r}/{max}): {text}"),
         ));
-        self.enqueue_prompt(json!({"cmd": "prompt", "text": crate::misc::goal_prompt(&text)}));
+        // the round rides the gen it was enqueued with: /goal off (or pause, a new goal)
+        // before it starts retires it at the head of the queue
+        self.enqueue_prompt(json!({"cmd": "prompt", "text": crate::misc::goal_prompt(&text), "goalGen": gen}));
     }
 }
 

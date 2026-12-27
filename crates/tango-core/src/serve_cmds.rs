@@ -174,6 +174,8 @@ impl Serve {
         g.max_rounds = max;
         g.paused = paused;
         g.rounds = 0;
+        // the adopted goal replaced whatever the queue was carrying: retire it
+        g.gen += 1;
         drop(g);
         if announce {
             let t = match &text {
@@ -211,6 +213,9 @@ impl Serve {
                         g.rounds = 0;
                     }
                 }
+                // whatever generation the queue holds, it is now stale: a queued
+                // continuation is retired at the head of it instead of running on
+                g.gen += 1;
             }
             // written after the change: a pause must survive /restart and resume
             self.persist_goal();
@@ -233,6 +238,7 @@ impl Serve {
                 g.max_rounds = n as u32;
                 g.rounds = 0;
                 g.paused = false;
+                g.gen += 1;
             }
             self.persist_goal();
             return self.ok(
@@ -249,6 +255,7 @@ impl Serve {
             g.text = Some(crate::jsstr::trim(&sub).to_string());
             g.rounds = 0;
             g.paused = false;
+            g.gen += 1;
         }
         self.persist_goal();
         let g = self.goal.lock().unwrap();

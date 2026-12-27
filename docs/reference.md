@@ -435,13 +435,20 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
 - `/goal <text>` — keep working toward a goal (autopilot). Setting it starts the work at once: the TUI
   sends one prompt ("start now, don't stop to ask" — the chat shows `Go: <text>`), queued behind a running turn.
   After each turn tango asks (tool-free)
-  whether the goal is done; only an explicit, non-negated YES/DONE/是/已达成 clears it (a negation
-  like "NO，尚未完成" continues), anything else enqueues an auto-continuation that carries a
+  whether the goal is done; the check is four-way: an explicit, non-negated YES/DONE/是/已达成 clears it (a negation
+  like "NO，尚未完成" continues), **BLOCKED** (everything left waits on an external condition — an authorization,
+  a credential, missing real data, a human input — and no executable step can advance it) or **STALLED** (the last
+  rounds only repeat the same read-only lookups or rephrase one conclusion, no real progress) **pauses and keeps
+  the goal**, announced once — the autopilot never spends round after round on a blocked or stalled goal, even
+  with the cap at 0; `/goal resume` carries on. Anything else (NO) enqueues an auto-continuation that carries a
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
   the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
   ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
   (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
-  the session idles — the idle poll adopts the file within ~2s (same lane as /send mail).
+  the session idles — the idle poll adopts the file within ~2s (same lane as /send mail). A queued
+  auto-continuation is retired by `/goal off`, `pause`, a new goal or an external adopt: it carries the
+  goal's generation, and one whose generation is stale is dropped at the head of the queue without a
+  model call, so `off` really ends the goal.
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
   are the API's own and differ per model, so tango offers what the current one takes — `low | medium |

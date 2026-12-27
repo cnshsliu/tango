@@ -120,6 +120,17 @@ impl Drop for Serve {
 /// The goal's done-check ("目标是否已达成？") is answered NO, so a finished turn auto-continues,
 /// and `hits` counts the requests: the test can tell a continuation from silence.
 fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
+    fake_model_verdict(hits, "NO", 0)
+}
+
+/// The same endpoint with the done-check answering `verdict` (a test steers BLOCKED / STALLED /
+/// anything else), optionally after `check_delay` ms — a pause the test can act on while the
+/// check is in flight.
+fn fake_model_verdict(
+    hits: Arc<AtomicUsize>,
+    verdict: &'static str,
+    check_delay_ms: u64,
+) -> String {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -170,7 +181,10 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
                     "baseline-execution"
                 }
             } else if last_user.contains("目标是否已达成") {
-                "NO"
+                if check_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(check_delay_ms));
+                }
+                verdict
             } else if last_user.contains("suggest-next-test") {
                 "检查完成。**我建议**先跑一次回归测试。"
             } else {
@@ -191,11 +205,16 @@ fn home() -> PathBuf {
 
 /// A tango home of its own per test (tests run in parallel), its model requests counted in `hits`.
 fn home_counting(tag: &str, hits: Arc<AtomicUsize>) -> PathBuf {
+    home_verdict(tag, hits, "NO", 0)
+}
+
+/// Like [`home_counting`], with the done-check answering `verdict` after `check_delay` ms.
+fn home_verdict(tag: &str, hits: Arc<AtomicUsize>, verdict: &'static str, check_delay_ms: u64) -> PathBuf {
     let h = std::env::temp_dir().join(format!("tango-goal-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&h);
     std::fs::create_dir_all(&h).unwrap();
     let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
-        "baseUrl": fake_model_counting(hits), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
+        "baseUrl": fake_model_verdict(hits, verdict, check_delay_ms), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
     std::fs::write(h.join("models.json"), model.to_string()).unwrap();
     let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false, "snapshotAsk": false,
         "language": "en", "mcpServers": {}, "hooks": {}});
@@ -478,6 +497,158 @@ fn an_interrupted_turn_does_not_auto_continue_but_a_finished_one_does() {
     assert!(!after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")), "{after:?}");
     assert_eq!(s.goal()["goal"], "ship the release", "the goal is still set");
     s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// The done-check answers BLOCKED: everything left waits on an external condition and no
+/// executable step can advance it. The goal is kept, the autopilot pauses, the pause is
+/// announced once — and no further round is spent (this is the Keon 41/47 idle-spin).
+#[test]
+fn a_blocked_done_check_pauses_the_goal_once_and_spends_no_more_rounds() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("blocked", hits.clone(), "BLOCKED", 0);
+    let mut s = start(&h, None);
+    s.cmd(json!({"cmd": "goal", "text": "complete all tasks"}));
+    let r = s.cmd(json!({"cmd": "prompt", "text": "go"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let after = drain(&s, 1500);
+    let pauses = after
+        .iter()
+        .filter(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("paused"))
+        .count();
+    assert_eq!(pauses, 1, "the pause is announced once: {after:?}");
+    assert!(
+        !after
+            .iter()
+            .any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")),
+        "no continuation after the blocked verdict: {after:?}"
+    );
+    let g = s.goal();
+    assert_eq!(g["goal"], "complete all tasks", "the goal is kept");
+    assert_eq!(g["paused"], true, "and paused");
+    // the turn and the done-check are all it spent; nothing follows in the quiet after
+    let before = hits.load(Ordering::SeqCst);
+    assert!(before >= 2, "turn + done-check: {before}");
+    let later = drain(&s, 1200);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "no request follows the pause: {later:?}");
+    // an explicit resume re-arms the goal — and the next blocked verdict pauses it again
+    s.cmd(json!({"cmd": "goal", "op": "resume"}));
+    let r = s.cmd(json!({"cmd": "prompt", "text": "go again"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let after = drain(&s, 1500);
+    assert!(
+        after
+            .iter()
+            .any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("paused")),
+        "resume carries on until the next blocked verdict: {after:?}"
+    );
+    assert_eq!(s.goal()["paused"], true);
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// The done-check answers STALLED: the last rounds only repeated the same read-only lookups
+/// or rephrased one conclusion. Same fallback as BLOCKED — even with the round cap unlimited
+/// (max 0), the autopilot cannot idle forever.
+#[test]
+fn a_stalled_done_check_pauses_the_goal_too() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("stalled", hits.clone(), "STALLED", 0);
+    let mut s = start(&h, None);
+    s.cmd(json!({"cmd": "goal", "text": "chase the last six"}));
+    let cap = s.cmd(json!({"cmd": "goal", "text": "max 0"}));
+    assert_eq!(cap["data"]["maxRounds"], 0, "{cap}"); // 0 = unlimited: the cap cannot save it
+    s.cmd(json!({"cmd": "prompt", "text": "go"}));
+    let after = drain(&s, 1500);
+    assert!(
+        after
+            .iter()
+            .any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("paused")),
+        "the stalled pause arrives despite the unlimited cap: {after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")),
+        "no continuation round after the stalled verdict: {after:?}"
+    );
+    let g = s.goal();
+    assert_eq!(g["goal"], "chase the last six");
+    assert_eq!(g["paused"], true);
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// `/goal off` while the done-check is still asking: the check comes back NO, but the goal is
+/// gone by then — no continuation is enqueued at all.
+#[test]
+fn goal_off_during_the_done_check_ends_the_autopilot() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("off-check", hits.clone(), "NO", 1200);
+    let mut s = start(&h, None);
+    s.cmd(json!({"cmd": "goal", "text": "ship the release"}));
+    let r = s.cmd(json!({"cmd": "prompt", "text": "hello"}));
+    assert_eq!(r["ok"], true, "{r}");
+    // the turn is over; the done-check is in flight (1.2 s). Off lands inside that window.
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    let after = drain(&s, 2500);
+    assert!(
+        !after
+            .iter()
+            .any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")),
+        "the answered check finds no goal left: {after:?}"
+    );
+    assert!(s.goal()["goal"].is_null());
+    let before = hits.load(Ordering::SeqCst);
+    let later = drain(&s, 1000);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "turn + check only: {later:?}");
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// `/goal off` after a continuation was already queued: the slow turn below holds the worker,
+/// so the continuation sits in the queue when off lands. It is retired at the head of the
+/// queue — no model call — instead of waking the goal one last time.
+#[test]
+fn goal_off_retires_a_continuation_already_in_the_queue() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("off-queue", hits.clone(), "NO", 1500);
+    let mut s = start(&h, None);
+    s.cmd(json!({"cmd": "goal", "text": "ship the release"}));
+    let r = s.cmd(json!({"cmd": "prompt", "text": "hello"}));
+    assert_eq!(r["ok"], true, "{r}");
+    // the done-check is in flight (1.5 s): queue a slow turn (3 s) behind it — it enters the
+    // queue first, so the continuation the check enqueues sits behind it
+    s.next += 1;
+    let slow = s.next;
+    writeln!(s.stdin, "{}", json!({"id": slow, "cmd": "prompt", "text": "slow blocker"})).unwrap();
+    // the check answers NO: the continuation is announced and enqueued behind the slow turn
+    let _ = s.wait(
+        |v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue"),
+        "the continuation notice",
+    );
+    // the slow turn is now running: off lands while the continuation still waits its turn
+    let g = s.cmd(json!({"cmd": "goal", "op": "off"}));
+    assert!(g["data"]["goal"].is_null(), "{g}");
+    s.wait(|v| v["type"] == "result" && v["id"] == json!(slow), "the slow turn's end");
+    // the retired continuation spends no request and re-arms nothing
+    let before = hits.load(Ordering::SeqCst);
+    let after = drain(&s, 1500);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        before,
+        "the queued continuation was retired, not run: {after:?}"
+    );
+    assert!(
+        !after
+            .iter()
+            .any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")),
+        "and nothing wakes the goal again: {after:?}"
+    );
+    assert!(s.goal()["goal"].is_null());
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }
