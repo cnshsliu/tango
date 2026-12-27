@@ -1383,6 +1383,8 @@ struct QueuedPrompt {
     label: Option<String>,
     /// the ?choice panel this prompt answers, kept so its card and question survive the wait
     choice: Option<Choices>,
+    /// Original note, independent of one-off instructions in the prompt.
+    todo: Option<String>,
 }
 
 impl QueuedPrompt {
@@ -1394,6 +1396,7 @@ impl QueuedPrompt {
             images: Vec::new(),
             label: None,
             choice: None,
+            todo: None,
         }
     }
 }
@@ -1701,9 +1704,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Send just this prompt with the system prompt but no conversation history or tools; the answer opens in a read-only viewer and is not saved",
     ),
     (
-        "/todo [text|编号|rm 编号|clear|update|show|hide]",
-        "记一条**明确的待办事项**（/todo 买菜）· /todo 2 直接去做第 2 条 · /todo rm 2 移出第 2 条 · /todo clear 清空全部（再发一次确认）· /todo update 让模型复核整份清单 · 只收要做的事：提问和「要不要我…」式的提议不入列",
-        "Add an explicit to-do (/todo buy milk) · /todo 2 works that row · /todo rm 2 drops row 2 · /todo clear empties the list (send it twice) · /todo update has the model review the list · tasks only: a question, or a “shall I…?” offer, never lands on the list",
+        "/todo [text|编号[补充]|rm 编号|clear|update|show|hide]",
+        "记一条**明确的待办事项**（/todo 买菜）· /todo 2 去做第 2 条，/todo 2 补充要求 添加本次专用要求 · /todo rm 2 移出第 2 条 · /todo clear 清空全部（再发一次确认）· /todo update 让模型复核整份清单 · 只收要做的事：提问和「要不要我…」式的提议不入列",
+        "Add an explicit to-do (/todo buy milk) · /todo 2 works that row; /todo 2 extra instructions adds a one-run supplement · /todo rm 2 drops row 2 · /todo clear empties the list (send it twice) · /todo update has the model review the list · tasks only: a question, or a “shall I…?” offer, never lands on the list",
     ),
     (
         "/problems",
@@ -2710,8 +2713,8 @@ const TIPS: &[(&str, &str)] = &[
         "Enter while busy queues the prompt · /queue manages the queue",
     ),
     (
-        "/todo <内容> 记待办 · /todo <编号> 去做那条 · /todo show 常驻（❓、?suggest、?todos 也收在这里）",
-        "/todo <text> adds a to-do · /todo <number> works it · /todo show keeps the list up (❓, ?suggest and ?todos land here too)",
+        "/todo <内容> 记待办 · /todo <编号> [补充要求] 去做那条 · /todo show 常驻（❓、?suggest、?todos 也收在这里）",
+        "/todo <text> adds a to-do · /todo <number> [supplement] works it · /todo show keeps the list up (❓, ?suggest and ?todos land here too)",
     ),
     (
         "选项面板最后一行可直接写自己的回答，enter 发送 · esc 只收起面板",
@@ -5751,20 +5754,6 @@ impl App {
         }
     }
 
-    fn run_suggestion(&mut self, serve: &mut Serve, idx: usize) {
-        if let Some(TodoKind::Suggest { text }) = self.todos.get(idx).map(|t| t.kind.clone()) {
-            self.todos.remove(idx);
-            // same as accepting on the panel: the work is this task, so the reply's ?done
-            // closes an identical /todo note too
-            self.working_todo = Some(text.clone());
-            self.submit_text(
-                serve,
-                tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
-                vec![],
-            );
-        }
-    }
-
     /// The status bar's first span: the history emoji (`H` in ASCII mode), a click target
     /// for /history.
     fn history_label(&self) -> String {
@@ -6978,9 +6967,40 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     }
 
     fn todo_action(&mut self, serve: &mut Serve, action: TodoAction) {
+        self.todo_action_with_supplement(serve, action, "");
+    }
+
+    fn todo_action_with_supplement(&mut self, serve: &mut Serve, action: TodoAction, extra: &str) {
+        let supplemented = |text: &str| {
+            if extra.is_empty() {
+                text.to_owned()
+            } else {
+                tr!("{text}\n补充：{extra}" | "{text}\nSupplement: {extra}")
+            }
+        };
         match action {
             TodoAction::Expand(i) => self.expand_choice(i),
-            TodoAction::Run(i) => self.run_suggestion(serve, i),
+            TodoAction::Run(i) => {
+                if let Some(TodoKind::Suggest { text }) = self.todos.get(i).map(|t| t.kind.clone()) {
+                    let display = supplemented(&text);
+                    self.todos.remove(i);
+                    // Match an identical saved note by its original text, not the supplement.
+                    let prompt = tr!("请执行这条建议：{display}" | "Please carry out this suggestion: {display}");
+                    if self.busy {
+                        self.local_queue.push(QueuedPrompt {
+                            text: prompt,
+                            images: vec![],
+                            label: None,
+                            choice: None,
+                            todo: Some(text),
+                        });
+                        self.open_queue_on_arrival();
+                    } else {
+                        self.working_todo = Some(text);
+                        self.submit_text(serve, prompt, vec![]);
+                    }
+                }
+            }
             TodoAction::Done(i) => {
                 // a finished note leaves the list entirely — no struck-through archive
                 if matches!(
@@ -7001,19 +7021,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
             }
             TodoAction::Work(i) => {
-                // go do it: the note's words become the next prompt, but it STAYS in the list
-                // while it is worked — the model marks it done (?done) when the work is
-                // actually finished, not the Enter that sent it
-                if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone())
-                {
-                    self.working_todo = Some(text.clone());
-                    // the ?done instruction rides to the model only: the chat, the queue and
-                    // the history redraw after /restart or /resume show the note as written
+                if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone()) {
+                    let display = supplemented(&text);
                     let prompt = tr!(
-                        "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾输出 ?done —— 单独一行或放在句子末尾都行；未完成不要输出。）"
-                            | "{text}\n\n(To-do task: actually complete it; when it is done, put `?done` at the end of your reply — on its own line or closing a sentence; do not emit it if it is not done.)"
+                        "{display}\n\n（待办任务：请实际完成它；完成后在回复末尾输出 ?done —— 单独一行或放在句子末尾都行；未完成不要输出。）"
+                            | "{display}\n\n(To-do task: actually complete it; when it is done, put `?done` at the end of your reply — on its own line or closing a sentence; do not emit it if it is not done.)"
                     );
-                    self.commit_prompt(serve, &prompt, Some(text));
+                    if self.busy {
+                        self.local_queue.push(QueuedPrompt {
+                            text: prompt,
+                            images: vec![],
+                            label: Some(display),
+                            choice: None,
+                            todo: Some(text),
+                        });
+                        self.open_queue_on_arrival();
+                    } else {
+                        self.working_todo = Some(text);
+                        self.submit_prompt_display(serve, prompt, Some(display), vec![]);
+                    }
                 }
             }
             TodoAction::SomedayUp(i) => {
@@ -10918,18 +10944,28 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             );
                         }
                     }
-                } else if let Ok(idx) = note.parse::<usize>() {
+                } else if let Some(number) = note
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()) || s.parse::<usize>().is_ok())
+                {
                     let n = self.todos.len();
-                    if idx == 0 || idx > n {
-                        self.push(
-                            tr!("待办里没有第 {idx} 条（当前 {n} 条）· /todo 查看"
-                                | "no to-do number {idx} ({n} on the list) · /todo shows them"),
-                            Tone::Warning,
-                        );
-                    } else {
+                    if let Ok(idx @ 1..) = number.parse::<usize>()
+                        && idx <= n
+                    {
                         self.todo_sel = idx - 1;
                         let act = self.todo_primary(idx - 1);
-                        self.todo_action(serve, act);
+                        self.todo_action_with_supplement(
+                            serve,
+                            act,
+                            note[number.len()..].trim_start(),
+                        );
+                    } else {
+                        self.push(
+                            tr!("待办里没有第 {number} 条（当前 {n} 条）· /todo 查看"
+                                | "no to-do number {number} ({n} on the list) · /todo shows them"),
+                            Tone::Warning,
+                        );
                     }
                 } else if !note.is_empty() {
                     if let Some(i) = self.todos.iter().position(
@@ -14051,6 +14087,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             images,
             label,
             choice,
+            todo: None,
         });
         // a new arrival opens the manager (the expanded list inside the box) unless a more
         // urgent surface owns the box's rule; otherwise no chat line — the count above the
@@ -14108,6 +14145,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         if let Some(next) = self.local_queue.first().cloned() {
             self.local_queue.remove(0);
+            if let Some(todo) = next.todo {
+                self.working_todo = Some(todo);
+            }
             self.submit_prompt_display_with_choice(
                 serve,
                 next.text,
@@ -14804,6 +14844,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     images,
                     label: None,
                     choice,
+                    todo: None,
                 });
                 self.restore_draft(draft);
                 // a new arrival shows the expanded list, like every other queueing path
@@ -15654,6 +15695,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     images,
                     label: None,
                     choice,
+                    todo: None,
                 },
             );
             return;
@@ -15709,6 +15751,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         images,
                         label: None,
                         choice,
+                        todo: None,
                     },
                 );
             }
@@ -35966,6 +36009,76 @@ mod tests {
     }
 
     #[test]
+    fn todo_number_with_supplement_works_the_original_note_once() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos = vec![TodoItem::note("first"), TodoItem::note("补登录测试")];
+        app.run_slash("/todo 2   只跑 login  tests\n不要推送  ", &mut serve);
+        assert_eq!(app.todos.len(), 2);
+        assert_eq!(app.todo_sel, 1);
+        assert_eq!(app.working_todo.as_deref(), Some("补登录测试"));
+        assert_eq!(app.todos[1].kind, TodoItem::note("补登录测试").kind);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        let display = sent["display"].as_str().unwrap();
+        assert!(display.starts_with("补登录测试"));
+        assert!(display.ends_with("只跑 login  tests\n不要推送"));
+        assert!(!display.contains("?done"));
+        let prompt = sent["text"].as_str().unwrap();
+        assert!(prompt.starts_with(display) && prompt.contains("?done"));
+        let screen = input_screen(&mut app, 90, 20).join("\n");
+        assert!(screen.contains("login") && !screen.contains("?done"));
+        app.stream = "已完成 ?done".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1);
+        assert_eq!(app.todos[0].kind, TodoItem::note("first").kind);
+    }
+
+    #[test]
+    fn todo_number_with_supplement_checks_the_number_before_dispatch() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos.push(TodoItem::note("first"));
+        for command in [
+            "/todo 0 skip",
+            "/todo 2\tskip",
+            "/todo 99999999999999999999999 skip",
+        ] {
+            app.run_slash(command, &mut serve);
+            assert_eq!(app.todos.len(), 1);
+            assert!(serve.sent.is_empty());
+        }
+        app.run_slash("/todo 2FA login", &mut serve);
+        assert_eq!(app.todos[1].kind, TodoItem::note("2FA login").kind);
+    }
+
+    #[test]
+    fn todo_number_with_supplement_keeps_queued_work_distinct() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos = vec![TodoItem::note("first"), TodoItem::note("second")];
+        app.run_slash("/todo 1", &mut serve);
+        app.busy = true;
+        app.run_slash("/todo 2 only locally", &mut serve);
+        assert_eq!(app.local_queue.len(), 1);
+        assert!(
+            app.local_queue[0]
+                .label
+                .as_deref()
+                .unwrap()
+                .contains("only locally")
+        );
+        app.stream = "ok ?done".into();
+        app.commit_stream();
+        assert_eq!(app.todos[0].kind, TodoItem::note("second").kind);
+        app.busy = false;
+        app.turn_over(&mut serve);
+        assert_eq!(app.working_todo.as_deref(), Some("second"));
+        app.stream = "ok ?done".into();
+        app.commit_stream();
+        assert!(app.todos.is_empty());
+    }
+
+    #[test]
     fn todo_show_keeps_the_list_and_the_kept_ideas_above_the_input() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
@@ -45540,7 +45653,9 @@ mod tests {
             .iter()
             .position(|t| matches!(&t.kind, TodoKind::Suggest { .. }))
             .expect("a suggestion row to run");
-        app.run_suggestion(&mut serve, idx);
+        app.run_slash(&format!("/todo {} 只看本地日志", idx + 1), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert!(sent["text"].as_str().unwrap().contains("只看本地日志"));
         assert!(
             app.working_todo.as_deref() == Some("查 decode 变慢"),
             "running the row works the task"
@@ -46932,6 +47047,7 @@ mod tests {
             images: vec![],
             label: None,
             choice: None,
+            todo: None,
         });
         app.run_slash("/purge", &mut serve);
         assert!(!app.quit, "a queued prompt blocked the purge");
@@ -47144,6 +47260,12 @@ mod tests {
         app.run_slash("/todo 写回归测试", &mut serve);
         app.key(KeyCode::Enter.into(), &mut serve);
         assert_eq!(app.todos.len(), 1);
+        // commit_stream consumed the verdict, but the first turn is still busy. The
+        // second note must not own a verdict until its queued prompt actually runs.
+        assert!(app.working_todo.is_none());
+        assert_eq!(app.local_queue[0].todo.as_deref(), Some("写回归测试"));
+        app.busy = false;
+        app.turn_over(&mut serve);
         app.stream = "先做了一半，还差边界情况。".into();
         app.commit_stream();
         assert_eq!(app.todos.len(), 1, "no ?done → still on the list");
