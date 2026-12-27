@@ -34,7 +34,10 @@ authenticated local IPC (the same trust level as `swarm.create`, `acceptance.eva
 
 The layer determines which scope columns may be set; the schema enforces the combination with a
 `CHECK` constraint, so a `project` row can never carry a `swarm_id` and a `global` row can never
-carry any project-identifying scope.
+carry any project-identifying scope. Because `project` entries derive their digest from a `swarmId`
+(and `task`/`swarm` callers may pass extra ids), the Runtime drops every id the layer is not allowed
+to carry before writing, so a scope that passes the constraint is also a scope that means what the
+layer says.
 
 Entry identity is `(scope_key, key, version)` where `scope_key` folds the layer and its scope ids
 (e.g. `task:s1:t1`, `project:<64hex>`). `version` increases on every correction; exactly one row
@@ -98,12 +101,13 @@ broader layer, and `revalidate` fails instead of silently passing.
 * The promoted row copies the body, digest, tags/audience and evidence, and records provenance:
   `sourceEntryId`, `sourceVersion`, `sourceLayer`, `sourceDigest`, `promotedAtMs`.
 
-**Global layers need de-identification.** `memory.capture` into `global`, and any promotion into
-`global`, require an explicit `deidentified: true` and are screened against the Runtime's own
+**Global layers need de-identification.** `memory.capture` into `global`, any promotion into
+`global`, and **every `memory.edit` of a global entry** are screened against the Runtime's own
 data: any registered `swarms.project_root` string, any `secret_refs` name or variable, and any
 member id or name found in the title/body fails with
 `CONFLICT` and `details.issues = ["project_path" | "secret_reference" | "member_identity"]`.
-The rejected content is never echoed back into the error or the event log.
+The rejected content is never echoed back into the error or the event log, and a refused edit leaves
+the entry (and its version number) untouched.
 
 ## Dependencies, invalidation and revalidation
 
@@ -111,14 +115,22 @@ Dependencies are explicit edges in `memory_dependencies` (`memory.depend`, or `d
 `capture`/`edit`). Cycles are rejected (`CONFLICT`), self-dependency is rejected.
 
 When an entry is `rejected`, `revoked`, `expired` (explicitly or by sweep), `deleted`, or
-`superseded` by an edit, every transitive dependent that was `verified`/`confirmed`/`promoted`
-becomes `stale` with `prior_status` remembered and a `memory.stale` event naming the `dueTo` entry
-and the `reason`. Entries below the verification threshold are untouched — there is no verified
-claim to invalidate. The cascade is bounded by `MAX_CASCADE_STALE` (200 events).
+`superseded` by a content-changing edit, every transitive dependent that was
+`verified`/`confirmed`/`promoted` becomes `stale` with `prior_status` remembered and a
+`memory.stale` event naming the `dueTo` entry and the `reason`. The cascade follows two kinds of
+derived knowledge: entries with a declared dependency edge, and the promoted copies whose
+`provenance.sourceEntryId` points at the invalidated entry — withdrawing a claim must not leave its
+broader-layer copy serving the project or the global layer. Entries below the verification threshold
+are untouched — there is no verified claim to invalidate. The cascade is bounded by
+`MAX_CASCADE_STALE` (200 events).
 
 `memory.revalidate` restores a `stale`/`expired` entry to its `prior_status` only when its CAS
-evidence still verifies **and** no declared dependency is terminal, superseded or stale; otherwise
-it returns `CONFLICT` naming the dead dependencies. Each success bumps `revalidation_count` and
+evidence still verifies **and** everything it stands on is still standing: each declared dependency,
+plus the entry it was promoted from, must itself be `verified`, `confirmed` or `promoted`. A
+dependency that was refuted, withdrawn, went stale, or fell back to a hypothesis after a correction
+is enough to refuse the revalidation (`CONFLICT`, naming the dead sources). A live entry that is
+revalidated as a periodic health check keeps the status it already holds, so a `promoted` copy is
+never pushed back a layer by rechecking it. Each success bumps `revalidation_count` and
 `last_revalidated_at_ms`.
 
 ## Expiry
@@ -154,7 +166,7 @@ All methods take a JSON object and are dispatched through
 | Method | Arguments | Result |
 | --- | --- | --- |
 | `memory.get` | `memoryId`, or `layer` + `key` (+ scope ids, optional `version`) | Full entry: fields, `evidence[]`, `dependencies[]`, `dependents[]`. |
-| `memory.list` | at least one of `layer` / `swarmId` / `projectDigest`; optional `memberId`, `taskId`, `status`, `keyPrefix`, `tag`, `includeSuperseded`, `limit` (≤200, default 50), `offset` | `{entries, total}`, newest update first. A scope is mandatory: there is no unscoped dump. |
+| `memory.list` | at least one of `layer` / `swarmId` / `projectDigest`; optional `memberId`, `taskId`, `status`, `keyPrefix`, `tag`, `includeSuperseded`, `limit` (≤200, default 50), `offset` | `{entries, total}`, newest update first. A scope is mandatory: there is no unscoped dump, and a layer name is not a scope - `agent`/`task`/`swarm` need `swarmId`, `project` needs `projectDigest` or a `swarmId` to derive it from. |
 | `memory.context` | `swarmId`, optional `memberId`, `taskId`, `limit` (≤100, default 20) | Relevance-filtered entries as described above. |
 | `memory.history` | `layer` + `key` (+ scope ids), optional `limit`, `offset` | Every version of the key, newest first. |
 
@@ -162,15 +174,15 @@ All methods take a JSON object and are dispatched through
 
 | Method | Arguments | Errors |
 | --- | --- | --- |
-| `memory.capture` | `layer`, `key`, `title`, `body`, optional `kind`, `status` (`discovered`/`hypothesis`), `confidence`, `tags`, `audience`, `source`, `evidence[]`, `dependencies[]`, `expiresAtMs`, `revalidateAfterMs`, `createdBy`, `deidentified` (required for `global`) | `INVALID_REQUEST` bad scope/limits/attestation, `NOT_FOUND` unknown swarm/member/task, `CONFLICT` de-identification issues |
+| `memory.capture` | `layer`, `key`, `title`, `body`, optional `kind`, `status` (`discovered`/`hypothesis`), `confidence`, `tags`, `audience`, `source`, `evidence[]`, `dependencies[]`, `expiresAtMs`, `revalidateAfterMs`, `createdBy`, `deidentified` (required for `global`) | `INVALID_REQUEST` bad scope/limits/attestation, `NOT_FOUND` unknown swarm/member/task, `CONFLICT` de-identification issues or a live entry under the same key with different content (correct it with `memory.edit`) |
 | `memory.verify` | `memoryId`, optional `evidence[]`, `updatedBy` | `CONFLICT` when no CAS-backed evidence remains, or the entry is `stale` (use revalidate) |
 | `memory.confirm` | `memoryId`, optional `evidence[]`, `updatedBy` | `CONFLICT` unless independent verified evidence exists; requires `verified` first |
 | `memory.promote` | `memoryId`, `targetLayer`, optional `targetKey`, `taskId`, `projectDigest`, `audience`, `tags`, `expiresAtMs`, `revalidateAfterMs`, `deidentified` | `CONFLICT` non-adjacent target, missing CAS proof, wrong project digest, de-identification; `INVALID_REQUEST` missing target scope |
 | `memory.reject` | `memoryId`, `reason` | `CONFLICT` from a terminal/promoted state |
 | `memory.revoke` | `memoryId`, `reason` | `CONFLICT` when already terminal |
 | `memory.expire` | `memoryId`, optional `updatedBy` | `CONFLICT` when already terminal |
-| `memory.revalidate` | `memoryId`, optional `updatedBy` | `CONFLICT` when proof or dependencies no longer hold |
-| `memory.edit` | `memoryId`, optional `title`, `body`, `kind`, `tags`, `audience`, `evidence[]`, `dependencies[]`, `expiresAtMs`, `revalidateAfterMs`, `updatedBy` | `CONFLICT` on terminal/superseded rows; creates `version + 1` and supersedes the old row |
+| `memory.revalidate` | `memoryId`, optional `updatedBy` | `CONFLICT` when the proof or what the entry stands on no longer holds |
+| `memory.edit` | `memoryId`, optional `title`, `body`, `kind`, `tags`, `audience`, `evidence[]`, `dependencies[]`, `expiresAtMs`, `revalidateAfterMs`, `updatedBy` | `CONFLICT` on terminal/superseded rows, or `details.issues` when a `global` edit fails de-identification; creates `version + 1` and supersedes the old row. A title/body change voids the inherited proof (see "Corrections, and what they cost") |
 | `memory.delete` | `memoryId` | Removes the row (evidence/edges by cascade) after marking dependents stale; the audit event keeps the digest |
 | `memory.depend` | `memoryId`, `dependsOnId`, optional `remove` | `INVALID_REQUEST` self-dependency; `CONFLICT` on a cycle |
 
@@ -185,6 +197,12 @@ knowledge. Both keep the superseded/deleted rows reachable through the event log
 `memory.deleted`, `memory.dependency_added`. Each carries `memoryId` (plus `layer`, `key`,
 `version`, status/digest fields) and is indexed by `swarm_id`/`task_id` when the entry has them, so
 `audit.query` and the dashboard timeline show knowledge changes next to the work that caused them.
+`memory.updated` additionally carries `previousMemoryId`, `previousStatus`, the new `bodyDigest` and
+`contentChanged`, which is what tells a reader whether the correction voided the proof (an event
+with `contentChanged: true` and no fresh evidence means the claim is unverified again). Every
+invalidation the edit or promotion cascaded is emitted with the transition that caused it - a
+correction that stales three dependents commits three `memory.stale` events, each naming its
+`dueTo` entry, never a silent status change.
 
 ## Storage
 
@@ -200,19 +218,47 @@ and the supersession chain (`memory_by_superseded`). Bodies stay in SQLite (they
 structured statements); large artifacts stay in the CAS object store and are referenced by digest,
 never copied into the entry.
 
-## Wiring (owned by the integration slice)
+## Wiring
 
-* `crates/tango-swarm/src/lib.rs`: add `pub mod memory;`.
-* `crates/tango-swarm/src/store/migrations.rs`: register
-  `Migration { version: 16, name: "016_memory", sql: include_str!("../../migrations/016_memory.sql") }`
-  so `SCHEMA_VERSION_LATEST` becomes 16 (version 15 is already taken by `015_general_work.sql`,
-  which is why this migration is numbered 016).
-* `crates/tango-swarm/src/engine.rs`: route `memory.*` through the write transaction helper so
-  `memory::handle(tx, &root, method, params, now)` runs inside `write_tx_with_events` (reads may
-  reuse the same path), and add the post-commit `broadcast`. Do **not** add any `memory.*` action to
-  the `agent.call` whitelist.
-* Call `memory::sweep_due(tx, now, &mut events)` from the Engine's periodic sweep alongside
+* `crates/tango-swarm/src/lib.rs` declares `pub mod memory;`.
+* `crates/tango-swarm/src/store/migrations.rs` registers
+  `Migration { version: 16, name: "016_memory", sql: include_str!("../../migrations/016_memory.sql") }`,
+  so `SCHEMA_VERSION_LATEST` is 16 (version 15 is already taken by `015_general_work.sql`, which is
+  why this migration is numbered 016).
+* `crates/tango-swarm/src/engine.rs` routes every `memory.*` method through `run_collab_write`, so
+  `memory::handle(tx, &root, method, params, now)` runs inside `write_tx_with_events` and the
+  returned events commit (and broadcast) with it. `memory.*` is deliberately absent from the
+  `agent.call` action whitelist.
+* The Engine's periodic maintenance sweep calls `memory::sweep_due(tx, now, &mut events)` next to
   `collab::sweep_expired_leases`.
+
+`crates/tango-swarm/tests/support/memory_e2e.rs` (test target `memory_e2e`) covers that wiring from
+the client side: report publication through the CAS store, the events that must commit with each
+write, scope isolation, sweep-driven staleness, and persistence across a Runtime restart.
+
+## Corrections, and what they cost
+
+`memory.edit` is the only way to change a live entry's wording (`memory.capture` refuses a second
+live body under the same key with `CONFLICT` and points at `memory.edit`). An edit always creates
+`version + 1` and supersedes the old row, and the version it creates only keeps verified standing
+when the claim itself did not move:
+
+* **Title or body changed** — the proof voided. The evidence rows stay attached to the superseded
+  version (they were checked against *that* wording), so the new version cannot inherit
+  `verified`, `confirmed` or `promoted`: it drops to `hypothesis` (or stays `discovered`) until
+  evidence supplied in the same edit verifies against the CAS store, which earns `verified` and
+  nothing more. `memory.confirm` and `memory.promote` must be re-earned on the corrected text.
+* **Only metadata changed** (kind, tags, audience, expiry, dependencies) — the claim is the same
+  claim, so the status and the evidence carry over while the CAS check still passes.
+* **Global layer** — every edit re-runs the de-identification screen, whether or not the content
+  changed, so an entry that was approved clean cannot be re-identified afterwards. The refusal
+  carries `details.issues` and never echoes the rejected text.
+
+A content-changing edit also invalidates everything built on the entry: live dependents *and* the
+copies that were promoted from it go `stale` (`memory.stale`, `reason: dependency_superseded`).
+Dependency edges follow the correction — the new version keeps the declared dependencies and
+inherits the entries that depended on the previous version — so `memory.revalidate` can repair the
+chain instead of dead-ending on a superseded id.
 
 ## Not implemented yet
 
@@ -221,3 +267,11 @@ Automatic promotion driven by Runtime-observed evidence (today the operator/Coor
 ranking for `memory.context` (relevance is scope/audience based), cross-Swarm memory federation,
 and retention/pruning policies for superseded rows. Design 028's team-profile optimization consumes
 retrospectives, not this table, and remains separate.
+
+The de-identification screen is deliberately blunt: it matches the registered project root, secret
+name/variable and member id/name as **plain substrings** of `title + body`. That over-flags (a
+member named `cy` makes the word "idempotency" un-promotable, which is why the E2E members get
+distinctive names) and it under-flags in the other direction too (a rewritten path, a pluralised
+secret name or a differently-cased project root passes). Tokenised/path-aware matching, and
+normalising the project root before comparing it, are open work; until then the screen is one layer
+of defence, not the whole policy, and `deidentified: true` stays an explicit operator attestation.

@@ -25,6 +25,17 @@
 //! are trusted-operator only. As a defense-in-depth guard, an envelope shaped
 //! like `agent.call` (`memberSessionToken` or top-level `action`) is rejected
 //! with `FORBIDDEN`.
+//!
+//! Two invariants hold the layers together. First, verified standing belongs to a specific
+//! wording: an edit that changes the title or body returns the entry to an unverified status
+//! and leaves the old evidence on the superseded version, so a corrected claim must bring
+//! fresh, CAS-backed evidence before it can verify, confirm or promote again. Second,
+//! invalidation is transitive: rejecting, revoking, expiring, deleting or re-wording an entry
+//! marks everything built on it - declared dependents and the copies promoted into broader
+//! layers - as `stale`, and `memory.revalidate` restores a row only while its own proof and
+//! everything it stands on are still intact.
+//!
+//! The method-by-method contract lives in `docs/swarm-memory.md`.
 
 use std::collections::HashSet;
 
@@ -315,6 +326,16 @@ impl Scope {
             task_id.as_deref(),
             project_digest.as_deref(),
         );
+        // Only the columns the layer is allowed to carry survive. `project` promotions and
+        // captures derive their digest from a `swarmId`, and storing that swarm id on the row
+        // would violate the schema's scope CHECK (and blur which scope owns the entry).
+        let (swarm_id, member_id, task_id, project_digest) = match layer {
+            "agent" => (swarm_id, member_id, None, None),
+            "task" => (swarm_id, None, task_id, None),
+            "swarm" => (swarm_id, None, None, None),
+            "project" => (None, None, None, project_digest),
+            _ => (None, None, None, None),
+        };
         Ok(Self {
             layer: layer.into(),
             scope_key,
@@ -479,6 +500,10 @@ fn capture(
     }
 
     // Idempotency: identical body for same scope/key returns the existing live entry.
+    // A *different* body under the same key is a correction, not a new observation, and
+    // must go through `memory.edit`: inserting a second live row for the same key would
+    // leave an unverified capture beside the entry that earned `verified`, so readers
+    // could no longer tell which claim the scope currently stands behind.
     if let Some(existing) = find_live_entry_by_key(tx, &scope.scope_key, key)? {
         if existing.body_digest == body_digest {
             return Ok((
@@ -493,6 +518,10 @@ fn capture(
                 Vec::new(),
             ));
         }
+        return Err(conflict(format!(
+            "key {key} is already live in this scope with different content ({}); use memory.edit to correct it",
+            existing.id
+        )));
     }
 
     let version = next_version(tx, &scope.scope_key, key);
@@ -1045,6 +1074,15 @@ fn list(tx: &Transaction<'_>, args: &Value) -> Result<(Value, Vec<NewEvent>), Rp
         if !is_valid_layer(l) {
             return Err(invalid("unknown layer"));
         }
+        // A layer name is not a scope. `agent`/`task`/`swarm` rows only exist inside a
+        // swarm and `project` rows only inside one project, so without the owning id the
+        // query would dump every tenant's memory - the "no unscoped dump" contract.
+        if matches!(l, "agent" | "task" | "swarm") && swarm_id.is_none() {
+            return Err(invalid(format!("{l} layer list requires swarmId")));
+        }
+        if l == "project" && swarm_id.is_none() && project_digest.is_none() {
+            return Err(invalid("project layer list requires projectDigest or swarmId"));
+        }
     }
 
     let mut conditions: Vec<&str> = Vec::new();
@@ -1536,10 +1574,14 @@ fn promote_entry(
         "promotedAtMs": now,
     });
 
-    // If a live entry with the same key but different body exists in target scope, supersede it.
+    // If a live entry with the same key but different body exists in target scope, supersede
+    // it and invalidate what was built on that older copy: keeping its dependents verified
+    // would leave knowledge derived from a claim the scope no longer stands behind.
+    let mut events = Vec::new();
     if let Some(old) = find_live_entry_by_key(tx, &target_scope.scope_key, &target_key)? {
         if old.body_digest != source.body_digest {
             supersede_entry(tx, &old.id, &target_id, now)?;
+            mark_dependents_stale(tx, &old.id, now, &mut events, "dependency_superseded")?;
         }
     }
 
@@ -1594,6 +1636,7 @@ fn promote_entry(
     );
     ev.swarm_id = target_scope.swarm_id.clone().or(source.swarm_id.clone());
     ev.task_id = target_scope.task_id.clone().or(source.task_id.clone());
+    events.push(ev);
     Ok((
         json!({
             "memoryId": target_id,
@@ -1603,7 +1646,7 @@ fn promote_entry(
             "status": "promoted",
             "confidence": confidence,
         }),
-        vec![ev],
+        events,
     ))
 }
 
@@ -1792,7 +1835,10 @@ fn revalidate_entry(
         return Err(conflict("revalidation failed: CAS-backed evidence is missing or no longer verifies"));
     }
 
-    // Check all declared dependencies are still live (not terminal/stale).
+    // Check all declared dependencies are still able to carry the claim: a dependency
+    // that is terminal, superseded, stale, or still unverified is not proof. Restoring
+    // knowledge whose stated dependency has fallen back to a hypothesis would let an
+    // unverified claim climb back to `verified` through the side door.
     let mut stmt = tx
         .prepare(
             "SELECT m.id,m.status FROM memory_entries m \
@@ -1805,8 +1851,35 @@ fn revalidate_entry(
     let mut dead = Vec::new();
     for row in rows {
         let (dep_id, status) = row.map_err(internal)?;
-        if status_is_terminal(&status) || status == "stale" || status == "superseded" {
+        if !matches!(status.as_str(), "verified" | "confirmed" | "promoted") {
             dead.push(dep_id);
+        }
+    }
+    // A promoted copy borrows its standing from the entry it was promoted from. If that
+    // source was withdrawn, refuted, or pushed back to an unverified status by a content
+    // edit, the broader-layer copy must not restore itself on the strength of the proof it
+    // inherited at promotion time.
+    let source_id = serde_json::from_str::<Value>(&row.provenance_json)
+        .ok()
+        .and_then(|v| {
+            v.get("sourceEntryId")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+    if let Some(source_id) = source_id {
+        let source_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM memory_entries WHERE id=?1",
+                params![source_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if source_status
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "verified" | "confirmed" | "promoted"))
+        {
+            dead.push(source_id);
         }
     }
     if !dead.is_empty() {
@@ -1816,11 +1889,15 @@ fn revalidate_entry(
         )));
     }
 
-    let target_status = row
-        .prior_status
-        .as_deref()
-        .filter(|s| status_is_live(s))
-        .unwrap_or("verified");
+    // A stale/expired row returns to the status it held before it fell out of circulation.
+    // A row that is still live (a periodic health check, or one restored after the proof came
+    // back) keeps the standing it already earned, so rechecking never pushes a promoted copy
+    // back a layer.
+    let target_status = match (row.prior_status.as_deref(), row.status.as_str()) {
+        (Some(prior), _) if status_is_live(prior) => prior,
+        (_, s @ ("verified" | "confirmed" | "promoted")) => s,
+        _ => "verified",
+    };
     tx.execute(
         "UPDATE memory_entries SET status=?, prior_status=NULL, updated_by=?, updated_at_ms=?, last_revalidated_at_ms=?, revalidation_count=revalidation_count+1 WHERE id=?",
         params![target_status, updated_by, now, now, id],
@@ -1889,17 +1966,53 @@ fn edit_entry(
 
     let new_version = old.version + 1;
     let new_id = format!("mem-{}", uuid_v4());
+    let content_changed = title != old.title || body_digest != old.body_digest;
 
-    // Determine new status: keep if evidence still verifies, otherwise hypothesis.
-    let mut status = "hypothesis".to_string();
-    let mut confidence = default_confidence("hypothesis");
-    if matches!(old.status.as_str(), "verified" | "confirmed" | "promoted") && has_sufficient_verified_evidence(tx, root, id)? {
+    // The artifacts attached to a version were checked against *that* wording, so changing
+    // the claim voids the proof: the new version falls back to an unverified status and the
+    // old evidence rows stay on the superseded version. It reaches `verified` again only by
+    // carrying fresh evidence in this same call, and `confirmed`/`promoted` are never
+    // inherited - they have to be re-earned on the corrected text. A metadata-only
+    // correction (tags, audience, kind, expiry) leaves the claim intact and keeps the status
+    // while the CAS evidence still verifies.
+    if old.layer == "global" {
+        // `memory.capture` and `memory.promote` screen the global layer; an edit is the same
+        // door. Without this a de-identified entry could be re-identified after approval.
+        let issues = deidentification_issues(tx, root, &title, &body)?;
+        if !issues.is_empty() {
+            return Err(deidentification_error(&issues));
+        }
+    }
+    let mut status = if old.status == "discovered" {
+        "discovered".to_string()
+    } else {
+        "hypothesis".to_string()
+    };
+    let mut confidence = default_confidence(&status);
+    if !content_changed
+        && matches!(old.status.as_str(), "verified" | "confirmed" | "promoted")
+        && has_sufficient_verified_evidence(tx, root, id)?
+    {
         status = old.status.clone();
         confidence = old.confidence;
     }
 
+    let mut events = Vec::new();
     supersede_entry(tx, id, &new_id, now)?;
-    mark_dependents_stale(tx, id, now, &mut Vec::new(), "dependency_superseded")?;
+    if content_changed {
+        mark_dependents_stale(tx, id, now, &mut events, "dependency_superseded")?;
+    }
+    // Declared dependencies of the previous version are re-declared by the corrected one;
+    // dropping them would silently unhook the invalidation graph.
+    let carried_dependencies: Vec<String> = {
+        let mut stmt = tx
+            .prepare("SELECT depends_on_id FROM memory_dependencies WHERE entry_id=?1")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![id], |r| r.get::<_, String>(0))
+            .map_err(internal)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(internal)?
+    };
 
     tx.execute(
         "INSERT INTO memory_entries(
@@ -1936,10 +2049,31 @@ fn edit_entry(
     )
     .map_err(internal)?;
 
-    copy_evidence(tx, root, id, &new_id, now)?;
+    for depends_on_id in &carried_dependencies {
+        tx.execute(
+            "INSERT OR IGNORE INTO memory_dependencies(entry_id,depends_on_id,created_at_ms) VALUES(?1,?2,?3)",
+            params![new_id, depends_on_id, now],
+        )
+        .map_err(internal)?;
+    }
+    // What depended on the previous version now depends on the corrected row. Leaving the
+    // edge on the superseded id would dead-end the chain: `memory.revalidate` refuses a
+    // superseded dependency, so the dependent could never be restored.
+    tx.execute(
+        "UPDATE memory_dependencies SET depends_on_id=?2 WHERE depends_on_id=?1",
+        params![id, new_id],
+    )
+    .map_err(internal)?;
+
+    if !content_changed {
+        copy_evidence(tx, root, id, &new_id, now)?;
+    }
     if object.get("evidence").is_some() {
         attach_evidence_from_params(tx, root, &new_id, Some(&args["evidence"]), now)?;
-        if has_sufficient_verified_evidence(tx, root, &new_id)? && status == "hypothesis" {
+        // Fresh proof only ever earns `verified`; confirm/promote stay explicit steps.
+        if matches!(status.as_str(), "discovered" | "hypothesis")
+            && has_sufficient_verified_evidence(tx, root, &new_id)?
+        {
             status = "verified".to_string();
             confidence = confidence.max(0.75);
             tx.execute(
@@ -1951,7 +2085,7 @@ fn edit_entry(
     }
 
     if let Some(deps) = object.get("dependencies") {
-        add_dependencies(tx, &new_id, deps, now, &mut Vec::new())?;
+        add_dependencies(tx, &new_id, deps, now, &mut events)?;
     }
 
     let mut ev = NewEvent::new(
@@ -1963,11 +2097,15 @@ fn edit_entry(
             "key": &old.key,
             "version": new_version,
             "status": status,
+            "previousStatus": &old.status,
             "confidence": confidence,
+            "bodyDigest": &body_digest,
+            "contentChanged": content_changed,
         }),
     );
     ev.swarm_id = old.swarm_id.clone();
     ev.task_id = old.task_id.clone();
+    events.push(ev);
     Ok((
         json!({
             "memoryId": new_id,
@@ -1976,8 +2114,9 @@ fn edit_entry(
             "version": new_version,
             "status": status,
             "confidence": confidence,
+            "contentChanged": content_changed,
         }),
-        vec![ev],
+        events,
     ))
 }
 
@@ -2076,6 +2215,56 @@ fn depend_entry(
     }
 }
 
+/// One `memory_entries` row as needed by the invalidation cascade.
+struct DependentRow {
+    id: String,
+    status: String,
+    layer: String,
+    key: String,
+    version: i64,
+    swarm_id: Option<String>,
+    task_id: Option<String>,
+}
+
+/// Entries whose claim was derived from `id`: declared dependencies, plus the promoted
+/// copies that carried the entry into a broader layer (`provenance.sourceEntryId`).
+/// Rows are collected before any update so the cascade never mutates through the
+/// statement that is reading the same table.
+fn collect_dependents(
+    tx: &Transaction<'_>,
+    id: &str,
+) -> Result<Vec<DependentRow>, RpcError> {
+    const SELECT_COLUMNS: &str = "SELECT id,status,layer,key,version,swarm_id,task_id \
+        FROM memory_entries WHERE status IN ('verified','confirmed','promoted') AND (";
+    let mut rows: Vec<DependentRow> = Vec::new();
+    for sql in [
+        format!("{SELECT_COLUMNS} EXISTS(SELECT 1 FROM memory_dependencies d \
+                  WHERE d.entry_id=memory_entries.id AND d.depends_on_id=?1))"),
+        format!("{SELECT_COLUMNS} json_extract(provenance_json,'$.sourceEntryId')=?1)"),
+    ] {
+        let mut stmt = tx.prepare(&sql).map_err(internal)?;
+        let found = stmt
+            .query_map(params![id], |r| {
+                Ok(DependentRow {
+                    id: r.get::<_, String>(0)?,
+                    status: r.get::<_, String>(1)?,
+                    layer: r.get::<_, String>(2)?,
+                    key: r.get::<_, String>(3)?,
+                    version: r.get::<_, i64>(4)?,
+                    swarm_id: r.get::<_, Option<String>>(5)?,
+                    task_id: r.get::<_, Option<String>>(6)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows.extend(found);
+    }
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    rows.dedup_by(|a, b| a.id == b.id);
+    Ok(rows)
+}
+
 fn mark_dependents_stale(
     tx: &Transaction<'_>,
     root_id: &str,
@@ -2089,29 +2278,8 @@ fn mark_dependents_stale(
         if !visited.insert(id.clone()) {
             continue;
         }
-        let mut stmt = tx
-            .prepare(
-                "SELECT e.id,e.status,e.layer,e.key,e.version,e.swarm_id,e.task_id \
-                 FROM memory_entries e \
-                 JOIN memory_dependencies d ON d.entry_id=e.id \
-                 WHERE d.depends_on_id=?1 AND e.status IN ('verified','confirmed','promoted','discovered','hypothesis')",
-            )
-            .map_err(internal)?;
-        let rows = stmt
-            .query_map(params![id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, Option<String>>(6)?,
-                ))
-            })
-            .map_err(internal)?;
-        for row in rows {
-            let (dep_id, status, layer, key, version, swarm_id, task_id) = row.map_err(internal)?;
+        for dep in collect_dependents(tx, &id)? {
+            let DependentRow { id: dep_id, status, layer, key, version, swarm_id, task_id } = dep;
             if !matches!(status.as_str(), "verified" | "confirmed" | "promoted") {
                 continue;
             }
@@ -2723,6 +2891,41 @@ mod tests {
     }
 
     #[test]
+    fn project_capture_from_swarm_id_stores_only_the_project_scope() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, _dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/p/alpha"));
+        seed_member(&tx, "m1", "s1");
+        // Deriving the project digest from `swarmId` must not leave the swarm (or any other
+        // id the caller passed) on the row: the schema allows `project` rows to carry only
+        // the digest.
+        let args = capture_args(
+            "project",
+            serde_json::Map::from_iter([
+                ("swarmId".into(), json!("s1")),
+                ("memberId".into(), json!("m1")),
+                ("taskId".into(), json!("t1")),
+            ]),
+        );
+        let (v, _) = handle(&tx, &root, "memory.capture", &args, 1000).unwrap();
+        let (got, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": v["memoryId"]}), 1000).unwrap();
+        assert_eq!(got["layer"], "project");
+        assert!(got["swarmId"].is_null() && got["memberId"].is_null() && got["taskId"].is_null());
+        assert_eq!(got["projectDigest"], sha256_hex(b"/p/alpha"));
+        let (again, _) = handle(
+            &tx,
+            &root,
+            "memory.get",
+            &json!({"layer": "project", "swarmId": "s1", "key": "k1"}),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(again["memoryId"], v["memoryId"]);
+    }
+
+    #[test]
     fn context_relevance_filters_by_audience() {
         let mut conn = Connection::open_in_memory().unwrap();
         apply_base_migrations(&mut conn);
@@ -2952,6 +3155,478 @@ mod tests {
             .unwrap();
         let (back, _) = handle(&tx, &root, "memory.revalidate", &json!({"memoryId": idb}), 2000).unwrap();
         assert_eq!(back["status"], "verified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_edit_cannot_inherit_verified_status() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", None);
+        let d = seed_object(&root, &tx, b"the proof behind the first wording");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v1, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id1 = v1["memoryId"].as_str().unwrap();
+        handle(
+            &tx,
+            &root,
+            "memory.verify",
+            &json!({"memoryId": id1, "evidence": [{"kind": "code", "digest": d, "origin": "ci"}]}),
+            1000,
+        )
+        .unwrap();
+        handle(
+            &tx,
+            &root,
+            "memory.confirm",
+            &json!({"memoryId": id1, "evidence": [{"kind": "review", "digest": d, "origin": "reviewer"}]}),
+            1000,
+        )
+        .unwrap();
+
+        // Re-wording the claim with no fresh evidence: the corrected version is a hypothesis
+        // again; `confirmed` (and `verified`/`promoted`) are never inherited.
+        let (v2, events) = handle(
+            &tx,
+            &root,
+            "memory.edit",
+            &json!({"memoryId": id1, "body": "corrected claim wording"}),
+            2000,
+        )
+        .unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["status"], "hypothesis", "re-worded claim must lose its verified standing");
+        assert!(v2["confidence"].as_f64().unwrap() < 0.75);
+        assert_eq!(
+            events.iter().find(|e| e.kind == "memory.updated").unwrap().payload["contentChanged"],
+            json!(true)
+        );
+        let id2 = v2["memoryId"].as_str().unwrap();
+
+        let (corrected, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": id2}), 2000).unwrap();
+        assert!(corrected["evidence"].as_array().unwrap().is_empty(), "old proof must not carry over");
+        assert_eq!(corrected["status"], "hypothesis");
+
+        // The proof stays with the superseded version it was checked against.
+        let (old, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": id1}), 2000).unwrap();
+        assert_eq!(old["status"], "superseded");
+        assert_eq!(old["evidence"].as_array().unwrap().len(), 2);
+        assert_eq!(old["evidence"][0]["verified"], json!(true));
+
+        // Without evidence of its own the new version can neither verify nor climb a layer.
+        assert_eq!(
+            handle(&tx, &root, "memory.verify", &json!({"memoryId": id2}), 2000).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let err = handle(
+            &tx,
+            &root,
+            "memory.promote",
+            &json!({"memoryId": id2, "targetLayer": "project", "projectDigest": "f".repeat(64)}),
+            2000,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains("promotion requires verified"), "{err}");
+
+        // Fresh evidence in the edit earns `verified` - and only `verified`.
+        let d2 = seed_object(&root, &tx, b"proof for the corrected wording");
+        let (v3, _) = handle(
+            &tx,
+            &root,
+            "memory.edit",
+            &json!({
+                "memoryId": id2,
+                "body": "corrected claim wording, twice checked",
+                "evidence": [{"kind": "test", "digest": d2, "origin": "ci"}]
+            }),
+            3000,
+        )
+        .unwrap();
+        assert_eq!(v3["status"], "verified");
+        assert_eq!(v3["version"], 3);
+        assert_eq!(v3["confidence"].as_f64().unwrap(), 0.75);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_only_edit_keeps_status_and_evidence() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", None);
+        let d = seed_object(&root, &tx, b"unchanged claim proof");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v1, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id1 = v1["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id1, "evidence": [{"kind": "code", "digest": d}]}), 1000)
+            .unwrap();
+
+        let (v2, events) = handle(
+            &tx,
+            &root,
+            "memory.edit",
+            &json!({"memoryId": id1, "tags": ["reindexed"], "kind": "interface_change"}),
+            2000,
+        )
+        .unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["status"], "verified", "the claim itself did not change");
+        assert_eq!(
+            events.iter().find(|e| e.kind == "memory.updated").unwrap().payload["contentChanged"],
+            json!(false)
+        );
+        let (got, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": v2["memoryId"]}), 2000).unwrap();
+        assert_eq!(got["evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(got["evidence"][0]["verified"], json!(true));
+        assert!(got["tags"].as_array().unwrap().contains(&json!("reindexed")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_edit_cannot_bypass_deidentification() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/srv/acme-billing"));
+        seed_member(&tx, "m1", "s1");
+        tx.execute(
+            "INSERT INTO secret_refs(id,name,source,variable,swarm_id,created_at_ms,allowed_hosts_json,inject_header,inject_format) \
+             VALUES('sec-1','ACME_DB_PASSWORD','environment','ACME_DB_PASSWORD','s1',1000,'[]','Authorization','Bearer {value}')",
+            [],
+        )
+        .unwrap();
+        let d = seed_object(&root, &tx, b"clean global proof");
+        let cap = capture_args(
+            "global",
+            serde_json::Map::from_iter([
+                ("deidentified".into(), json!(true)),
+                ("body".into(), json!("general heuristic about file handling")),
+            ]),
+        );
+        let (v, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id = v["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id, "evidence": [{"kind": "document", "digest": d}]}), 1000)
+            .unwrap();
+
+        for (field, value, expected, probe) in [
+            ("body", "general heuristic; the schema lives under /srv/acme-billing", json!(["project_path"]), "acme-billing"),
+            ("body", "rotate ACME_DB_PASSWORD before reuse", json!(["secret_reference"]), "ACME_DB_PASSWORD"),
+            ("title", "learned from m1 while debugging", json!(["member_identity"]), "while debugging"),
+        ] {
+            let args = json!({"memoryId": id, field: value});
+            let err = handle(&tx, &root, "memory.edit", &args, 2000).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Conflict, "global edit through {field} must be screened");
+            assert_eq!(err.details["issues"], expected, "{field} edit issues");
+            // The rejected content is never echoed back into the error.
+            let rendered = format!("{err:?}");
+            assert!(!rendered.contains(probe), "error echoed the rejected content: {rendered}");
+        }
+
+        // Nothing was written by the refused edits, and a clean edit still goes through.
+        let (entry, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": id}), 2000).unwrap();
+        assert_eq!(entry["version"], 1);
+        assert_eq!(entry["body"], "general heuristic about file handling");
+        assert_eq!(entry["status"], "verified");
+        let (v2, _) = handle(
+            &tx,
+            &root,
+            "memory.edit",
+            &json!({"memoryId": id, "tags": ["general"]}),
+            2500,
+        )
+        .unwrap();
+        assert_eq!(v2["version"], 2);
+        assert_eq!(v2["status"], "verified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_rejects_different_body_for_a_live_key() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", None);
+        let d = seed_object(&root, &tx, b"proof");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v1, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id1 = v1["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id1, "evidence": [{"kind": "code", "digest": d}]}), 1000)
+            .unwrap();
+
+        let rewrite = capture_args(
+            "swarm",
+            serde_json::Map::from_iter([
+                ("swarmId".into(), json!("s1")),
+                ("body".into(), json!("a different claim under the same key")),
+            ]),
+        );
+        let err = handle(&tx, &root, "memory.capture", &rewrite, 2000).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert!(err.message.contains("use memory.edit"), "{err}");
+
+        // Exactly one live row per (scope, key): the verified entry is still what the scope stands behind.
+        let (live, _) = handle(
+            &tx,
+            &root,
+            "memory.get",
+            &json!({"layer": "swarm", "swarmId": "s1", "key": "k1"}),
+            2000,
+        )
+        .unwrap();
+        assert_eq!(live["memoryId"], id1);
+        assert_eq!(live["status"], "verified");
+        let (list, _) = handle(&tx, &root, "memory.list", &json!({"swarmId": "s1"}), 2000).unwrap();
+        assert_eq!(list["total"].as_i64().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_reaches_the_promoted_copy() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/p/alpha"));
+        let d = seed_object(&root, &tx, b"proof");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id = v["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id, "evidence": [{"kind": "code", "digest": d}]}), 1000)
+            .unwrap();
+        let (p, _) = handle(
+            &tx,
+            &root,
+            "memory.promote",
+            &json!({"memoryId": id, "targetLayer": "project"}),
+            1000,
+        )
+        .unwrap();
+        let copy = p["memoryId"].as_str().unwrap().to_string();
+
+        let (_, events) = handle(&tx, &root, "memory.revoke", &json!({"memoryId": id, "reason": "withdrawn"}), 2000)
+            .unwrap();
+        let stale = events
+            .iter()
+            .find(|e| e.kind == "memory.stale")
+            .expect("revoking the source must invalidate the copy it was promoted into");
+        assert_eq!(stale.payload["memoryId"], copy);
+        assert_eq!(stale.payload["dueTo"], id);
+
+        let (got, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": &copy}), 2000).unwrap();
+        assert_eq!(got["status"], "stale");
+        assert_eq!(got["priorStatus"], "promoted");
+        // The copy may not restore itself while its source stays revoked.
+        assert_eq!(
+            handle(&tx, &root, "memory.revalidate", &json!({"memoryId": &copy}), 2000).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_needs_the_owning_scope_not_just_a_layer() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, _dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/p/alpha"));
+        seed_member(&tx, "m1", "s1");
+        let cap = capture_args(
+            "agent",
+            serde_json::Map::from_iter([
+                ("swarmId".into(), json!("s1")),
+                ("memberId".into(), json!("m1")),
+            ]),
+        );
+        handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+
+        for args in [json!({"layer": "agent"}), json!({"layer": "task"}), json!({"layer": "swarm"}), json!({"layer": "project"})] {
+            assert_eq!(
+                handle(&tx, &root, "memory.list", &args, 1000).unwrap_err().code,
+                ErrorCode::InvalidRequest,
+                "layer {args} must not dump every tenant's memory"
+            );
+        }
+        let (scoped, _) = handle(
+            &tx,
+            &root,
+            "memory.list",
+            &json!({"layer": "agent", "swarmId": "s1", "memberId": "m1"}),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(scoped["total"].as_i64().unwrap(), 1);
+        let (global, _) = handle(&tx, &root, "memory.list", &json!({"layer": "global"}), 1000).unwrap();
+        assert_eq!(global["total"].as_i64().unwrap(), 0);
+    }
+
+    #[test]
+    fn revalidate_refuses_a_dependency_that_lost_its_proof() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", None);
+        let d = seed_object(&root, &tx, b"shared proof");
+        let a = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1")), ("key".into(), json!("a"))]));
+        let b = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1")), ("key".into(), json!("b"))]));
+        let (va, _) = handle(&tx, &root, "memory.capture", &a, 1000).unwrap();
+        let (vb, _) = handle(&tx, &root, "memory.capture", &b, 1000).unwrap();
+        let ida = va["memoryId"].as_str().unwrap();
+        let idb = vb["memoryId"].as_str().unwrap().to_string();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": ida, "evidence": [{"kind": "code", "digest": d}]}), 1000).unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": &idb, "evidence": [{"kind": "document", "digest": d}]}), 1000).unwrap();
+        handle(&tx, &root, "memory.depend", &json!({"memoryId": &idb, "dependsOnId": ida}), 1000).unwrap();
+
+        // Correcting the dependency re-opens the dependent, and the dependency edge follows
+        // the corrected version instead of dead-ending on the superseded row.
+        let (va2, events) = handle(
+            &tx,
+            &root,
+            "memory.edit",
+            &json!({"memoryId": ida, "body": "the dependency changed its claim"}),
+            2000,
+        )
+        .unwrap();
+        assert_eq!(va2["status"], "hypothesis");
+        let ida2 = va2["memoryId"].as_str().unwrap().to_string();
+        assert!(events.iter().any(|e| e.kind == "memory.stale" && e.payload["memoryId"] == idb.as_str()));
+        let (dep, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": &idb}), 2000).unwrap();
+        assert_eq!(dep["status"], "stale");
+        assert!(dep["dependencies"].as_array().unwrap().iter().any(|x| x["memoryId"] == ida2));
+
+        // A hypothesis cannot carry a verified claim.
+        assert_eq!(
+            handle(&tx, &root, "memory.revalidate", &json!({"memoryId": &idb}), 2000).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        // Once the corrected dependency verifies again, the dependent restores.
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": &ida2, "evidence": [{"kind": "code", "digest": d}]}), 3000).unwrap();
+        let (back, _) = handle(&tx, &root, "memory.revalidate", &json!({"memoryId": &idb}), 3000).unwrap();
+        assert_eq!(back["status"], "verified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revalidating_a_live_promoted_copy_keeps_its_layer() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/p/alpha"));
+        let d = seed_object(&root, &tx, b"proof");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id = v["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id, "evidence": [{"kind": "code", "digest": d}]}), 1000).unwrap();
+        let (p, _) = handle(&tx, &root, "memory.promote", &json!({"memoryId": id, "targetLayer": "project"}), 1000).unwrap();
+        let copy = p["memoryId"].as_str().unwrap().to_string();
+
+        // A periodic revalidation of a live promoted copy must not drop it back a layer.
+        let (again, _) = handle(&tx, &root, "memory.revalidate", &json!({"memoryId": &copy}), 2000).unwrap();
+        assert_eq!(again["status"], "promoted");
+        let (got, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": &copy}), 2000).unwrap();
+        assert_eq!(got["revalidationCount"].as_i64().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn promotion_that_replaces_a_target_invalidates_its_dependents() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/p/alpha"));
+        let d1 = seed_object(&root, &tx, b"first proof");
+        let d2 = seed_object(&root, &tx, b"second proof");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id = v["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id, "evidence": [{"kind": "code", "digest": d1}]}), 1000).unwrap();
+        let (p1, _) = handle(&tx, &root, "memory.promote", &json!({"memoryId": id, "targetLayer": "project"}), 1000).unwrap();
+        let copy = p1["memoryId"].as_str().unwrap().to_string();
+
+        let b = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1")), ("key".into(), json!("b"))]));
+        let (vb, _) = handle(&tx, &root, "memory.capture", &b, 1000).unwrap();
+        let idb = vb["memoryId"].as_str().unwrap().to_string();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": &idb, "evidence": [{"kind": "document", "digest": d1}]}), 1000).unwrap();
+        handle(&tx, &root, "memory.depend", &json!({"memoryId": &idb, "dependsOnId": &copy}), 1000).unwrap();
+
+        // A different claim promoted under the same project key replaces the live copy.
+        let other = capture_args(
+            "swarm",
+            serde_json::Map::from_iter([
+                ("swarmId".into(), json!("s1")),
+                ("key".into(), json!("k2")),
+                ("body".into(), json!("a different project-level claim")),
+            ]),
+        );
+        let (v2, _) = handle(&tx, &root, "memory.capture", &other, 2000).unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": v2["memoryId"], "evidence": [{"kind": "test", "digest": d2}]}), 2000).unwrap();
+        let (p2, events) = handle(
+            &tx,
+            &root,
+            "memory.promote",
+            &json!({"memoryId": v2["memoryId"], "targetLayer": "project", "targetKey": "k1"}),
+            3000,
+        )
+        .unwrap();
+        assert_ne!(p2["memoryId"], copy);
+        assert!(
+            events.iter().any(|e| e.kind == "memory.stale" && e.payload["memoryId"] == idb),
+            "{events:?}"
+        );
+        let (old_copy, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": &copy}), 3000).unwrap();
+        assert_eq!(old_copy["status"], "superseded");
+        let (dep, _) = handle(&tx, &root, "memory.get", &json!({"memoryId": &idb}), 3000).unwrap();
+        assert_eq!(dep["status"], "stale");
+        assert_eq!(dep["priorStatus"], "verified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_edit_cascades_through_the_promoted_copy() {
+        // Correcting the source entry re-opens everything that was built on the copy it
+        // was promoted into, not just the entry the caller passed.
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply_base_migrations(&mut conn);
+        let (root, dir) = temp_root();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s1", Some("/p/alpha"));
+        let d = seed_object(&root, &tx, b"proof");
+        let cap = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1"))]));
+        let (v, _) = handle(&tx, &root, "memory.capture", &cap, 1000).unwrap();
+        let id = v["memoryId"].as_str().unwrap();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": id, "evidence": [{"kind": "code", "digest": d}]}), 1000).unwrap();
+        let (p, _) = handle(&tx, &root, "memory.promote", &json!({"memoryId": id, "targetLayer": "project"}), 1000).unwrap();
+        let copy = p["memoryId"].as_str().unwrap().to_string();
+        let b = capture_args("swarm", serde_json::Map::from_iter([("swarmId".into(), json!("s1")), ("key".into(), json!("b"))]));
+        let (vb, _) = handle(&tx, &root, "memory.capture", &b, 1000).unwrap();
+        let idb = vb["memoryId"].as_str().unwrap().to_string();
+        handle(&tx, &root, "memory.verify", &json!({"memoryId": &idb, "evidence": [{"kind": "document", "digest": d}]}), 1000).unwrap();
+        handle(&tx, &root, "memory.depend", &json!({"memoryId": &idb, "dependsOnId": &copy}), 1000).unwrap();
+
+        let (_, events) = handle(
+            &tx,
+            &root,
+            "memory.edit",
+            &json!({"memoryId": id, "body": "the claim was wrong and got corrected"}),
+            2000,
+        )
+        .unwrap();
+        let stale_ids: Vec<&str> = events
+            .iter()
+            .filter(|e| e.kind == "memory.stale")
+            .map(|e| e.payload["memoryId"].as_str().unwrap())
+            .collect();
+        assert!(stale_ids.contains(&copy.as_str()), "promoted copy: {stale_ids:?}");
+        assert!(stale_ids.contains(&idb.as_str()), "dependent of the copy: {stale_ids:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
