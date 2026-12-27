@@ -10,13 +10,13 @@
 
 | 范围 | 结果 | 本地证据 |
 |---|---:|---|
-| macOS · workspace 并行（修正测试后） | 85 组，1065 通过 | `accept-parallel-fixed.log` |
-| macOS · workspace 串行（修正前启动，交叉核对） | 85 组，1065 通过 | `accept-workspace-serial.log` |
-| Linux VM · Swarm | 56 组，424 通过 | `linux-accept.log` |
-| Windows VM · Swarm | 56 组，409 通过 | `windows-accept.log` |
+| macOS · workspace 并行（五模板复验） | 85 组，1069 通过 | `verified-workspace.log` |
+| macOS · workspace 串行（新增四个模板测试前的基线） | 85 组，1065 通过 | `accept-workspace-serial.log` |
+| Linux VM · Swarm（五模板复验） | 56 组，428 通过 | `verified-linux.log` |
+| Windows VM · Swarm（五模板复验） | 56 组，413 通过 | `verified-windows.log` |
 | macOS · 独立 TUI | 599 通过 | `accept-tui.log` |
 | macOS · desktop Rust 库和集成测试 | 14 + 6 通过 | `accept-desktop.log` |
-| macOS release worker ↔ Linux debug Runtime | 3 段 SSH 验收 | `accept-release.log`、`accept-ssh.log` |
+| macOS release worker ↔ Linux debug Runtime | 3 段 SSH 验收 | `final-current-release.log`、`verified-ssh.log` |
 
 以上最终 Rust 测试均为 0 失败、0 忽略、0 过滤；三个平台的 Swarm 输出均无 `SKIPPING`。串行与并行是同一组测试，不相加。首次并行复验时，进程测试在监听器回调前读到了已结束状态，导致 1 项断言失败及 15 项共享锁中毒。`3bc99630` 改为等待回调并核对进程 ID 与最终状态，未改生产行为。修正后按原并行参数复验。`docs-check`、`hook-guard --check` 均通过。
 
@@ -36,6 +36,10 @@
 ### 工程交付的具体判据
 
 Unix `acceptance_e2e` 中两个实现者分别交付 C 解析和计价模块。独立 reviewer 编译执行单元检查，拒绝首轮接受非法数字的解析器；断言有 `task.rework_required`、解析器尝试号为 2、计价模块为 1。下游在集成结果上用 `cc -Wall -Werror` 编译命令行程序并检查六组输入，验证三个源文件都在独立集成分支，用户 `main` 保持原状。Windows 走独立的文件交付夹具，不计为 C 编译证据。
+
+### 五种非编码模板的验收判据
+
+研究分析、文档、本地化、产品规划和运营各自启动 Runtime，执行无 Git 任务图。每份报告包含场景文本和任务 ID。测试从 CAS 读取并校验报告，拒绝实现者自审，再让独立审核进程核对报告内容。审核前后的尝试号、交付 ID 与摘要必须一致。即使计划中的其他任务也进入审核，最终 `c1` 验收证据仍必须指向指定中风险任务已通过审核的报告，不按交付列表顺序选取。
 
 ### 跨机交付的具体判据
 
