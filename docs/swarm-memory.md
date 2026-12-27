@@ -1,7 +1,7 @@
 # Swarm five-layer evidence memory
 
 This note documents the memory subsystem implemented by
-`crates/tango-swarm/src/memory.rs` (schema: `crates/tango-swarm/migrations/015_memory.sql`).
+`crates/tango-swarm/src/memory.rs` (schema: `crates/tango-swarm/migrations/016_memory.sql`).
 It is the operational companion to design
 [2026-12-23-swarm-design.md](superpowers/specs/2026-12-23-swarm-design.md) §7 "Memory architecture"
 (lines 73–105) and is part of the Phase 2 "five-layer evidence memory" roadmap item
@@ -204,8 +204,9 @@ never copied into the entry.
 
 * `crates/tango-swarm/src/lib.rs`: add `pub mod memory;`.
 * `crates/tango-swarm/src/store/migrations.rs`: register
-  `Migration { version: 15, name: "015_memory", sql: include_str!("../../migrations/015_memory.sql") }`
-  so `SCHEMA_VERSION_LATEST` becomes 15.
+  `Migration { version: 16, name: "016_memory", sql: include_str!("../../migrations/016_memory.sql") }`
+  so `SCHEMA_VERSION_LATEST` becomes 16 (version 15 is already taken by `015_general_work.sql`,
+  which is why this migration is numbered 016).
 * `crates/tango-swarm/src/engine.rs`: route `memory.*` through the write transaction helper so
   `memory::handle(tx, &root, method, params, now)` runs inside `write_tx_with_events` (reads may
   reuse the same path), and add the post-commit `broadcast`. Do **not** add any `memory.*` action to

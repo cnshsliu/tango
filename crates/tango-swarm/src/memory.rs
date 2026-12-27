@@ -38,7 +38,7 @@ use crate::protocol::{ErrorCode, RpcError};
 use crate::util::uuid_v4;
 
 #[cfg(test)]
-const MIGRATION_SQL: &str = include_str!("../migrations/015_memory.sql");
+const MIGRATION_SQL: &str = include_str!("../migrations/016_memory.sql");
 
 const MAX_TITLE_LEN: usize = 200;
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -2357,7 +2357,7 @@ mod tests {
     fn apply_base_migrations(conn: &mut Connection) {
         conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
         let tx = conn.transaction().unwrap();
-        for m in MIGRATIONS.iter().filter(|m| m.version < 15) {
+        for m in MIGRATIONS.iter().filter(|m| m.version < 16) {
             tx.execute_batch(m.sql).unwrap();
         }
         tx.execute_batch(MIGRATION_SQL).unwrap();

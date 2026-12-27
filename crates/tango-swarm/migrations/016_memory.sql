@@ -4,6 +4,7 @@
 -- restriction, dependency links and expiry/revalidation metadata.
 -- Written only through trusted local operator RPC (`memory.*`); agents have no
 -- direct access.
+-- Schema version 16 (version 15 is `015_general_work.sql`).
 
 CREATE TABLE memory_entries (
   id TEXT PRIMARY KEY,
