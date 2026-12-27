@@ -7974,6 +7974,45 @@ fn create_proposal(
             )));
         }
     }
+    let reasoning_budget: f64 = tx
+        .query_row(
+            "SELECT value FROM runtime_meta WHERE key='proactive_reasoning_budget_cny'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    if reasoning_budget > 0.0 {
+        let requested = payload
+            .get("estimatedCostCny")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let prior: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT payload_json FROM messages WHERE swarm_id=?1 AND intent='proposal'",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![swarm_id], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        let used: f64 = prior
+            .iter()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter_map(|doc| doc["payload"]["estimatedCostCny"].as_f64())
+            .sum();
+        if requested > 0.0 && used + requested > reasoning_budget + 1e-9 {
+            return Err(conflict(format!(
+                "proactive reasoning budget exceeded (used {used:.2}, requested {requested:.2}, budget {reasoning_budget:.2} CNY)"
+            )));
+        }
+    }
     let priority = if kind == "report_risk" {
         opt_i64(object, "priority", 10)?.max(10)
     } else {

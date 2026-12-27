@@ -558,3 +558,173 @@ fn proactive_proposals_route_to_related_task_members_and_respect_budget() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn propose_split_and_request_help_respect_validation_and_budget_constraints() {
+    let t = TestRoot::new("proposals-constraints");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "proposal constraints", "autonomy": "guarded", "budgetCny": 1.0, "maxAttempts": 2}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proposer = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "proposer", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let split = c
+        .request(
+            "proposal.create",
+            json!({
+                "swarmId": swarm_id,
+                "proposerMemberId": proposer,
+                "kind": "propose_split",
+                "payload": {
+                    "tasks": [
+                        {"ref": "a", "title": "part A", "requiredCapabilities": ["code"]},
+                        {"ref": "b", "title": "part B", "dependsOn": ["a"], "requiredCapabilities": ["code"]}
+                    ]
+                },
+            }),
+        )
+        .unwrap();
+    let accepted = c
+        .request(
+            "proposal.decide",
+            json!({"proposalId": split["proposalId"], "decision": "accept", "decidedBy": "coordinator"}),
+        )
+        .unwrap();
+    let tasks = accepted["result"]["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{accepted}");
+    let task_a = tasks[0]["taskId"].as_str().unwrap();
+    let task_b = tasks[1]["taskId"].as_str().unwrap();
+    let detail_b = c.request("task.get", json!({"taskId": task_b})).unwrap();
+    assert!(detail_b["dependencies"].as_array().unwrap().iter().any(|d| d == task_a));
+
+    // Split tasks cannot bypass the Swarm maxAttempts cap.
+    let bad_split = c
+        .request(
+            "proposal.create",
+            json!({
+                "swarmId": swarm_id,
+                "proposerMemberId": proposer,
+                "kind": "propose_split",
+                "payload": {"tasks": [{"ref": "x", "title": "too many", "maxAttempts": 9}]},
+            }),
+        )
+        .unwrap();
+    let rejected = c
+        .request(
+            "proposal.decide",
+            json!({"proposalId": bad_split["proposalId"], "decision": "accept"}),
+        )
+        .unwrap_err();
+    assert_eq!(rejected.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+
+    // request_help is validated through create_task and cannot dispatch past a hard budget.
+    let extra = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "supporter", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = &extra;
+    c.request(
+        "cost.record",
+        json!({"swarmId": swarm_id, "amountCny": 1.0, "kind": "model"}),
+    )
+    .unwrap();
+    let help = c
+        .request(
+            "proposal.create",
+            json!({
+                "swarmId": swarm_id,
+                "proposerMemberId": proposer,
+                "kind": "request_help",
+                "payload": {"task": {"title": "help with docs", "requiredCapabilities": ["code"]}},
+            }),
+        )
+        .unwrap();
+    let accepted = c
+        .request(
+            "proposal.decide",
+            json!({"proposalId": help["proposalId"], "decision": "accept", "decidedBy": "coordinator"}),
+        )
+        .unwrap();
+    let help_task = accepted["result"]["taskId"].as_str().unwrap();
+    let help_detail = c.request("task.get", json!({"taskId": help_task})).unwrap();
+    assert_eq!(help_detail["task"]["assigneeMemberId"], serde_json::Value::Null, "{help_detail}");
+    assert!(matches!(
+        help_detail["task"]["status"].as_str().unwrap(),
+        "pending" | "ready"
+    ));
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn proactive_reasoning_budget_rejects_over_budget_proposals() {
+    let t = TestRoot::new("proposals-reasoning-budget");
+    let root = SwarmRoot::at(&t.path);
+    let cfg = SwarmConfig {
+        proactive_reasoning_budget_cny: 1.5,
+        ..SwarmConfig::default()
+    };
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request("swarm.create", json!({"goal": "budget", "autonomy": "guarded", "budgetCny": 5}))
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let proposer = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "p", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "proposal.create",
+        json!({
+            "swarmId": swarm_id,
+            "proposerMemberId": proposer,
+            "kind": "report_blocker",
+            "payload": {"note": "one", "estimatedCostCny": 1.0},
+        }),
+    )
+    .unwrap();
+    let over = c
+        .request(
+            "proposal.create",
+            json!({
+                "swarmId": swarm_id,
+                "proposerMemberId": proposer,
+                "kind": "report_blocker",
+                "payload": {"note": "two", "estimatedCostCny": 1.0},
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(over.code, tango_swarm::protocol::ErrorCode::Conflict);
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

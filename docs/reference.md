@@ -1450,6 +1450,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `upgradeBinary` | current executable | Optional candidate executable for idle upgrade adoption |
 | `upgradeCheckSeconds` | 30 | Interval between idle adoption probes; 0 disables probing |
 | `proactiveMessageBudget` | 0 | Maximum proactive proposals per Swarm (0 = unlimited); excess proposals fail with CONFLICT |
+| `proactiveReasoningBudgetCny` | 0 | Maximum summed `payload.estimatedCostCny` of proactive proposals per Swarm in CNY (0 = unlimited); over-budget proposals fail with CONFLICT |
 | `handshakeTimeoutMs` | 2000 | ≥ 100 |
 | `shutdownGraceMs` | 5000 | ≥ 0 |
 | `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
@@ -1728,7 +1729,10 @@ queued or budget-paused work can proceed; `budget.status` lists per-task budget/
 Proactive proposals (`proposal.create` for `share_context`, etc.) are also routed as `context_ref`
 messages to assignees/active lease holders of the related task(s), excluding the proposer, without
 broadcasting to unrelated members; the response includes `routedMembers`. Proposals remain limited
-by `proactiveMessageBudget`.
+by `proactiveMessageBudget`; summed `payload.estimatedCostCny` is bounded by
+`proactiveReasoningBudgetCny`. `propose_split` accepts only plans valid under Swarm maxAttempts,
+and `request_help` tasks go through normal `create_task`/dispatch validation (dependency,
+capability, grant, concurrency and hard-budget checks).
 `action.begin` accepts optional `compensationFor` linking a new compensating action to an existing
 action in the same Swarm (recorded in `action.list`); `action.update` enforces the Action Ledger
 state transitions (`intended→dispatched`, `dispatched/unknown→succeeded|failed|unknown|compensated`,

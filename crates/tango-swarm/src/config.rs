@@ -42,7 +42,7 @@ impl Default for ModelProxyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SwarmConfig {
     pub root: Option<PathBuf>,
@@ -73,6 +73,8 @@ pub struct SwarmConfig {
     pub upgrade_check_seconds: u64,
     /// Maximum proactive proposals per Swarm (0 = unlimited).
     pub proactive_message_budget: u64,
+    /// Maximum estimated proactive reasoning cost per Swarm in CNY (0 = unlimited).
+    pub proactive_reasoning_budget_cny: f64,
 }
 
 impl Default for SwarmConfig {
@@ -97,6 +99,7 @@ impl Default for SwarmConfig {
             upgrade_binary: None,
             upgrade_check_seconds: 30,
             proactive_message_budget: 0,
+            proactive_reasoning_budget_cny: 0.0,
         }
     }
 }

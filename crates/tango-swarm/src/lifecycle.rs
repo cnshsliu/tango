@@ -1121,6 +1121,12 @@ fn run_server(
                 &opts.config.proactive_message_budget.to_string(),
             )
             .map_err(|e| ServerError::Store(format!("persist proactive budget failed: {e}")))?;
+        store
+            .meta_set(
+                "proactive_reasoning_budget_cny",
+                &opts.config.proactive_reasoning_budget_cny.to_string(),
+            )
+            .map_err(|e| ServerError::Store(format!("persist proactive reasoning budget failed: {e}")))?;
         let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
             root.clone(),
