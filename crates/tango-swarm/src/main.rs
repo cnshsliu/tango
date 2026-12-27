@@ -1033,8 +1033,9 @@ fn run_worker_invocation(
     }
     let risk = assignment["risk"].as_str().unwrap_or("low").to_string();
     let sandbox_status = tango_swarm::sandbox::status();
-    if risk == "high" && !sandbox_status.available {
-        let reason = "high-risk task refused: OS-enforced sandbox is unavailable on this platform";
+    if let Some(reason) =
+        tango_swarm::sandbox::confinement_refusal(&sandbox_status, &risk)
+    {
         let _ = client.request(
             "task.fail",
             json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
@@ -1894,9 +1895,11 @@ fn run_worker_review_once(
     };
     let risk = assignment["risk"].as_str().unwrap_or("low").to_string();
     let sandbox_status = tango_swarm::sandbox::status();
-    if risk == "high" && !sandbox_status.available {
+    if let Some(refusal) =
+        tango_swarm::sandbox::confinement_refusal(&sandbox_status, &risk)
+    {
         let evidence = json!({
-            "reason": "high-risk review refused: OS-enforced sandbox is unavailable on this platform",
+            "reason": format!("high-risk review refused: {refusal}"),
             "reviewerMemberId": member_id,
             "command": command,
             "sandbox": {

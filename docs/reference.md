@@ -1827,7 +1827,12 @@ export so callers only receive events within their requested scope.
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
 monotonic fencing token. Stale or revoked leases are rejected as `CONFLICT`. Completion requires a
-deliverable; medium/high risk tasks require independent review (implementer cannot self-review; reviewer must have a reviewer/evaluator role or the `review` capability),
+deliverable and `task.quality_gates` records mandatory layers (low `L1`; medium `L1/L2`;
+high `L1/L2/L3/L4`) and L1 deliverable evidence; medium/high risk tasks require independent review
+(implementer cannot self-review; reviewer must have a reviewer/evaluator role or the `review`
+capability, and high-risk tasks reject `implementer`-role reviewers even with review capability),
+and high-risk reviews require L3/L4 completion through integration plus independent acceptance
+evaluation;
 and acceptance criteria must be satisfied by a non-implementer (or user) before the Swarm becomes
 `completed`. Review can be automated by a reviewer worker: `worker review` fetches a
 `worker.reviewAssignment` (tasks in `review` implemented by another member), runs its command in
@@ -1980,7 +1985,10 @@ All three deny reading sibling member worktrees
 (macOS profile deny + own-cwd allow; Linux hides sibling worktree dirs with tmpfs mounts; Windows
 AppContainer ACLs never grant them). Environments where the native mechanism is
 unavailable (for example containers without unprivileged namespaces) report degraded status via
-`sandbox.status` and high-risk tasks are refused instead of run unsandboxed. Deliverable evidence records `sandbox {confined, backend,
+`sandbox.status` and high-risk tasks and high-risk reviews are refused instead of run
+unsandboxed (`sandbox::confinement_refusal`); low/medium tasks remain explicitly degraded in
+deliverable evidence. Outbound network denial is exercised on macOS (`sandbox-exec` deny network),
+Linux (`bwrap --unshare-net`) and Windows AppContainer through loopback connection probes. Deliverable evidence records `sandbox {confined, backend,
 available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,

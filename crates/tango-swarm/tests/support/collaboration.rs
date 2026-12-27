@@ -785,3 +785,130 @@ fn messages_actions_and_versioned_handoff_are_durable_and_idempotent() {
     assert_eq!(handoffs["handoffs"][0]["package"]["goal"], "finish");
     stop(srv, c);
 }
+
+#[test]
+fn high_risk_tasks_require_l2_l4_layers_and_independent_reviewer_role() {
+    let (_t, _root, srv, c) = start("collab-quality-layers");
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "payment migration",
+                "autonomy": "guarded",
+                "budgetCny": 50,
+                "acceptance": [{"id": "c1", "text": "migration verified", "required": true}],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let implementer = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "impl", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other_impl = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "impl2", "capabilities": ["code", "review"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reviewer = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "reviewer", "name": "rev", "capabilities": ["review"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "migrate payments", "risk": "high", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    let assignee = detail["task"]["assigneeMemberId"].as_str().unwrap().to_string();
+    let (lease_id, token) = {
+        let leases = detail["leases"].as_array().unwrap();
+        let lease = leases.iter().find(|l| l["status"] == "active").unwrap();
+        (
+            lease["leaseId"].as_str().unwrap().to_string(),
+            lease["fencingToken"].as_i64().unwrap(),
+        )
+    };
+    let _ = &implementer;
+    c.request(
+        "deliverable.add",
+        json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": token,
+            "kind": "commit",
+            "refUri": "git:abc1234",
+            "summary": "migration patch",
+            "evidence": {"tests": "cargo test passed"},
+        }),
+    )
+    .unwrap();
+    let done = c
+        .request(
+            "task.complete",
+            json!({"leaseId": lease_id, "fencingToken": token}),
+        )
+        .unwrap();
+    assert_eq!(done["status"], "review");
+    let wrong_role = if assignee == other_impl { &implementer } else { &other_impl };
+    // Even another implementer with review capability cannot satisfy high-risk L2.
+    let rejected = c
+        .request(
+            "task.review",
+            json!({
+                "taskId": task_id,
+                "reviewerMemberId": wrong_role,
+                "approved": true,
+                "evidence": {"notes": "self-like review"},
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(rejected.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let reviewed = c
+        .request(
+            "task.review",
+            json!({
+                "taskId": task_id,
+                "reviewerMemberId": reviewer,
+                "approved": true,
+                "evidence": {"tests": "independent verification passed"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(reviewed["status"], "completed");
+    let audit = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    let gate = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "task.quality_gates")
+        .expect("quality gates event");
+    assert_eq!(
+        gate["payload"]["requiredLayers"],
+        json!(["L1", "L2", "L3", "L4"])
+    );
+    assert_eq!(gate["payload"]["l1Evidence"], true);
+    stop(srv, c);
+}

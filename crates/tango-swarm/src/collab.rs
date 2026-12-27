@@ -4283,6 +4283,15 @@ fn end_lease(
     Ok(())
 }
 
+/// Minimum mandatory quality layers for a task risk level (017).
+pub fn required_quality_layers(risk: &str) -> Vec<&'static str> {
+    match risk {
+        "low" => vec!["L1"],
+        "medium" => vec!["L1", "L2"],
+        _ => vec!["L1", "L2", "L3", "L4"],
+    }
+}
+
 fn complete_task(
     tx: &Transaction<'_>,
     params: &Value,
@@ -4354,6 +4363,17 @@ fn complete_task(
         )
         .map_err(tx_err)?;
         events.push(NewEvent::new(
+            "task.quality_gates",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "risk": risk,
+                "requiredLayers": required_quality_layers(&risk),
+                "l1Evidence": deliverables > 0,
+                "reviewRequired": false,
+            }),
+        ));
+        events.push(NewEvent::new(
             "task.completed",
             json!({
                 "swarmId": lease.swarm_id,
@@ -4370,6 +4390,17 @@ fn complete_task(
             params![now_ms, lease.task_id],
         )
         .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.quality_gates",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "risk": risk,
+                "requiredLayers": required_quality_layers(&risk),
+                "l1Evidence": deliverables > 0,
+                "reviewRequired": true,
+            }),
+        ));
         events.push(NewEvent::new(
             "task.review_required",
             json!({
@@ -4546,6 +4577,11 @@ fn review_task(
             |r| r.get(0),
         )
         .map_err(internal)?;
+    if risk == "high" && reviewer_role == "implementer" {
+        return Err(conflict(
+            "high-risk tasks require an independent reviewer/evaluator member",
+        ));
+    }
     let can_review = matches!(reviewer_role.as_str(), "reviewer" | "evaluator")
         || reviewer_caps.iter().any(|cap| cap == "review");
     if !can_review && fenced_review_writer == 0 {

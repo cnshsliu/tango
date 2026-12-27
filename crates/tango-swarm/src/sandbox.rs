@@ -119,6 +119,23 @@ pub fn status() -> SandboxStatus {
     }
 }
 
+/// Returns the refusal reason when a task requires OS-enforced confinement that
+/// is unavailable on this platform. Low/medium tasks may run in documented
+/// degraded mode; high-risk tasks are refused rather than run unconfined.
+pub fn confinement_refusal(status: &SandboxStatus, risk: &str) -> Option<String> {
+    if !status.available && status.degraded_reasons.iter().all(|r| r.is_empty()) == false {
+        // degrade reasons present: keep reporting them in evidence/status.
+    }
+    if !status.available && risk == "high" {
+        Some(format!(
+            "high-risk task refused: OS-enforced sandbox is unavailable ({})",
+            status.degraded_reasons.join("; ")
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn status_json() -> Value {
     status().to_json()
 }
@@ -704,5 +721,33 @@ pub fn shell_command(command: &str, cwd: &Path) -> (Command, bool) {
     #[cfg(not(windows))]
     {
         program_command("/bin/sh", &["-c".to_string(), command.to_string()], cwd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(available: bool) -> SandboxStatus {
+        SandboxStatus {
+            available,
+            backend: "none".into(),
+            enforced: vec![],
+            degraded_reasons: if available {
+                vec![]
+            } else {
+                vec!["sandbox backend unavailable".into()]
+            },
+        }
+    }
+
+    #[test]
+    fn confinement_refusal_blocks_high_risk_only_when_unavailable() {
+        assert!(confinement_refusal(&status(true), "high").is_none());
+        assert!(confinement_refusal(&status(false), "low").is_none());
+        assert!(confinement_refusal(&status(false), "medium").is_none());
+        let refusal = confinement_refusal(&status(false), "high").unwrap();
+        assert!(refusal.contains("high-risk task refused"), "{refusal}");
+        assert!(refusal.contains("sandbox backend unavailable"), "{refusal}");
     }
 }
