@@ -31,6 +31,7 @@ fn complete_task(c: &Client, task_id: &str) {
             "fencingToken": token,
             "kind": "command",
             "summary": "scheduler test delivery",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();

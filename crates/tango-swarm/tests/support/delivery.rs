@@ -122,6 +122,7 @@ fn worktree_task_is_integrated_to_swarm_branch_without_touching_main() {
             "kind": "commit",
             "refUri": branch,
             "summary": "feature commit",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();
@@ -260,6 +261,7 @@ fn integration_conflict_returns_task_to_rework_and_keeps_first_merge() {
                 "fencingToken": token,
                 "kind": "commit",
                 "summary": "done",
+                "evidence": {"selfCheck": "ok"},
             }),
         )
         .unwrap();

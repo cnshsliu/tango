@@ -4379,6 +4379,28 @@ fn complete_task(
     if deliverables == 0 {
         return Err(conflict("cannot complete task without a deliverable"));
     }
+    // L1 applicable verification evidence: objective digest/refUri or non-empty
+    // structured evidence (compile/test/self-check results) — a bare prose summary
+    // is not enough to pass a task gate.
+    let l1_evidence: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM deliverables WHERE task_id=?1 AND ( \
+               (digest IS NOT NULL AND digest != '') OR \
+               (ref_uri IS NOT NULL AND ref_uri != '') OR \
+               (TRIM(COALESCE(summary,'')) != '' AND kind IN ('test','command','commit','report') AND \
+                evidence_json NOT IN ('{}','', 'null')) OR \
+               (evidence_json NOT IN ('{}', '', 'null') AND json_valid(evidence_json) AND \
+                json_type(evidence_json) = 'object' AND evidence_json != '{}') \
+             )",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if l1_evidence == 0 {
+        return Err(conflict(
+            "L1 verification evidence required: deliverable needs a digest, refUri, or non-empty evidence",
+        ));
+    }
     let task_criteria: Vec<Value> = serde_json::from_str(&task_acceptance).unwrap_or_default();
     if !task_criteria.is_empty() {
         let failed: i64 = tx
@@ -4427,7 +4449,7 @@ fn complete_task(
                 "taskId": lease.task_id,
                 "risk": risk,
                 "requiredLayers": required_quality_layers(&risk),
-                "l1Evidence": deliverables > 0,
+                "l1Evidence": l1_evidence > 0,
                 "reviewRequired": false,
             }),
         ));
@@ -4455,7 +4477,7 @@ fn complete_task(
                 "taskId": lease.task_id,
                 "risk": risk,
                 "requiredLayers": required_quality_layers(&risk),
-                "l1Evidence": deliverables > 0,
+                "l1Evidence": l1_evidence > 0,
                 "reviewRequired": true,
             }),
         ));

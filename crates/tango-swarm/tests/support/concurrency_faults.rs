@@ -149,6 +149,7 @@ fn parallel_task_fault_is_leased_retried_and_fenced_while_sibling_delivers() {
             "fencingToken": token_b,
             "kind": "commit",
             "summary": "beta delivered while sibling lease expires",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();
@@ -234,6 +235,7 @@ fn parallel_task_fault_is_leased_retried_and_fenced_while_sibling_delivers() {
             "fencingToken": new_token,
             "kind": "commit",
             "summary": "alpha delivered after lease recovery",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();

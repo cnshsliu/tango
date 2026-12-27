@@ -122,6 +122,7 @@ fn goal_versioning_applies_impact_and_preserves_history() {
             "fencingToken": token_b,
             "kind": "commit",
             "summary": "old delivery",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();

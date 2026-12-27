@@ -912,3 +912,73 @@ fn high_risk_tasks_require_l2_l4_layers_and_independent_reviewer_role() {
     assert_eq!(gate["payload"]["l1Evidence"], true);
     stop(srv, c);
 }
+
+#[test]
+fn l1_verification_evidence_is_required_for_task_completion() {
+    let (_t, _root, srv, c) = start("collab-l1-evidence");
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "low risk copy", "autonomy": "guarded", "budgetCny": 10}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "member.add",
+        json!({"swarmId": swarm_id, "role": "implementer", "name": "impl", "capabilities": ["code"]}),
+    )
+    .unwrap();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "edit copy", "risk": "low", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    c.request(
+        "deliverable.add",
+        json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": token,
+            "kind": "patch",
+            "summary": "changed a word",
+        }),
+    )
+    .unwrap();
+    let err = c
+        .request(
+            "task.complete",
+            json!({"leaseId": lease_id, "fencingToken": token}),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert!(err.message.contains("L1 verification evidence"), "{err}");
+    c.request(
+        "deliverable.add",
+        json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": token,
+            "kind": "test",
+            "summary": "cargo test passed",
+            "evidence": {"testsPassed": 12},
+        }),
+    )
+    .unwrap();
+    let completed = c
+        .request(
+            "task.complete",
+            json!({"leaseId": lease_id, "fencingToken": token}),
+        )
+        .unwrap();
+    assert_eq!(completed["status"], "completed");
+    stop(srv, c);
+}

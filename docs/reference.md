@@ -1835,7 +1835,9 @@ Task creation dispatches automatically to idle, capable members within dependenc
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
 monotonic fencing token. Stale or revoked leases are rejected as `CONFLICT`. Completion requires a
 deliverable and `task.quality_gates` records mandatory layers (low `L1`; medium `L1/L2`;
-high `L1/L2/L3/L4`) and L1 deliverable evidence; medium/high risk tasks require independent review
+high `L1/L2/L3/L4`) and L1 deliverable evidence; `task.complete` rejects a deliverable set with
+no objective L1 evidence (requires a digest, refUri, or non-empty structured evidence object —
+bare prose summaries do not pass); medium/high risk tasks require independent review
 (implementer cannot self-review; reviewer must have a reviewer/evaluator role or the `review`
 capability, and high-risk tasks reject `implementer`-role reviewers even with review capability),
 and high-risk reviews require L3/L4 completion through integration plus independent acceptance

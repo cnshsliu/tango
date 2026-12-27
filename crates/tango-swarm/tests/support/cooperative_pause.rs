@@ -634,6 +634,7 @@ fn review_writer_requires_valid_review_assignment() {
             "fencingToken": token,
             "kind": "patch",
             "summary": "done",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();

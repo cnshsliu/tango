@@ -247,6 +247,7 @@ fn task_takeover_transfers_lease_with_fencing_and_blocks_stale_writer() {
             "fencingToken": new_token,
             "kind": "commit",
             "summary": "delivered after takeover",
+            "evidence": {"selfCheck": "ok"},
         }),
     )
     .unwrap();
