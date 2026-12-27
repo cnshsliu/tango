@@ -18,7 +18,7 @@
 | macOS · desktop Rust 库和集成测试 | 14 + 6 通过 | `accept-desktop.log` |
 | macOS release worker ↔ Linux debug Runtime | 3 段 SSH 验收 | `final-current-release.log`、`verified-ssh.log` |
 
-以上最终 Rust 测试均为 0 失败、0 忽略、0 过滤；三个平台的 Swarm 输出均无 `SKIPPING`。串行与并行是同一组测试，不相加。首次并行复验时，进程测试在监听器回调前读到了已结束状态，导致 1 项断言失败及 15 项共享锁中毒。`3bc99630` 改为等待回调并核对进程 ID 与最终状态，未改生产行为。修正后按原并行参数复验。`docs-check`、`hook-guard --check` 均通过。
+以上最终 Rust 测试均为 0 失败、0 忽略、0 过滤；三个平台的 Swarm 输出均无 `SKIPPING`。串行基线不重复计入并行复验；并行复验新增四个模板用例。首次并行复验时，进程测试在监听器回调前读到了已结束状态，导致 1 项断言失败及 15 项共享锁中毒。`3bc99630` 改为等待回调并核对进程 ID 与最终状态，未改生产行为。修正后按原并行参数复验。`docs-check`、`hook-guard --check` 均通过。
 
 ## 路线图与可复验行为
 
