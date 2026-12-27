@@ -2794,7 +2794,7 @@ impl EngineCore {
         let result = self
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
-                match crate::collab::handle(tx, &root, method, params, now, &policy) {
+                match crate::reports::write(tx, &root, method, params, now, &policy) {
                     Ok((value, events)) => Ok((value, events)),
                     Err(error) => {
                         rpc_error = Some(error);
