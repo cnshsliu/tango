@@ -7,7 +7,10 @@ use crate::protocol::{ErrorCode, RpcError};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-fn current_report(tx: &Transaction<'_>, task: &str) -> Result<Option<(String, String)>, RpcError> {
+pub(crate) fn current_report(
+    tx: &rusqlite::Connection,
+    task: &str,
+) -> Result<Option<(String, String)>, RpcError> {
     tx.query_row(
         "SELECT d.id,d.digest FROM deliverables d JOIN tasks t ON t.id=d.task_id WHERE d.task_id=?1 AND d.kind='report' AND d.digest IS NOT NULL AND d.ref_uri=('cas:sha256:'||d.digest) AND EXISTS(SELECT 1 FROM object_refs r WHERE r.owner_kind='deliverable' AND r.owner_id=d.id AND r.digest=d.digest AND r.role=('report:'||t.attempt)) ORDER BY d.created_at_ms DESC,d.rowid DESC LIMIT 1",
         [task],

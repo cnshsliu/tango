@@ -109,7 +109,10 @@ fn create_or_reuse_dir(path: &Path, label: &str) -> Result<(), String> {
         Ok(_) => return require_safe_dir(path, label),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            return Err(format!("cannot inspect {label} {}: {error}", path.display()));
+            return Err(format!(
+                "cannot inspect {label} {}: {error}",
+                path.display()
+            ));
         }
     }
     #[allow(unused_mut)]
@@ -172,10 +175,18 @@ fn verify_workspace_containment(
     workspace: &Path,
     components: &[String; 4],
 ) -> Result<(), String> {
-    let canonical_root = std::fs::canonicalize(root_path)
-        .map_err(|error| format!("cannot canonicalize runtime root {}: {error}", root_path.display()))?;
-    let canonical_workspace = std::fs::canonicalize(workspace)
-        .map_err(|error| format!("cannot canonicalize workspace {}: {error}", workspace.display()))?;
+    let canonical_root = std::fs::canonicalize(root_path).map_err(|error| {
+        format!(
+            "cannot canonicalize runtime root {}: {error}",
+            root_path.display()
+        )
+    })?;
+    let canonical_workspace = std::fs::canonicalize(workspace).map_err(|error| {
+        format!(
+            "cannot canonicalize workspace {}: {error}",
+            workspace.display()
+        )
+    })?;
     let mut expected = canonical_root;
     for component in components {
         expected = expected.join(component);
@@ -239,7 +250,9 @@ fn index_label(index: usize) -> &'static str {
 
 fn validate_report_metadata(metadata: &std::fs::Metadata) -> Result<(), String> {
     if is_reparse_or_symlink(metadata) {
-        return Err(format!("{REPORT_FILE_NAME} must be a regular file, not a symlink"));
+        return Err(format!(
+            "{REPORT_FILE_NAME} must be a regular file, not a symlink"
+        ));
     }
     if !metadata.is_file() {
         return Err(format!("{REPORT_FILE_NAME} must be a regular file"));
@@ -319,8 +332,8 @@ pub fn read_report_file(workspace: &Path) -> Result<Option<String>, String> {
     let Some(bytes) = read_report_bytes(workspace)? else {
         return Ok(None);
     };
-    let text = String::from_utf8(bytes)
-        .map_err(|_| format!("{REPORT_FILE_NAME} must be valid UTF-8"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| format!("{REPORT_FILE_NAME} must be valid UTF-8"))?;
     if text.trim().is_empty() {
         return Err(format!("{REPORT_FILE_NAME} is empty"));
     }
@@ -383,7 +396,10 @@ pub fn latest_report_digest(task_get: &Value) -> Result<(String, String), String
         .and_then(Value::as_array)
         .ok_or_else(|| "task.get response omitted deliverables".to_string())?;
     for deliverable in deliverables.iter().rev() {
-        let kind = deliverable.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind = deliverable
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if kind != "report" {
             continue;
         }
@@ -401,6 +417,38 @@ pub fn latest_report_digest(task_get: &Value) -> Result<(String, String), String
         return Ok((id, digest.to_string()));
     }
     Err("task has no report deliverable with a CAS digest".to_string())
+}
+
+/// Remote producers have no workspace here. Reuse an identical review copy
+/// after interruption, but never repair a changed or linked copy silently.
+pub fn stage_remote_review(root: &SwarmRoot, workspace: &Path, digest: &str) -> Result<(), String> {
+    require_safe_dir(workspace, "review workspace")?;
+    let bytes = ObjectStore::new(root)
+        .read_verified(digest)
+        .map_err(|error| format!("cannot verify remote report: {error}"))?;
+    if bytes.len() > MAX_REPORT_BYTES || std::str::from_utf8(&bytes).unwrap_or("").trim().is_empty()
+    {
+        return Err("invalid remote report content".into());
+    }
+    if read_report_bytes(workspace)?.is_none() {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options
+            .open(workspace.join(REPORT_FILE_NAME))
+            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    if read_report_bytes(workspace)?.as_deref() != Some(bytes.as_slice()) {
+        return Err("review copy differs from published remote report".into());
+    }
+    Ok(())
 }
 
 /// Verifies that the workspace `report.md` still matches the report version
@@ -543,7 +591,9 @@ fn read_bounded(path: &Path, label: &str) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {label}: {error}"))?;
     if bytes.len() > MAX_REPORT_BYTES {
-        return Err(format!("{label} exceeds the {MAX_REPORT_BYTES}-byte report limit"));
+        return Err(format!(
+            "{label} exceeds the {MAX_REPORT_BYTES}-byte report limit"
+        ));
     }
     Ok(bytes)
 }
@@ -780,7 +830,10 @@ mod tests {
             std::fs::create_dir_all(dir.join("workspaces").join("s-1")).unwrap();
             symlink(&outside, dir.join("workspaces").join("s-1").join("t-link")).unwrap();
             let error = ensure_general_workspace(&root, "s-1", "t-link", 1).unwrap_err();
-            assert!(error.contains("symlink") || error.contains("reparse"), "{error}");
+            assert!(
+                error.contains("symlink") || error.contains("reparse"),
+                "{error}"
+            );
             assert!(!outside.join("1").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -800,13 +853,14 @@ mod tests {
         // as the report.
         let error = capture_report(&ws, "  analysis findings\n", true).unwrap_err();
         assert!(error.contains("report.md"), "{error}");
-        assert!(
-            error.contains("must publish a report file"),
-            "{error}"
-        );
+        assert!(error.contains("must publish a report file"), "{error}");
         assert!(!error.contains("analysis findings"), "{error}");
         assert!(capture_report(&ws, "   \n", true).is_err());
-        std::fs::write(ws.join(REPORT_FILE_NAME), "# Market report\nartifact=report.md\n").unwrap();
+        std::fs::write(
+            ws.join(REPORT_FILE_NAME),
+            "# Market report\nartifact=report.md\n",
+        )
+        .unwrap();
         let captured = capture_report(&ws, "ignored stdout", true).unwrap();
         assert_eq!(captured.source, REPORT_FILE_NAME);
         assert!(captured.text.contains("artifact=report.md"));
@@ -826,7 +880,9 @@ mod tests {
         std::fs::write(dir.join("source.txt"), "hello\n").unwrap();
         std::fs::hard_link(dir.join("source.txt"), ws.join(REPORT_FILE_NAME)).unwrap();
         assert_eq!(
-            std::fs::metadata(ws.join(REPORT_FILE_NAME)).unwrap().nlink(),
+            std::fs::metadata(ws.join(REPORT_FILE_NAME))
+                .unwrap()
+                .nlink(),
             2
         );
         assert!(read_report_file(&ws).is_err());
@@ -883,16 +939,20 @@ mod tests {
         assert_eq!(plan[0].task_id, "t-dep");
         assert_eq!(plan[0].deliverable_id, "d-t-dep");
         assert_eq!(plan[0].digest, sha256_hex(body));
-        assert_eq!(plan[0].path(), format!("{DEPENDENCY_DIR_NAME}/report-t-dep.md"));
+        assert_eq!(
+            plan[0].path(),
+            format!("{DEPENDENCY_DIR_NAME}/report-t-dep.md")
+        );
 
         // Unverified bindings fail closed with the Runtime's reason.
         let unverified = json!({
             "taskId": "t-dep", "deliverableId": "d-1", "digest": sha256_hex(body),
             "verified": false, "reason": "content-addressed object failed verification"
         });
-        let error =
-            dependency_handoff_plan(&json!({ "taskId": "t-now", "dependencyReports": [unverified] }))
-                .unwrap_err();
+        let error = dependency_handoff_plan(
+            &json!({ "taskId": "t-now", "dependencyReports": [unverified] }),
+        )
+        .unwrap_err();
         assert!(error.contains("has no verified report"), "{error}");
         assert!(
             error.contains("content-addressed object failed verification"),
@@ -948,7 +1008,10 @@ mod tests {
         );
         let staged = stage_dependency_reports(&root, &ws, &plan).unwrap();
         assert_eq!(staged.len(), 2);
-        assert_eq!(staged[0]["path"], format!("{DEPENDENCY_DIR_NAME}/report-t-a.md"));
+        assert_eq!(
+            staged[0]["path"],
+            format!("{DEPENDENCY_DIR_NAME}/report-t-a.md")
+        );
         assert_eq!(staged[0]["digest"], first_digest);
         assert_eq!(staged[0]["bytes"], first.len());
         assert_eq!(staged[0]["deliverableId"], "d-t-a");
@@ -960,7 +1023,11 @@ mod tests {
         let again = stage_dependency_reports(&root, &ws, &plan).unwrap();
         assert_eq!(again, staged);
         // The worker's own report is still its deliverable.
-        std::fs::write(ws.join(REPORT_FILE_NAME), "# Synthesis\nuses report-t-a.md\n").unwrap();
+        std::fs::write(
+            ws.join(REPORT_FILE_NAME),
+            "# Synthesis\nuses report-t-a.md\n",
+        )
+        .unwrap();
         let captured = capture_report(&ws, "", true).unwrap();
         assert!(captured.text.contains("uses report-t-a.md"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -999,7 +1066,10 @@ mod tests {
             std::fs::create_dir_all(&outside).unwrap();
             symlink(&outside, ws.join(DEPENDENCY_DIR_NAME)).unwrap();
             let error = stage_dependency_reports(&root, &ws, &plan).unwrap_err();
-            assert!(error.contains("symlink") || error.contains("reparse"), "{error}");
+            assert!(
+                error.contains("symlink") || error.contains("reparse"),
+                "{error}"
+            );
             assert!(!outside.join("report-t-a.md").exists());
             std::fs::remove_dir_all(ws.join(DEPENDENCY_DIR_NAME)).unwrap();
 
@@ -1054,7 +1124,10 @@ mod tests {
         };
         let error = stage_dependency_reports(&root, &ws, &[big]).unwrap_err();
         assert!(error.contains("report limit"), "{error}");
-        assert!(!ws.join(DEPENDENCY_DIR_NAME).join("report-t-big.md").exists());
+        assert!(!ws
+            .join(DEPENDENCY_DIR_NAME)
+            .join("report-t-big.md")
+            .exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1075,7 +1148,9 @@ mod tests {
         assert!(stage_dependency_reports(&root, &ws, &plan).is_err());
         assert!(!ws.join(DEPENDENCY_DIR_NAME).exists());
         // No dependencies means no directory and no work.
-        assert!(stage_dependency_reports(&root, &ws, &[]).unwrap().is_empty());
+        assert!(stage_dependency_reports(&root, &ws, &[])
+            .unwrap()
+            .is_empty());
         assert!(!ws.join(DEPENDENCY_DIR_NAME).exists());
         // A target outside the runtime-managed workspaces tree is refused outright,
         // even when it looks like a plausible workspace directory.

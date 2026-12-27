@@ -73,7 +73,9 @@ UsePAM no
         digest=hashlib.sha256(b'proof').hexdigest()
         assert task['task']['status']=='review' and task['deliverables'][0]['digest']==digest,task
         reviewer=rpc('member.add',swarmId=s,name='review',role='reviewer',capabilities=['review'])['memberId']
-        assert rpc('task.review',taskId=t,reviewerMemberId=reviewer,approved=True,evidence=dict(digest=digest,verdict='verified'))['status']=='completed'
+        check = shlex.quote('test "$(cat report.md)" = proof')
+        review = json.loads(remote(f'{binary} worker review --root {root} --swarm {s} --member {reviewer} --command {check}'))
+        assert review['taskId'] == t and review['approved'] and review['status'] == 'completed', review
         nxt=rpc('task.create',swarmId=s,title='consumer',risk='low',dependsOn=[t],requiredCapabilities=['study'])['taskId']
         cfg['command']='cat "$SWARM_INPUTS_DIR"/report-*.md > "$SWARM_REPORT_PATH"'
         worker()
@@ -128,5 +130,68 @@ UsePAM no
         assert result['deliverables'][0]['digest'] == hashlib.sha256(b'attempt:2').hexdigest()
         assert rpc('node.capacity', nodeId='alpha')['held']['claims'] == 0
         print('PASS SSH heartbeat, Runtime restart, stale publication refusal, attempt 2, capacity released')
+
+        # A second key is pinned to a different admission. Keep its process
+        # alive across idle and two deliveries, including a failed-over claim.
+        subprocess.run(['ssh-keygen','-q','-t','ed25519','-N','','-f',str(d/'second')],check=True)
+        remote(f'cat >> {base}/authorized', f'restrict,command="{binary} remote-gateway --root {root} --node beta" '+(d/'second.pub').read_text())
+        with (d/'config').open('a') as config:
+            config.write(f'''Host secondtest
+ HostName swarmtest
+ User {remote('id -un')}
+ ProxyCommand {proxy}
+ IdentitiesOnly yes
+ IdentityFile "{d}/second"
+ UserKnownHostsFile "{d}/hosts"
+ StrictHostKeyChecking yes
+''')
+        rpc('node.admit',identity='beta',capabilities=['study'],maxConcurrency=1,cpuCores=1,maxReservedCny=6,maxLeaseCny=2,requireConfined=True)
+        # A scoped claim requires membership; idle registration precedes binding.
+        cfg.pop('swarmId')
+        cfg.update(claimIdleSeconds=1, scratch=str(d/'second-scratch'))
+        (d/'second.json').write_text(json.dumps(cfg))
+        with subprocess.Popen([os.getenv('SWARM_TEST_BIN','target/debug/tango-swarm-runtime'),'remote-worker','--host','secondtest','--config',str(d/'second.json')], env=dict(os.environ,PATH=td+':'+os.environ['PATH']),stderr=subprocess.PIPE) as daemon:
+            def expect(marker):
+                import time
+                deadline = time.monotonic()+35
+                seen = b''
+                with selectors.DefaultSelector() as events:
+                    events.register(daemon.stderr, selectors.EVENT_READ)
+                    while marker not in seen:
+                        if not events.select(timeout=max(0,deadline-time.monotonic())):
+                            raise TimeoutError(seen)
+                        chunk = os.read(daemon.stderr.fileno(),4096)
+                        assert chunk, seen
+                        seen += chunk
+                print(seen.decode().strip())
+            try:
+                expect(b'no assignment')
+                target = rpc('task.create',swarmId=s,title='failover',risk='low',requiredCapabilities=['study'])['taskId']
+                with subprocess.Popen([str(wrapper),'-T','swarmtest'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True) as channel:
+                    session = exchange('connect',capabilities=['study'],protocolVersion=1,sandboxEnforced=True,cpuCores=1,maxConcurrency=1)['result']['sessionId']
+                    first = exchange('claim',sessionId=session,swarmId=s)['result']['assignment']
+                    assert first['taskId']==target and first['attempt']==1
+                    assert exchange('disconnect',sessionId=session)['ok']
+                    channel.stdin.close()
+                    channel.wait(timeout=10)
+                member=rpc('member.add',swarmId=s,nodeId='beta',role='implementer',name='two',capabilities=['study'])['memberId']
+                for attempt in (2,1):
+                    if attempt==1:
+                        target=rpc('task.create',swarmId=s,title='reuse',risk='low',requiredCapabilities=['study'])['taskId']
+                    expect(b'report delivered')
+                    outcome=rpc('task.get',taskId=target)
+                    assert outcome['task']['status']=='completed',outcome
+                    assert outcome['deliverables'][0]['digest']==hashlib.sha256(f'attempt:{attempt}'.encode()).hexdigest()
+                    assert outcome['task']['assigneeMemberId']==member, outcome
+                assert all(rpc('node.capacity',nodeId=n)['held']['claims']==0 for n in ('alpha','beta'))
+            finally:
+                daemon.terminate()
+                try:
+                    daemon.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    raise
+            assert daemon.returncode==0,daemon.returncode
+        print('PASS SSH persistent beta: idle, alpha disconnect, attempt 2 failover, reuse, clean stop')
 finally:
     remote(f'if test -f {root}/runtime.json; then {binary} stop --root {root} || exit 1; fi; rm -rf -- {base}')

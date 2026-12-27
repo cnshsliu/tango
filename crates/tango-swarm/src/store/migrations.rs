@@ -98,6 +98,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "017_remote",
         sql: include_str!("../../migrations/017_remote.sql"),
     },
+    Migration {
+        version: 18,
+        name: "018_local_resource_quota",
+        sql: include_str!("../../migrations/018_local_resource_quota.sql"),
+    },
 ];
 
 pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;

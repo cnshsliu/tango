@@ -608,6 +608,11 @@ impl Engine {
         upgrade_binary: Option<PathBuf>,
         upgrade_check_interval: Duration,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
+        let model_guard = model_proxy
+            .as_ref()
+            .map(|p| p.upstream_guard().map(Arc::new))
+            .transpose()
+            .map_err(|e| crate::lifecycle::ServerError::Store(e.to_string()))?;
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let handle_shared = shared.clone();
@@ -626,6 +631,7 @@ impl Engine {
                     backup_keep: backup_keep.max(1),
                     risk_policy,
                     model_proxy,
+                    model_guard,
                     max_frame_bytes,
                     engine_tx,
                     next_job_id: 0,
@@ -946,6 +952,7 @@ struct EngineCore {
     backup_keep: usize,
     risk_policy: crate::config::RiskPolicy,
     model_proxy: Option<crate::config::ModelProxyConfig>,
+    model_guard: Option<Arc<crate::model_proxy::UpstreamGuard>>,
     max_frame_bytes: usize,
     engine_tx: Sender<EngineMsg>,
     next_job_id: u64,
@@ -2610,7 +2617,16 @@ impl EngineCore {
             .map_err(|e| e.to_string())?
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
-        if limit <= 0 {
+        let local_quota_limited: bool = [
+            "local_cpu_quota",
+            "local_memory_mb_quota",
+            "local_gpu_quota",
+        ]
+        .iter()
+        .filter_map(|key| self.store().meta_get(key).ok().flatten())
+        .filter_map(|value| value.parse::<i64>().ok())
+        .any(|value| value > 0);
+        if limit <= 0 && !local_quota_limited {
             return Ok(0);
         }
         let active: i64 = self
@@ -2622,7 +2638,7 @@ impl EngineCore {
                 |r| r.get(0),
             )
             .map_err(|e| format!("active lease count: {e}"))?;
-        if active >= limit {
+        if limit > 0 && active >= limit {
             return Ok(0);
         }
         let swarms: Vec<String> = {
@@ -4179,6 +4195,11 @@ impl EngineCore {
             },
         );
         let tx = self.engine_tx.clone();
+        // A single admission window covers every swarm and every retry.
+        let guard = self
+            .model_guard
+            .clone()
+            .expect("configured model proxy has a guard");
         let meta = ModelJobMeta {
             action_id: action_id.clone(),
             swarm_id,
@@ -4211,6 +4232,7 @@ impl EngineCore {
                         .map_err(|_| {
                             RpcError::new(ErrorCode::Conflict, "invalid model proxy target")
                         })?
+                        .with_guard(Arc::clone(&guard))
                         .with_timeouts(
                             Duration::from_millis(config.connect_timeout_ms),
                             Duration::from_millis(config.read_timeout_ms),
@@ -4226,34 +4248,19 @@ impl EngineCore {
                     let expected_member = upstream_request.member_id.clone();
                     let expected_task = upstream_request.task_id.clone();
                     let expected_lease = upstream_request.lease_id.clone();
-                    let mut attempts = 0usize;
-                    let reply_result = loop {
-                        attempts += 1;
-                        let result =
-                            crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
-                                if seen.member_id == expected_member
-                                    && seen.task_id == expected_task
-                                    && seen.lease_id == expected_lease
-                                {
-                                    Ok(())
-                                } else {
-                                    Err(crate::model_proxy::ProxyError::unauthorized(
-                                        "model identity mismatch",
-                                    ))
-                                }
-                            });
-                        match result {
-                            Ok(reply) if matches!(reply.status, 429 | 503) && attempts < 3 => {
-                                let delay = reply
-                                    .retry_after_ms
-                                    .unwrap_or((attempts as u64).saturating_mul(50))
-                                    .min(5000);
-                                std::thread::sleep(Duration::from_millis(delay));
-                                continue;
+                    let reply_result =
+                        crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
+                            if seen.member_id == expected_member
+                                && seen.task_id == expected_task
+                                && seen.lease_id == expected_lease
+                            {
+                                Ok(())
+                            } else {
+                                Err(crate::model_proxy::ProxyError::unauthorized(
+                                    "model identity mismatch",
+                                ))
                             }
-                            other => break other,
-                        }
-                    };
+                        });
                     let reply = reply_result.map_err(|error| {
                         let code = match error.kind {
                             crate::model_proxy::ProxyErrorKind::InvalidRequest => {

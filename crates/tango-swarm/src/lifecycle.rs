@@ -1113,6 +1113,21 @@ fn run_server(
                 &opts.config.global_max_concurrency.to_string(),
             )
             .map_err(|e| ServerError::Store(format!("persist concurrency limit failed: {e}")))?;
+        // 039 local resource ledger: seed the CPU/RAM/GPU quota keys on first
+        // start (ensure-style; an admin-set quota via resource.setQuota wins on
+        // later restarts). Unlimited (0) means the ledger never blocks a
+        // dispatch, so existing deployments keep their behavior.
+        for (key, default) in [
+            ("local_cpu_quota", "0"),
+            ("local_memory_mb_quota", "0"),
+            ("local_gpu_quota", "0"),
+        ] {
+            if store.meta_get(key)?.is_none() {
+                store
+                    .meta_set(key, default)
+                    .map_err(|e| ServerError::Store(format!("persist {key} failed: {e}")))?;
+            }
+        }
         store
             .meta_set(
                 "max_recursion_depth",

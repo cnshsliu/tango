@@ -1739,6 +1739,10 @@ action or validation failure) is rolled back and durably recorded as `agent.deni
 swarm/member/action/code/message (never the token). Managed worker invocations mint a short-lived
 session for the process (`TANGO_MEMBER_TOKEN`/`TANGO_MEMBER_SESSION_ID`) and revoke it afterwards.
 
+**Resource admission.** `resource.setQuota {cpuCores?,memoryMb?,gpuCount?,changedBy?,reason?}` sets persistent local reservation ceilings (0 disables a dimension). `resource.quotas` shows reserved and available units. `task.create` accepts `cpu` (default 1), `memoryMb` and `gpu` (default 0). These are scheduler reservations, not OS usage limits. Remote reservations use the node ledger instead.
+
+`modelProxy` also accepts `maxConcurrent` (4), `rateWindowMs` (0 disables), `rateBurst` (1), `maxRetries` (2), `retryBaseDelayMs` (50), and `retryMaxDelayMs` (5000). All Swarms share one upstream guard; each attempt including retries consumes admission. HTTP 429/503 retries stay on the configured target.
+
 **Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
 updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately
 re-evaluates queued work under the new cap; `swarm.setConcurrency {swarmId,maxConcurrency,
@@ -2031,7 +2035,7 @@ Linux (`bwrap --unshare-net`) and Windows AppContainer through loopback connecti
 available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
-`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_TASK_TITLE`, `TANGO_TASK_DESCRIPTION`,
+`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_TASK_ATTEMPT` (implementation worker, 1-based), `TANGO_TASK_TITLE`, `TANGO_TASK_DESCRIPTION`,
 `TANGO_TASK_RISK`, `TANGO_PROJECT_ROOT`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and
 `TANGO_WORKTREE` set, automatically snapshots/commits any dirty worktree changes (`git add -A`
 plus a worker commit when needed), records a command deliverable with `refUri: git:<sha>` and

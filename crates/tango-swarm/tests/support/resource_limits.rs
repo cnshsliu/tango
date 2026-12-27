@@ -66,6 +66,46 @@ fn add_task(c: &Client, swarm_id: &str, title: &str) -> String {
         .to_string()
 }
 
+#[test]
+fn local_quota_blocks_each_dimension_and_recovers() {
+    let (_root, c) = start("quota", 0);
+    let s = create_swarm(&c, "quota", 4);
+    add_member(&c, &s, "one");
+    add_member(&c, &s, "two");
+    c.request(
+        "resource.setQuota",
+        json!({"cpuCores":2,"memoryMb":128,"gpuCount":1}),
+    )
+    .unwrap();
+    let demand = |title: &str| json!({"swarmId":s,"title":title,"cpu":2,"memoryMb":128,"gpu":1,"requiredCapabilities":["code"]});
+    let mut invalid = demand("bad");
+    invalid["gpu"] = json!(-1);
+    assert!(c.request("task.create", invalid).is_err());
+    let first = c.request("task.create", demand("first")).unwrap()["taskId"].clone();
+    let second = c.request("task.create", demand("second")).unwrap()["taskId"].clone();
+    let status =
+        || c.request("task.get", json!({"taskId":second})).unwrap()["task"]["status"].clone();
+    assert_eq!(status(), "ready");
+    let ledger = c.request("resource.quotas", json!({})).unwrap();
+    for dim in ledger["resources"].as_array().unwrap() {
+        assert_eq!(dim["reserved"], dim["quota"]);
+    }
+    for change in [json!({"cpuCores":4}), json!({"memoryMb":256})] {
+        c.request("resource.setQuota", change).unwrap();
+        assert_eq!(status(), "ready");
+    }
+    complete_assigned(&c, first.as_str().unwrap());
+    assert!(wait_until(
+        || status() == "assigned",
+        Duration::from_secs(3)
+    ));
+    complete_assigned(&c, second.as_str().unwrap());
+    assert_eq!(
+        c.request("resource.quotas", json!({})).unwrap()["activeLeases"],
+        0
+    );
+}
+
 fn complete_assigned(c: &Client, task_id: &str) {
     let task = c.request("task.get", json!({ "taskId": task_id })).unwrap();
     let lease_id = task["task"]["leaseId"].as_str().unwrap().to_string();

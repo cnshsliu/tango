@@ -43,6 +43,32 @@ const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default number of retries after the initial upstream attempt.
+pub const DEFAULT_MAX_RETRIES: u64 = 2;
+/// Upper bound for `maxRetries` so one request cannot retry forever.
+pub const MAX_RETRIES_LIMIT: u64 = 10;
+/// Upper bound for the per-proxy in-flight concurrency cap.
+pub const MAX_CONCURRENCY_LIMIT: u64 = 1_000;
+/// Upper bound for one rate-window length.
+pub const MAX_RATE_WINDOW_MS: u64 = 3_600_000;
+/// Default spacing between admission tokens when a rate window is configured.
+pub const DEFAULT_RATE_BURST: u64 = 1;
+/// Default floor for computed retry backoff.
+pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 50;
+/// Default cap for computed retry backoff.
+pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 5_000;
+/// Upper bound for the configured retry backoff floor.
+pub const MAX_RETRY_BASE_DELAY_MS: u64 = 60_000;
+/// Upper bound for the configured retry backoff cap.
+pub const MAX_RETRY_MAX_DELAY_MS: u64 = 300_000;
+/// Upper bound for an upstream `Retry-After` honored by the backoff policy.
+pub const MAX_RETRY_AFTER_MS: u64 = 60_000;
+/// Statuses the bounded backoff retries; every other status is returned as-is.
+const RETRYABLE_STATUSES: [u16; 2] = [429, 503];
+/// How long one upstream attempt may queue for admission before failing with
+/// [`ProxyErrorKind::RateLimited`]. Bounds the wait so a saturated guard can
+/// never hold a request indefinitely.
+const DEFAULT_ADMISSION_WAIT: Duration = Duration::from_secs(120);
 
 /// Errors produced by parsing, authorizing, validating, or proxying a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +80,12 @@ pub enum ProxyErrorKind {
     ResponseTooLarge,
     Cancelled,
     Worker,
+    /// The request exhausted its bounded retry budget while the upstream kept
+    /// answering with a retryable status (429/503).
+    RetriesExhausted,
+    /// A rate/concurrency guard rejected the request without contacting the
+    /// upstream (currently unused by the built-in policy, which waits).
+    RateLimited,
 }
 
 impl ProxyErrorKind {
@@ -66,6 +98,8 @@ impl ProxyErrorKind {
             ProxyErrorKind::ResponseTooLarge => "response_too_large",
             ProxyErrorKind::Cancelled => "cancelled",
             ProxyErrorKind::Worker => "worker",
+            ProxyErrorKind::RetriesExhausted => "retries_exhausted",
+            ProxyErrorKind::RateLimited => "rate_limited",
         }
     }
 }
@@ -119,6 +153,14 @@ impl ProxyError {
 
     pub fn worker(message: impl Into<String>) -> Self {
         Self::new(ProxyErrorKind::Worker, message)
+    }
+
+    pub fn retries_exhausted(message: impl Into<String>) -> Self {
+        Self::new(ProxyErrorKind::RetriesExhausted, message)
+    }
+
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(ProxyErrorKind::RateLimited, message)
     }
 }
 
@@ -283,6 +325,9 @@ pub struct ProviderTarget {
     read_timeout: Duration,
     write_timeout: Duration,
     max_response_bytes: usize,
+    /// Shared concurrency/rate limiter; `None` leaves upstream calls unbounded
+    /// and retry policy at the defaults (see [`UpstreamRetryPolicy`]).
+    guard: Option<Arc<UpstreamGuard>>,
 }
 
 impl fmt::Debug for ProviderTarget {
@@ -295,6 +340,7 @@ impl fmt::Debug for ProviderTarget {
             .field("read_timeout", &self.read_timeout)
             .field("write_timeout", &self.write_timeout)
             .field("max_response_bytes", &self.max_response_bytes)
+            .field("guard", &self.guard.as_ref().map(|_| "configured"))
             .finish()
     }
 }
@@ -314,6 +360,7 @@ impl ProviderTarget {
             read_timeout: DEFAULT_READ_TIMEOUT,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            guard: None,
         })
     }
 
@@ -351,6 +398,13 @@ impl ProviderTarget {
         self
     }
 
+    /// Attach the shared concurrency/rate limiter used by every upstream call
+    /// issued through this target (and clones of it).
+    pub fn with_guard(mut self, guard: Arc<UpstreamGuard>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
     /// Derive a target at a different request path, preserving origin, headers,
     /// and limits. The path must be structural (absolute, no traversal).
     pub fn with_path(&self, path: &str) -> Result<Self, ProxyError> {
@@ -383,6 +437,7 @@ impl ProviderTarget {
         next.read_timeout = self.read_timeout;
         next.write_timeout = self.write_timeout;
         next.max_response_bytes = self.max_response_bytes;
+        next.guard = self.guard.clone();
         Ok(next)
     }
 
@@ -799,6 +854,361 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+/// What to do with one retryable upstream response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryDecision {
+    /// Wait `backoff_ms`, then retry. `attempt` is 1-based over retries
+    /// (1 = the retry after the first failure); `retry_after_ms` echoes the
+    /// parsed `Retry-After` hint when the upstream sent one.
+    Retry {
+        attempt: u64,
+        backoff_ms: u64,
+        retry_after_ms: Option<u64>,
+    },
+    /// Stop retrying and relay the final response to the caller.
+    GiveUp,
+}
+
+/// Bounded retry policy for retryable upstream statuses.
+///
+/// The policy counts retries *after* the initial attempt, so a request makes
+/// at most `1 + max_retries` upstream calls. Backoff is linear in the retry
+/// number (`base_delay_ms * attempt`, capped at `max_delay_ms`); an upstream
+/// `Retry-After` hint overrides the computed backoff but is itself capped at
+/// `max_retry_after_ms` so a broken or hostile provider cannot stall the proxy
+/// indefinitely. Retries never switch endpoint, credentials, or model: the
+/// request is replayed verbatim to the same configured target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamRetryPolicy {
+    /// Maximum number of retries after the initial attempt (0 disables retries).
+    pub max_retries: u64,
+    /// Lower bound (and per-retry step) for computed backoff.
+    pub base_delay_ms: u64,
+    /// Upper bound for computed backoff.
+    pub max_delay_ms: u64,
+    /// Upper bound honored from an upstream `Retry-After` header.
+    pub max_retry_after_ms: u64,
+    /// Statuses that are retried (default: 429 and 503).
+    pub retryable_statuses: Vec<u16>,
+}
+
+impl Default for UpstreamRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_delay_ms: DEFAULT_RETRY_BASE_DELAY_MS,
+            max_delay_ms: DEFAULT_RETRY_MAX_DELAY_MS,
+            max_retry_after_ms: MAX_RETRY_AFTER_MS,
+            retryable_statuses: RETRYABLE_STATUSES.to_vec(),
+        }
+    }
+}
+
+impl UpstreamRetryPolicy {
+    /// Validate the policy bounds; used at config-parse time.
+    pub fn validate(&self) -> Result<(), ProxyError> {
+        if self.max_retries > MAX_RETRIES_LIMIT {
+            return Err(ProxyError::invalid_target(format!(
+                "retry maxRetries must be <= {MAX_RETRIES_LIMIT}"
+            )));
+        }
+        if self.base_delay_ms > MAX_RETRY_BASE_DELAY_MS {
+            return Err(ProxyError::invalid_target(format!(
+                "retry baseDelayMs must be <= {MAX_RETRY_BASE_DELAY_MS}"
+            )));
+        }
+        if self.max_delay_ms > MAX_RETRY_MAX_DELAY_MS {
+            return Err(ProxyError::invalid_target(format!(
+                "retry maxDelayMs must be <= {MAX_RETRY_MAX_DELAY_MS}"
+            )));
+        }
+        if self.max_delay_ms < self.base_delay_ms {
+            return Err(ProxyError::invalid_target(
+                "retry maxDelayMs must be >= baseDelayMs",
+            ));
+        }
+        if self.max_retry_after_ms > MAX_RETRY_AFTER_MS {
+            return Err(ProxyError::invalid_target(format!(
+                "retry maxRetryAfterMs must be <= {MAX_RETRY_AFTER_MS}"
+            )));
+        }
+        if self.retryable_statuses.is_empty() {
+            return Err(ProxyError::invalid_target(
+                "retry must list at least one retryable status",
+            ));
+        }
+        if self
+            .retryable_statuses
+            .iter()
+            .any(|status| !matches!(status, 400..=599))
+        {
+            return Err(ProxyError::invalid_target(
+                "retryable statuses must be HTTP status codes in 400..=599",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Decide the retry behavior for one upstream response.
+    ///
+    /// `attempt` is 1-based over retries: pass 1 for the decision after the
+    /// first failure. Retrying happens only while `attempt <= max_retries`.
+    pub fn decide(&self, status: u16, attempt: u64, retry_after_ms: Option<u64>) -> RetryDecision {
+        if !self.retryable_statuses.contains(&status) {
+            return RetryDecision::GiveUp;
+        }
+        if attempt > self.max_retries {
+            return RetryDecision::GiveUp;
+        }
+        let computed = self
+            .base_delay_ms
+            .saturating_mul(attempt)
+            .min(self.max_delay_ms);
+        let backoff_ms = match retry_after_ms {
+            Some(hint) => hint.min(self.max_retry_after_ms),
+            None => computed,
+        };
+        RetryDecision::Retry {
+            attempt,
+            backoff_ms,
+            retry_after_ms,
+        }
+    }
+}
+
+/// Admission configuration for upstream calls: a finite in-flight concurrency
+/// cap plus an optional sliding-window request rate.
+///
+/// `max_concurrent == 0` disables the concurrency cap; `window_ms == 0`
+/// disables rate admission. Both off reproduces the historical unbounded
+/// behavior, so the feature is opt-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamAdmission {
+    /// Maximum in-flight upstream requests; 0 means unlimited.
+    pub max_concurrent: u64,
+    /// Sliding-window length in milliseconds; 0 disables rate admission.
+    pub window_ms: u64,
+    /// Requests allowed to start per window.
+    pub burst: u64,
+}
+
+impl UpstreamAdmission {
+    /// Validate the admission bounds; used at config-parse time.
+    pub fn validate(&self) -> Result<(), ProxyError> {
+        if self.max_concurrent > MAX_CONCURRENCY_LIMIT {
+            return Err(ProxyError::invalid_target(format!(
+                "maxConcurrency must be <= {MAX_CONCURRENCY_LIMIT}"
+            )));
+        }
+        if self.window_ms > MAX_RATE_WINDOW_MS {
+            return Err(ProxyError::invalid_target(format!(
+                "rateWindowMs must be <= {MAX_RATE_WINDOW_MS}"
+            )));
+        }
+        if self.burst == 0 || self.burst > MAX_CONCURRENCY_LIMIT {
+            return Err(ProxyError::invalid_target(format!(
+                "rateBurst must be in 1..={MAX_CONCURRENCY_LIMIT}"
+            )));
+        }
+        if self.window_ms > 0 && self.burst > self.max_concurrent && self.max_concurrent > 0 {
+            return Err(ProxyError::invalid_target(
+                "rateBurst must be <= maxConcurrency when both are configured",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// RAII lease on one in-flight upstream slot.
+///
+/// The slot is released when the lease is dropped — including on early return
+/// or panic — waking the next waiter.
+#[derive(Debug)]
+pub struct UpstreamLease {
+    guard: Arc<UpstreamGuard>,
+}
+
+impl UpstreamLease {
+    /// In-flight count observed after this lease was granted.
+    pub fn in_flight(&self) -> u64 {
+        self.guard.in_flight()
+    }
+}
+
+impl Drop for UpstreamLease {
+    fn drop(&mut self) {
+        self.guard.release_slot();
+    }
+}
+
+/// Shared concurrency + rate limiter for every upstream call of one proxy
+/// configuration.
+///
+/// The guard is intentionally *not* an authorization control: it queues or
+/// throttles requests, never approves them. Authorization still runs first and
+/// unchanged; a request that loses its lease/fencing while queued is rejected
+/// by the caller's authorize closure exactly as before, and nothing about the
+/// configured endpoint, credential, or model can be changed to bypass a limit.
+#[derive(Debug)]
+pub struct UpstreamGuard {
+    admission: UpstreamAdmission,
+    retry: UpstreamRetryPolicy,
+    in_flight: Mutex<u64>,
+    slots: Condvar,
+    window: Mutex<std::collections::VecDeque<std::time::Instant>>,
+    shutdown: Mutex<bool>,
+}
+
+impl UpstreamGuard {
+    /// Create a guard from admission and retry configuration; invalid bounds
+    /// are rejected here.
+    pub fn new(
+        admission: UpstreamAdmission,
+        retry: UpstreamRetryPolicy,
+    ) -> Result<Self, ProxyError> {
+        admission.validate()?;
+        retry.validate()?;
+        Ok(Self {
+            admission,
+            retry,
+            in_flight: Mutex::new(0),
+            slots: Condvar::new(),
+            window: Mutex::new(std::collections::VecDeque::new()),
+            shutdown: Mutex::new(false),
+        })
+    }
+
+    /// The configured admission limits.
+    pub fn admission(&self) -> &UpstreamAdmission {
+        &self.admission
+    }
+
+    /// The configured retry policy.
+    pub fn retry_policy(&self) -> &UpstreamRetryPolicy {
+        &self.retry
+    }
+
+    /// Number of upstream requests currently in flight.
+    pub fn in_flight(&self) -> u64 {
+        *self.in_flight.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// `true` when both admission knobs are off (historical behavior).
+    pub fn is_disabled(&self) -> bool {
+        self.admission.max_concurrent == 0 && self.admission.window_ms == 0
+    }
+
+    /// Block until admission for one upstream request is granted, returning a
+    /// lease that releases the slot on drop.
+    ///
+    /// `wait` bounds how long the caller may queue before failing with
+    /// [`ProxyErrorKind::RateLimited`]. Shutdown wakes every waiter with a
+    /// worker error so teardown never deadlocks. `this` must be the `Arc`
+    /// target so the lease can release its slot.
+    pub fn acquire(self: &Arc<Self>, wait: Duration) -> Result<UpstreamLease, ProxyError> {
+        if self.is_disabled() {
+            // Unbounded mode: still track in-flight counts for observability.
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+            *in_flight += 1;
+            return Ok(UpstreamLease {
+                guard: Arc::clone(self),
+            });
+        }
+        let deadline = std::time::Instant::now() + wait;
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if *self.shutdown.lock().unwrap_or_else(|p| p.into_inner()) {
+                return Err(ProxyError::worker("model proxy guard is shut down"));
+            }
+            let concurrency_ok =
+                self.admission.max_concurrent == 0 || *in_flight < self.admission.max_concurrent;
+            let rate_ok = self.admission.window_ms == 0 || self.window_has_room();
+            if concurrency_ok && rate_ok {
+                *in_flight += 1;
+                if self.admission.window_ms > 0 {
+                    self.record_window_start();
+                }
+                return Ok(UpstreamLease {
+                    guard: Arc::clone(self),
+                });
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(ProxyError::rate_limited(
+                    "upstream admission timed out waiting for concurrency or rate capacity",
+                ));
+            }
+            // Wake when a slot frees, the window advances, or the deadline hits.
+            let mut wake = deadline - now;
+            if !rate_ok {
+                if let Some(next) = self.next_window_slot() {
+                    wake = wake.min(next.saturating_duration_since(now));
+                }
+            }
+            let (next, _) = self
+                .slots
+                .wait_timeout(in_flight, wake)
+                .unwrap_or_else(|p| p.into_inner());
+            in_flight = next;
+        }
+    }
+
+    /// Drop `window_ms` old timestamps and report whether a request may start.
+    fn window_has_room(&self) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(|p| p.into_inner());
+        let cutoff =
+            std::time::Instant::now().checked_sub(Duration::from_millis(self.admission.window_ms));
+        while let Some(front) = window.front() {
+            match cutoff {
+                Some(cutoff) if *front <= cutoff => {
+                    window.pop_front();
+                }
+                _ => break,
+            }
+        }
+        (window.len() as u64) < self.admission.burst
+    }
+
+    /// Instant at which the oldest window entry expires, if any.
+    fn next_window_slot(&self) -> Option<std::time::Instant> {
+        let window = self.window.lock().unwrap_or_else(|p| p.into_inner());
+        let oldest = *window.front()?;
+        Some(oldest + Duration::from_millis(self.admission.window_ms.min(u32::MAX as u64)))
+    }
+
+    /// Record that a request starts now (rate-window bookkeeping).
+    fn record_window_start(&self) {
+        let mut window = self.window.lock().unwrap_or_else(|p| p.into_inner());
+        window.push_back(std::time::Instant::now());
+    }
+
+    /// Release one in-flight slot and wake waiters.
+    fn release_slot(&self) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        *in_flight = in_flight.saturating_sub(1);
+        drop(in_flight);
+        self.slots.notify_all();
+    }
+
+    /// Decide the retry behavior for one upstream response; `attempt` is
+    /// 1-based over retries (1 = first retry).
+    pub fn retry_decision(
+        &self,
+        status: u16,
+        attempt: u64,
+        retry_after_ms: Option<u64>,
+    ) -> RetryDecision {
+        self.retry.decide(status, attempt, retry_after_ms)
+    }
+
+    /// Shut the guard down: new acquisitions and blocked waiters fail fast.
+    /// In-flight requests finish normally.
+    pub fn shutdown(&self) {
+        *self.shutdown.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.slots.notify_all();
+    }
+}
+
 /// Structurally validate a request and run the caller's authorization closure.
 ///
 /// The closure is the integration seam for lease/fencing checks: it receives
@@ -826,13 +1236,28 @@ where
     proxy_sse_with_callback(request, target, authorize, |_| Ok(()))
 }
 
-/// Like [`proxy_sse`], but also invokes `on_chunk` for every byte chunk as it
-/// arrives from the upstream response.
+/// Like [`proxy_sse`], but also invokes `on_chunk` for every byte chunk of the
+/// *final* response as it arrives from the upstream.
 ///
 /// The callback runs synchronously on the calling thread; returning an error
 /// cancels the upstream read and is propagated to the caller. The complete
 /// response payload is still accumulated (bounded by the target's
 /// `max_response_bytes`) and returned on success.
+///
+/// Retries: when the target carries an [`UpstreamGuard`] and the upstream
+/// answers with a retryable status (429/503 by default), the request is
+/// replayed under the guard's bounded retry policy — at most `maxRetries`
+/// retries, each sleeping a computed backoff (`Retry-After` honored but
+/// capped). Retries never switch endpoint, credential, or model, and never
+/// bypass authorization: the closure runs before every attempt. Chunks of
+/// *discarded* retry attempts are not forwarded; only the final response is
+/// streamed to `on_chunk`. Without a guard, retryable statuses are relayed to
+/// the caller untouched (historical behavior).
+///
+/// Admission: when the target carries an [`UpstreamGuard`], every attempt is
+/// admitted through the guard first, bounding in-flight concurrency and the
+/// request rate; a request that cannot get admission within the wait budget
+/// fails with [`ProxyErrorKind::RateLimited`] without contacting the upstream.
 pub fn proxy_sse_with_callback<F, C>(
     request: &RequestData,
     target: &ProviderTarget,
@@ -843,6 +1268,8 @@ where
     F: FnOnce(&RequestData) -> Result<(), ProxyError>,
     C: FnMut(&[u8]) -> Result<(), ProxyError>,
 {
+    // Authorization runs before any upstream contact and before any queueing;
+    // a denied request is never retried and never admitted.
     authorize_request(request, authorize)?;
     let body = request.normalized_body()?;
     let serialized = serde_json::to_vec(&body)
@@ -855,6 +1282,65 @@ where
         .redirects(0)
         .user_agent("tango-swarm-model-proxy/0.3")
         .build();
+
+    // Retries only run when a guard is configured: without one, retryable
+    // statuses are relayed to the caller untouched (historical behavior, and
+    // the engine performs its own bounded retry on top of the relayed status).
+    let retry = target
+        .guard
+        .as_ref()
+        .map(|guard| guard.retry_policy().clone());
+
+    // attempts_used counts upstream calls made so far; the loop performs the
+    // next call, so the first iteration has attempts_used == 0.
+    let mut attempts_used: u64 = 0;
+    loop {
+        if let Some(guard) = &target.guard {
+            // Admission gates every attempt, including retries.
+            let _lease = guard.acquire(DEFAULT_ADMISSION_WAIT)?;
+            let attempt = send_attempt(&agent, target, &serialized)?;
+            attempts_used += 1;
+            // retry_number is 1-based over retries for the policy.
+            let retry_number = attempts_used;
+            match retry.as_ref().expect("guard is present").decide(
+                attempt.status,
+                retry_number,
+                attempt.retry_after_ms,
+            ) {
+                RetryDecision::GiveUp => {
+                    return stream_attempt(attempt, target, &mut on_chunk);
+                }
+                RetryDecision::Retry { backoff_ms, .. } => {
+                    // Backoff consumes neither an open response nor a concurrency slot.
+                    drop(attempt);
+                    drop(_lease);
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                }
+            }
+        } else {
+            // No guard: single attempt, historical behavior.
+            let attempt = send_attempt(&agent, target, &serialized)?;
+            return stream_attempt(attempt, target, &mut on_chunk);
+        }
+    }
+}
+
+/// The headers and open reader of one upstream attempt; the body is read (and
+/// optionally streamed) by the caller so retry attempts never block on a body
+/// the policy is about to discard.
+struct AttemptResponse {
+    status: u16,
+    content_type: Option<String>,
+    retry_after_ms: Option<u64>,
+    reader: Box<dyn Read + Send>,
+}
+
+/// Send one upstream attempt and return its headers plus an open body reader.
+fn send_attempt(
+    agent: &ureq::Agent,
+    target: &ProviderTarget,
+    serialized: &[u8],
+) -> Result<AttemptResponse, ProxyError> {
     let mut upstream = agent.request("POST", &target.url);
     for (name, value) in &target.headers {
         upstream = upstream.set(name, value);
@@ -866,7 +1352,7 @@ where
         upstream = upstream.set("Content-Type", "application/json");
     }
 
-    let response = match upstream.send_bytes(&serialized) {
+    let response = match upstream.send_bytes(serialized) {
         Ok(response) => response,
         // Non-2xx statuses are valid responses to relay back to the caller.
         Err(ureq::Error::Status(_, response)) => response,
@@ -884,7 +1370,25 @@ where
         .header("retry-after")
         .and_then(|value| value.trim().parse::<u64>().ok())
         .map(|seconds| seconds.saturating_mul(1000));
-    let mut reader = response.into_reader();
+    Ok(AttemptResponse {
+        status,
+        content_type,
+        retry_after_ms,
+        reader: Box::new(response.into_reader()),
+    })
+}
+
+/// Read one attempt's body to completion, forwarding every chunk through
+/// `on_chunk` as it arrives (streaming, never buffered first).
+fn stream_attempt<C>(
+    attempt: AttemptResponse,
+    target: &ProviderTarget,
+    on_chunk: &mut C,
+) -> Result<ProxyResponse, ProxyError>
+where
+    C: FnMut(&[u8]) -> Result<(), ProxyError>,
+{
+    let mut reader = attempt.reader;
     let mut body = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -910,9 +1414,9 @@ where
     }
 
     Ok(ProxyResponse {
-        status,
-        content_type,
-        retry_after_ms,
+        status: attempt.status,
+        content_type: attempt.content_type,
+        retry_after_ms: attempt.retry_after_ms,
         body,
     })
 }
@@ -1307,5 +1811,300 @@ mod tests {
         assert!(target.clone().with_header("X-Test", "a\r\nb").is_err());
         assert!(target.clone().with_header("Bad Name", "x").is_err());
         assert!(target.with_bearer_token("sk bad").is_err());
+    }
+
+    #[test]
+    fn retry_policy_decides_bounded_backoff_and_retry_after() {
+        let policy = UpstreamRetryPolicy::default();
+        // 429 is retryable; attempt 1 waits base_delay_ms * 1.
+        match policy.decide(429, 1, None) {
+            RetryDecision::Retry {
+                attempt,
+                backoff_ms,
+                retry_after_ms,
+            } => {
+                assert_eq!(attempt, 1);
+                assert_eq!(backoff_ms, DEFAULT_RETRY_BASE_DELAY_MS);
+                assert_eq!(retry_after_ms, None);
+            }
+            other => panic!("expected retry, got {other:?}"),
+        }
+        // Linear backoff grows with the attempt number and is capped.
+        match policy.decide(429, policy.max_retries, None) {
+            RetryDecision::Retry { backoff_ms, .. } => {
+                assert_eq!(backoff_ms, DEFAULT_RETRY_BASE_DELAY_MS * policy.max_retries);
+            }
+            other => panic!("expected retry, got {other:?}"),
+        }
+        // Retry-After overrides the computed backoff but is capped.
+        match policy.decide(429, 1, Some(60_000)) {
+            RetryDecision::Retry {
+                backoff_ms,
+                retry_after_ms,
+                ..
+            } => {
+                assert_eq!(backoff_ms, MAX_RETRY_AFTER_MS);
+                assert_eq!(retry_after_ms, Some(60_000));
+            }
+            other => panic!("expected retry, got {other:?}"),
+        }
+        // Beyond max_retries the policy gives up.
+        assert_eq!(
+            policy.decide(429, policy.max_retries + 1, None),
+            RetryDecision::GiveUp
+        );
+        // Non-retryable statuses are never retried.
+        for status in [200u16, 400, 401, 403, 404, 500, 502] {
+            assert_eq!(
+                policy.decide(status, 1, None),
+                RetryDecision::GiveUp,
+                "{status} must not be retried"
+            );
+        }
+        // 503 is retryable like 429.
+        assert!(matches!(
+            policy.decide(503, 1, None),
+            RetryDecision::Retry { .. }
+        ));
+        // Zero max_retries disables retries entirely.
+        let once = UpstreamRetryPolicy {
+            max_retries: 0,
+            ..Default::default()
+        };
+        assert_eq!(once.decide(429, 1, None), RetryDecision::GiveUp);
+    }
+
+    #[test]
+    fn retry_policy_validation_rejects_out_of_bounds() {
+        let ok = UpstreamRetryPolicy::default();
+        ok.validate().unwrap();
+        let cases: Vec<UpstreamRetryPolicy> = vec![
+            UpstreamRetryPolicy {
+                max_retries: MAX_RETRIES_LIMIT + 1,
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                base_delay_ms: MAX_RETRY_BASE_DELAY_MS + 1,
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                max_delay_ms: MAX_RETRY_MAX_DELAY_MS + 1,
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                base_delay_ms: 1000,
+                max_delay_ms: 500,
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                max_retry_after_ms: MAX_RETRY_AFTER_MS + 1,
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                retryable_statuses: vec![],
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                retryable_statuses: vec![200],
+                ..Default::default()
+            },
+            UpstreamRetryPolicy {
+                retryable_statuses: vec![999],
+                ..Default::default()
+            },
+        ];
+        for policy in cases {
+            assert_eq!(
+                policy.validate().unwrap_err().kind,
+                ProxyErrorKind::InvalidTarget,
+                "{policy:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn admission_validation_rejects_out_of_bounds() {
+        UpstreamAdmission {
+            max_concurrent: 4,
+            window_ms: 1000,
+            burst: 2,
+        }
+        .validate()
+        .unwrap();
+        // Both knobs off is the historical unbounded mode.
+        UpstreamAdmission {
+            max_concurrent: 0,
+            window_ms: 0,
+            burst: 1,
+        }
+        .validate()
+        .unwrap();
+        for admission in [
+            UpstreamAdmission {
+                max_concurrent: MAX_CONCURRENCY_LIMIT + 1,
+                window_ms: 0,
+                burst: 1,
+            },
+            UpstreamAdmission {
+                max_concurrent: 1,
+                window_ms: MAX_RATE_WINDOW_MS + 1,
+                burst: 1,
+            },
+            UpstreamAdmission {
+                max_concurrent: 1,
+                window_ms: 1000,
+                burst: 0,
+            },
+            UpstreamAdmission {
+                max_concurrent: 2,
+                window_ms: 1000,
+                burst: 3,
+            },
+        ] {
+            assert_eq!(
+                admission.validate().unwrap_err().kind,
+                ProxyErrorKind::InvalidTarget,
+                "{admission:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_limits_concurrency_and_releases_on_drop() {
+        let guard = Arc::new(
+            UpstreamGuard::new(
+                UpstreamAdmission {
+                    max_concurrent: 2,
+                    window_ms: 0,
+                    burst: 1,
+                },
+                UpstreamRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        assert!(!guard.is_disabled());
+        assert_eq!(guard.in_flight(), 0);
+        let first = guard.acquire(Duration::from_secs(5)).unwrap();
+        let second = guard.acquire(Duration::from_secs(5)).unwrap();
+        assert_eq!(guard.in_flight(), 2);
+        // A third acquire cannot be admitted immediately; with a short wait it
+        // must fail as rate-limited rather than block forever.
+        let error = guard
+            .acquire(Duration::from_millis(50))
+            .expect_err("third acquire must time out");
+        assert_eq!(error.kind, ProxyErrorKind::RateLimited);
+        // Dropping a lease frees a slot for the next caller.
+        drop(second);
+        assert_eq!(guard.in_flight(), 1);
+        let third = guard.acquire(Duration::from_secs(5)).unwrap();
+        assert_eq!(guard.in_flight(), 2);
+        drop(first);
+        drop(third);
+        assert_eq!(guard.in_flight(), 0);
+    }
+
+    #[test]
+    fn guard_rate_window_admits_only_burst_per_window() {
+        let guard = Arc::new(
+            UpstreamGuard::new(
+                UpstreamAdmission {
+                    max_concurrent: 0,
+                    window_ms: 300,
+                    burst: 2,
+                },
+                UpstreamRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        assert!(!guard.is_disabled());
+        let a = guard.acquire(Duration::from_secs(5)).unwrap();
+        let b = guard.acquire(Duration::from_secs(5)).unwrap();
+        // Window is full: the third request must wait for the window to slide.
+        let started = std::time::Instant::now();
+        let c = guard.acquire(Duration::from_secs(5)).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "third request should have waited for the window, waited {elapsed:?}"
+        );
+        drop(a);
+        drop(b);
+        drop(c);
+    }
+
+    #[test]
+    fn guard_shutdown_wakes_waiters() {
+        let guard = Arc::new(
+            UpstreamGuard::new(
+                UpstreamAdmission {
+                    max_concurrent: 1,
+                    window_ms: 0,
+                    burst: 1,
+                },
+                UpstreamRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let held = guard.acquire(Duration::from_secs(5)).unwrap();
+        let waiter = {
+            let guard = Arc::clone(&guard);
+            std::thread::spawn(move || guard.acquire(Duration::from_secs(30)))
+        };
+        // Give the waiter time to block, then shut the guard down.
+        std::thread::sleep(Duration::from_millis(50));
+        guard.shutdown();
+        let result = waiter.join().unwrap();
+        assert!(result.is_err(), "waiter must fail after shutdown");
+        drop(held);
+    }
+
+    #[test]
+    fn guard_disabled_mode_is_unbounded() {
+        let guard = Arc::new(
+            UpstreamGuard::new(
+                UpstreamAdmission {
+                    max_concurrent: 0,
+                    window_ms: 0,
+                    burst: 1,
+                },
+                UpstreamRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        assert!(guard.is_disabled());
+        // Even with no cap, many concurrent acquires succeed immediately.
+        let leases: Vec<_> = (0..8)
+            .map(|_| guard.acquire(Duration::from_millis(10)).unwrap())
+            .collect();
+        assert_eq!(guard.in_flight(), 8);
+        drop(leases);
+        assert_eq!(guard.in_flight(), 0);
+    }
+
+    #[test]
+    fn target_with_guard_carries_limit_into_derived_targets() {
+        let guard = Arc::new(
+            UpstreamGuard::new(
+                UpstreamAdmission {
+                    max_concurrent: 3,
+                    window_ms: 0,
+                    burst: 1,
+                },
+                UpstreamRetryPolicy::default(),
+            )
+            .unwrap(),
+        );
+        let target = ProviderTarget::new("https://api.example.com/v1/chat")
+            .unwrap()
+            .with_guard(Arc::clone(&guard));
+        assert!(target.guard.is_some());
+        let derived = target.with_path("/v1/messages").unwrap();
+        assert!(derived.guard.is_some());
+        // The debug view names the guard without leaking its internals.
+        let debug = format!("{target:?}");
+        assert!(debug.contains("guard"), "{debug}");
+        // No guard: historical unbounded behavior.
+        let plain = ProviderTarget::new("https://api.example.com/v1/chat").unwrap();
+        assert!(plain.guard.is_none());
     }
 }

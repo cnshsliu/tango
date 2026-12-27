@@ -2730,7 +2730,18 @@ fn try_grant_claim(
             )));
         }
     }
-    // Capacity.
+    // Worker hints may reserve extra capacity but cannot shrink task demand.
+    let mut weights = weights;
+    let (cpu, memory, gpu): (i64, i64, i64) = tx
+        .query_row(
+            "SELECT cpu,memory_mb,gpu FROM tasks WHERE id=?1",
+            [&task.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(internal)?;
+    weights.cpu = weights.cpu.max(cpu);
+    weights.memory_mb = weights.memory_mb.max(memory);
+    weights.gpu = weights.gpu.max(gpu);
     let held = held_usage(tx, &node.node_id)?;
     if held.cpu + weights.cpu > node.cpu_cores {
         return Err(conflict(format!(

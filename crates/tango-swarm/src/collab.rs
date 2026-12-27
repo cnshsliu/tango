@@ -16,6 +16,90 @@ use crate::util::uuid_v4;
 const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
 const MAX_RECURSION_DEPTH: i64 = 3;
 
+/// Runtime quota ceilings for the 039 local resource ledger. Kept in
+/// `runtime_meta` like `global_max_concurrency` so every scheduling
+/// transaction reads the same live values; 0 means unlimited.
+pub const LOCAL_RESOURCE_KEYS: [(&str, &str); 3] = [
+    ("local_cpu_quota", "cpuCores"),
+    ("local_memory_mb_quota", "memoryMb"),
+    ("local_gpu_quota", "gpuCount"),
+];
+
+/// One local resource dimension of the 039 unified resource ledger: a
+/// runtime-wide quota ceiling plus the amount reserved by currently active
+/// leases. `quota == 0` means unlimited; a task demand of 0 never consumes
+/// quota, and a quota of 0 never blocks a dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceDimension {
+    pub meta_key: &'static str,
+    pub quota: i64,
+    pub reserved: i64,
+}
+
+impl ResourceDimension {
+    /// True when holding `held` reserved units (including a new demand of
+    /// `requested`) stays within the quota ceiling.
+    pub fn fits(&self, requested: i64) -> bool {
+        self.quota <= 0 || self.reserved.saturating_add(requested) <= self.quota
+    }
+
+    /// Free units under the ceiling; unlimited quotas report `i64::MAX`.
+    pub fn available(&self) -> i64 {
+        if self.quota <= 0 {
+            return i64::MAX;
+        }
+        (self.quota - self.reserved).max(0)
+    }
+}
+
+fn meta_i64(conn: &Connection, key: &str) -> Result<i64, RpcError> {
+    let row: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key=?1",
+            params![key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(row.unwrap_or(0))
+}
+
+/// Reads every local resource quota and what the currently active local
+/// leases reserve (active leases only: expired/released leases do not hold
+/// quota, so recovery is automatic as leases end).
+fn local_resource_dimensions(
+    conn: &Connection,
+) -> Result<Vec<(&'static str, ResourceDimension)>, RpcError> {
+    let reserved: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(t.cpu),0),COALESCE(SUM(t.memory_mb),0),COALESCE(SUM(t.gpu),0) \
+             FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.status='active' \
+             AND NOT EXISTS (SELECT 1 FROM remote_reservations r WHERE r.lease_id=l.lease_id)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(internal)?;
+    let reserved = [reserved.0, reserved.1, reserved.2];
+    let mut out = Vec::new();
+    for (key, _) in LOCAL_RESOURCE_KEYS {
+        let quota = meta_i64(conn, key)?;
+        let index = match key {
+            "local_cpu_quota" => 0,
+            "local_memory_mb_quota" => 1,
+            _ => 2,
+        };
+        out.push((
+            key,
+            ResourceDimension {
+                meta_key: key,
+                quota,
+                reserved: reserved[index],
+            },
+        ));
+    }
+    Ok(out)
+}
+
 pub fn is_read_method(method: &str) -> bool {
     matches!(
         method,
@@ -24,6 +108,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "swarm.goalHistory"
             | "swarm.define"
             | "resource.status"
+            | "resource.quotas"
             | "task.list"
             | "task.get"
             | "message.list"
@@ -74,6 +159,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.setConcurrency"
             | "swarm.setMaxAttempts"
             | "resource.setConcurrency"
+            | "resource.setQuota"
             | "swarm.setGoal"
             | "delegation.decide"
             | "archive.prune"
@@ -571,6 +657,7 @@ pub fn handle(
         "swarm.setConcurrency" => set_swarm_concurrency(tx, params, now_ms),
         "swarm.setMaxAttempts" => set_swarm_max_attempts(tx, params, now_ms),
         "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
+        "resource.setQuota" => set_local_quota(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
         "member.attach" => attach_member(tx, params, now_ms),
         "member.session.create" => create_member_session(tx, params, now_ms),
@@ -635,6 +722,7 @@ pub fn query(
         "delegation.list" => list_delegations(conn, params),
         "delegation.lineage" => delegation_lineage(conn, params),
         "resource.status" => resource_status(conn, params),
+        "resource.quotas" => resource_quotas(conn),
         "archive.list" => {
             let archives = crate::archive::list_archives(root)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, format!("archive list: {e}")))?;
@@ -712,8 +800,7 @@ pub fn query(
             let version = object.get("version").and_then(Value::as_i64);
             let project = opt_str(object, "projectRoot");
             let catalog = crate::templates::load_catalog(root, project).map_err(invalid)?;
-            crate::templates::export_template(&catalog, id, version)
-                .map_err(|e| not_found(e))
+            crate::templates::export_template(&catalog, id, version).map_err(|e| not_found(e))
         }
         "template.get" => {
             let object = obj(params)?;
@@ -1661,7 +1748,9 @@ fn add_member(
              (SELECT 1 FROM remote_nodes WHERE node_id=?1 AND status NOT IN ('revoked','suspended'))",
             params![node,id],
         ).map_err(tx_err)?;
-        if bound != 1 { return Err(conflict("remote node not registered or unavailable")); }
+        if bound != 1 {
+            return Err(conflict("remote node not registered or unavailable"));
+        }
     }
     let mut events = vec![NewEvent::new(
         "member.added",
@@ -1706,7 +1795,13 @@ fn attach_member(
     });
     // Attached sessions never inherit the host session's permissions; only
     // explicitly listed capabilities/dirs/tools/budget are delegated.
-    for field in ["capabilities", "allowedDirs", "allowedTools", "budgetCny", "model"] {
+    for field in [
+        "capabilities",
+        "allowedDirs",
+        "allowedTools",
+        "budgetCny",
+        "model",
+    ] {
         if let Some(value) = object_map.and_then(|map| map.get(field)) {
             added[field] = value.clone();
         }
@@ -2103,11 +2198,12 @@ fn plan_for_mode(mode: PlanMode, goal: &str, acceptance: &[Value]) -> Vec<Planne
             if let Some(steps) = crate::templates::scenario_steps(scenario.scenario_id()) {
                 for (index, (task, step)) in tasks.iter_mut().zip(steps).enumerate() {
                     let suffix = if index == 2 { ": " } else { " for the goal: " };
-                    task.description = research_description(&format!("{step}{suffix}{goal}"), acceptance);
+                    task.description =
+                        research_description(&format!("{step}{suffix}{goal}"), acceptance);
                 }
             }
             tasks
-        },
+        }
     }
 }
 
@@ -2363,7 +2459,11 @@ fn plan_and_insert_tasks(
         )
         .map_err(tx_err)?;
         if default_mode != PlanMode::Software {
-            tx.execute("UPDATE tasks SET workspace_kind='general' WHERE id=?1", [&id]).map_err(tx_err)?;
+            tx.execute(
+                "UPDATE tasks SET workspace_kind='general' WHERE id=?1",
+                [&id],
+            )
+            .map_err(tx_err)?;
         }
         created.push((id, spec));
     }
@@ -2558,8 +2658,26 @@ fn create_task(
     let required_caps = string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
     let required_dirs = string_list(object.get("requiredDirs"), "requiredDirs")?;
     let required_tools = string_list(object.get("requiredTools"), "requiredTools")?;
-    let interactive = object.get("interactive").and_then(Value::as_bool).unwrap_or(false);
+    let interactive = object
+        .get("interactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let task_budget_cny = opt_f64(object, "budgetCny", 0.0)?;
+    // 039 local resource demand for this task (CPU cores, RAM MB, GPU count).
+    // Defaults keep every existing caller compatible: 1 core, no memory/GPU
+    // quota consumed unless requested.
+    let task_cpu = opt_i64(object, "cpu", 1)?;
+    let task_memory_mb = opt_i64(object, "memoryMb", 0)?;
+    let task_gpu = opt_i64(object, "gpu", 0)?;
+    if task_cpu < 1
+        || [task_cpu, task_memory_mb, task_gpu]
+            .iter()
+            .any(|n| !(0..=i32::MAX as i64).contains(n))
+    {
+        return Err(invalid(
+            "cpu must be positive; cpu, memoryMb and gpu must fit nonnegative i32",
+        ));
+    }
     let task_acceptance = match object.get("acceptance") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.clone(),
@@ -2570,8 +2688,8 @@ fn create_task(
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
     tx.execute(
         "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
-         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms,interactive) \
-         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?13,?14)",
+         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms,interactive) \
+         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?14,?15,?16,?16,?17)",
         params![
             id,
             swarm_id,
@@ -2585,6 +2703,9 @@ fn create_task(
             json_array(&required_dirs),
             json_array(&required_tools),
             task_budget_cny,
+            task_cpu,
+            task_memory_mb,
+            task_gpu,
             now_ms,
             if interactive { 1 } else { 0 }
         ],
@@ -2625,6 +2746,9 @@ fn create_task(
             "requiredCapabilities": required_caps,
             "maxAttempts": max_attempts,
             "budgetCny": task_budget_cny,
+            "cpu": task_cpu,
+            "memoryMb": task_memory_mb,
+            "gpu": task_gpu,
         }),
     )];
     schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
@@ -2853,10 +2977,7 @@ fn agent_call(
         ));
     }
     if member_status == "stopped" {
-        return Err(RpcError::new(
-            ErrorCode::Forbidden,
-            "member is stopped",
-        ));
+        return Err(RpcError::new(ErrorCode::Forbidden, "member is stopped"));
     }
     let inner = match object.get("params") {
         None | Some(Value::Null) => serde_json::Map::new(),
@@ -2873,15 +2994,8 @@ fn agent_call(
         out
     };
     let (value, mut events) = match action {
-        "share_context"
-        | "report_blocker"
-        | "report_risk"
-        | "propose_task"
-        | "propose_split"
-        | "request_help"
-        | "request_takeover"
-        | "request_release"
-        | "missing_acceptance" => {
+        "share_context" | "report_blocker" | "report_risk" | "propose_task" | "propose_split"
+        | "request_help" | "request_takeover" | "request_release" | "missing_acceptance" => {
             let mut p = copy(&[
                 "taskId",
                 "relatedTaskIds",
@@ -3145,6 +3259,11 @@ fn schedule_swarm_impl(
             available_slots = available_slots.min((global_limit - global_active).max(0));
         }
     }
+    // 039 local resource ledger: CPU/RAM/GPU quotas are reserved by the active
+    // leases this pass grants and checked against each task's demand before
+    // dispatch. 0 quotas are unlimited, so hosts without configuration keep
+    // the previous behavior exactly.
+    let mut local_dimensions = local_resource_dimensions(tx)?;
 
     let collected: Vec<(
         String,
@@ -3157,10 +3276,13 @@ fn schedule_swarm_impl(
         String,
         f64,
         f64,
+        i64,
+        i64,
+        i64,
     )> = {
         let mut stmt = tx
             .prepare(
-                "SELECT id,title,description,risk,max_attempts,attempt,priority,status,budget_cny,spent_cny FROM tasks \
+                "SELECT id,title,description,risk,max_attempts,attempt,priority,status,budget_cny,spent_cny,cpu,memory_mb,gpu FROM tasks \
                      WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
                      AND NOT EXISTS (SELECT 1 FROM task_writers w \
                        WHERE w.task_id=tasks.id AND w.ended_at_ms IS NULL) \
@@ -3180,6 +3302,9 @@ fn schedule_swarm_impl(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             })
             .map_err(internal)?
@@ -3200,6 +3325,9 @@ fn schedule_swarm_impl(
         current_status,
         task_budget,
         task_spent,
+        task_cpu,
+        task_memory_mb,
+        task_gpu,
     ) in task_rows
     {
         if !task_ready(tx, &task_id)? {
@@ -3265,7 +3393,72 @@ fn schedule_swarm_impl(
             }
             continue;
         }
-        let (required_caps, required_dirs, required_tools): (Vec<String>, Vec<String>, Vec<String>) = {
+        // Local CPU/RAM/GPU quota admission (039): queue instead of overcommitting
+        // the machine when the task's demand does not fit the remaining quota.
+        let local_demand = [
+            ("local_cpu_quota", task_cpu),
+            ("local_memory_mb_quota", task_memory_mb),
+            ("local_gpu_quota", task_gpu),
+        ];
+        let blocking: Vec<&str> = local_demand
+            .iter()
+            .filter(|(key, demand)| {
+                local_dimensions
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, dim)| !dim.fits(*demand))
+                    .unwrap_or(false)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        if !blocking.is_empty() {
+            tx.execute(
+                "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            if current_status != "ready" {
+                let quota_json = json!({
+                    "localCpuQuota": local_dimensions[0].1.quota,
+                    "localCpuReserved": local_dimensions[0].1.reserved,
+                    "localMemoryMbQuota": local_dimensions[1].1.quota,
+                    "localMemoryMbReserved": local_dimensions[1].1.reserved,
+                    "localGpuQuota": local_dimensions[2].1.quota,
+                    "localGpuReserved": local_dimensions[2].1.reserved,
+                    "taskCpu": task_cpu,
+                    "taskMemoryMb": task_memory_mb,
+                    "taskGpu": task_gpu,
+                });
+                events.push(NewEvent::new(
+                    "task.dispatch_waiting",
+                    json!({
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "reason": "local resource quota exhausted",
+                        "blockedResources": blocking,
+                        "quotas": quota_json,
+                        "policy": "task queues until active leases release enough of the limiting resource; no quota is exceeded",
+                    }),
+                ));
+                events.push(NewEvent::new(
+                    "resource.pressure",
+                    json!({
+                        "scope": "task",
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "reason": "task_demand_exceeds_remaining_quota",
+                        "blockedResources": blocking,
+                        "policy": "queued; existing leases finish and release their reservation automatically",
+                    }),
+                ));
+            }
+            continue;
+        }
+        let (required_caps, required_dirs, required_tools): (
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        ) = {
             let raw: (String, String, String) = tx
                 .query_row(
                     "SELECT required_capabilities_json,required_dirs_json,required_tools_json FROM tasks WHERE id=?1",
@@ -3288,7 +3481,16 @@ fn schedule_swarm_impl(
             })
         }
         // Eligible: idle member with required capabilities/directory-tool grants and remaining budget.
-        let members_collected: Vec<(String, String, String, f64, f64, Option<String>, String, String)> = {
+        let members_collected: Vec<(
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            Option<String>,
+            String,
+            String,
+        )> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT id,capabilities_json,role,budget_cny,spent_cny,model,allowed_dirs_json,allowed_tools_json FROM swarm_members \
@@ -3314,35 +3516,31 @@ fn schedule_swarm_impl(
             rows
         };
         let members = members_collected;
-        let chosen =
-            members
-                .into_iter()
-                .find(|(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
-                    if role == "user" {
-                        return false;
-                    }
-                    if *member_budget > 0.0 && member_spent >= member_budget {
-                        return false;
-                    }
-                    let caps: Vec<String> = serde_json::from_str(caps_json).unwrap_or_default();
-                    if !required_caps
-                        .iter()
-                        .all(|needed| caps.iter().any(|c| c == needed))
-                    {
-                        return false;
-                    }
-                    let dirs: Vec<String> = serde_json::from_str(dirs_json).unwrap_or_default();
-                    if !required_dirs
-                        .iter()
-                        .all(|dir| dir_allowed(&dirs, dir))
-                    {
-                        return false;
-                    }
-                    let tools: Vec<String> = serde_json::from_str(tools_json).unwrap_or_default();
-                    required_tools
-                        .iter()
-                        .all(|tool| tools.iter().any(|t| t == tool || t == "*"))
-                });
+        let chosen = members.into_iter().find(
+            |(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
+                if role == "user" {
+                    return false;
+                }
+                if *member_budget > 0.0 && member_spent >= member_budget {
+                    return false;
+                }
+                let caps: Vec<String> = serde_json::from_str(caps_json).unwrap_or_default();
+                if !required_caps
+                    .iter()
+                    .all(|needed| caps.iter().any(|c| c == needed))
+                {
+                    return false;
+                }
+                let dirs: Vec<String> = serde_json::from_str(dirs_json).unwrap_or_default();
+                if !required_dirs.iter().all(|dir| dir_allowed(&dirs, dir)) {
+                    return false;
+                }
+                let tools: Vec<String> = serde_json::from_str(tools_json).unwrap_or_default();
+                required_tools
+                    .iter()
+                    .all(|tool| tools.iter().any(|t| t == tool || t == "*"))
+            },
+        );
         let Some((member_id, _caps, _role, _mb, _ms, member_model, _dirs, _tools)) = chosen else {
             tx.execute(
                 "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
@@ -3473,6 +3671,17 @@ fn schedule_swarm_impl(
         )
         .map_err(tx_err)?;
         available_slots -= 1;
+        // Reserve this task's demand against the local quotas so the next
+        // iteration of the loop sees the reduced headroom (dynamic counting on
+        // active leases; released automatically when the lease ends).
+        for (_, dim) in local_dimensions.iter_mut() {
+            let demand = match dim.meta_key {
+                "local_cpu_quota" => task_cpu,
+                "local_memory_mb_quota" => task_memory_mb,
+                _ => task_gpu,
+            };
+            dim.reserved += demand;
+        }
         events.push(NewEvent::new(
             "task.assigned",
             json!({
@@ -3607,10 +3816,7 @@ pub(crate) fn cancel_upgrade_pauses(
 /// Startup epoch bump: revokes active leases granted by a previous Runtime
 /// generation, resets affected active tasks for re-dispatch (or paused state in
 /// paused swarms), and records diagnostics. Returns number of invalidated leases.
-pub fn begin_runtime_lease_epoch(
-    store: &mut Store,
-    now_ms: i64,
-) -> Result<usize, StoreError> {
+pub fn begin_runtime_lease_epoch(store: &mut Store, now_ms: i64) -> Result<usize, StoreError> {
     store.write_tx(Actor::runtime(), now_ms, |tx| {
         let old_epoch = runtime_lease_epoch(tx);
         let new_epoch = old_epoch + 1;
@@ -3770,7 +3976,9 @@ fn validate_lease(
         return Err(conflict("stale lease fencing token"));
     }
     if row.runtime_epoch != runtime_lease_epoch(tx) {
-        return Err(conflict("stale runtime epoch lease; re-acquire a new lease"));
+        return Err(conflict(
+            "stale runtime epoch lease; re-acquire a new lease",
+        ));
     }
     if now_ms > row.expires_at_ms {
         tx.execute(
@@ -4038,10 +4246,7 @@ fn writer_begin(
             .and_then(Value::as_i64)
             .ok_or_else(|| invalid("fencingToken must be an integer"))?;
         let lease = validate_lease(tx, lease_id, token, now_ms)?;
-        if lease.swarm_id != swarm_id
-            || lease.task_id != task_id
-            || lease.member_id != member_id
-        {
+        if lease.swarm_id != swarm_id || lease.task_id != task_id || lease.member_id != member_id {
             return Err(conflict("lease does not match writer assignment"));
         }
         if !matches!(task_status.as_str(), "assigned" | "in_progress" | "blocked") {
@@ -4143,7 +4348,10 @@ fn writer_end(
         return Err(not_found("writer not found"));
     };
     if writer.ended_at_ms.is_some() {
-        return Ok((json!({ "writerId": writer.writer_id, "ended": true }), Vec::new()));
+        return Ok((
+            json!({ "writerId": writer.writer_id, "ended": true }),
+            Vec::new(),
+        ));
     }
     tx.execute(
         "UPDATE task_writers SET ended_at_ms=?1 WHERE writer_id=?2 AND ended_at_ms IS NULL",
@@ -4161,9 +4369,7 @@ fn writer_end(
     let mut events = Vec::new();
     let mut acknowledged = false;
     if writer.kind == "task" {
-        if let (Some(lease_id), Some(token)) =
-            (writer.lease_id.as_deref(), writer.fencing_token)
-        {
+        if let (Some(lease_id), Some(token)) = (writer.lease_id.as_deref(), writer.fencing_token) {
             let lease_row: Option<(String, String, String, String, i64, i64, String)> = tx
                 .query_row(
                     "SELECT l.status,l.task_id,l.member_id,l.swarm_id,l.attempt,l.fencing_token,t.status \
@@ -4258,7 +4464,10 @@ fn writer_end(
     if swarm_state_name.as_deref() == Some("running") {
         schedule_swarm(tx, &writer.swarm_id, now_ms, &mut events)?;
     }
-    Ok((json!({ "writerId": writer.writer_id, "ended": true }), events))
+    Ok((
+        json!({ "writerId": writer.writer_id, "ended": true }),
+        events,
+    ))
 }
 
 fn renew_lease(
@@ -4288,7 +4497,9 @@ fn renew_lease(
         )
         .map_err(internal)?;
     if budget > 0.0 && spent >= budget - 1e-9 {
-        return Err(conflict("swarm budget exhausted; lease will not be renewed"));
+        return Err(conflict(
+            "swarm budget exhausted; lease will not be renewed",
+        ));
     }
     let required_json: Option<String> = tx
         .query_row(
@@ -4871,8 +5082,7 @@ fn review_task(
     let Some((reviewer_role, reviewer_caps_json)) = reviewer_info else {
         return Err(not_found("reviewer member not found in swarm"));
     };
-    let reviewer_caps: Vec<String> =
-        serde_json::from_str(&reviewer_caps_json).unwrap_or_default();
+    let reviewer_caps: Vec<String> = serde_json::from_str(&reviewer_caps_json).unwrap_or_default();
     let fenced_review_writer: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM task_writers WHERE task_id=?1 AND member_id=?2 \
@@ -4897,7 +5107,9 @@ fn review_task(
         && !reviewer_caps.iter().any(|cap| cap == "review")
         && fenced_review_writer == 0
     {
-        return Err(conflict("implementer cannot independently review their own work"));
+        return Err(conflict(
+            "implementer cannot independently review their own work",
+        ));
     }
     tx.execute(
         "UPDATE task_attempts SET evidence_json=?1 WHERE task_id=?2 AND attempt=?3",
@@ -5314,11 +5526,9 @@ fn pause_swarm(
         let mut cascaded = Vec::new();
         for id in &ids {
             let current_state: String = tx
-                .query_row(
-                    "SELECT state FROM swarms WHERE id=?1",
-                    params![id],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT state FROM swarms WHERE id=?1", params![id], |r| {
+                    r.get(0)
+                })
                 .map_err(internal)?;
             if !matches!(
                 current_state.as_str(),
@@ -5484,8 +5694,7 @@ fn resume_swarm(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(internal)?;
-            if (row.0 == "pause_requested"
-                || (row.0 == "paused" && row.1.is_some()))
+            if (row.0 == "pause_requested" || (row.0 == "paused" && row.1.is_some()))
                 && delegation_block_reason(tx, &child_id, now_ms)?.is_none()
             {
                 resumed.push(child_id);
@@ -6080,6 +6289,192 @@ fn set_global_concurrency(
     ))
 }
 
+/// `resource.setQuota` — adjust the local CPU/RAM/GPU quota ceilings (039).
+/// Each key is optional; omitted keys keep their current value. Lowering a
+/// quota below what active leases already reserve records `resource.pressure`
+/// but never kills running leases: the reservation of each lease is dynamic
+/// (SUM over active leases), so capacity frees as leases end and queued work
+/// is re-evaluated immediately.
+fn set_local_quota(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let fields = [
+        ("cpuCores", "local_cpu_quota"),
+        ("memoryMb", "local_memory_mb_quota"),
+        ("gpuCount", "local_gpu_quota"),
+    ];
+    let mut requested_values: Vec<(&str, i64)> = Vec::new();
+    for (field, key) in fields {
+        if let Some(value) = object.get(field) {
+            let n = value
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid(format!("{field} must be a non-negative integer")))?;
+            requested_values.push((key, n));
+        }
+    }
+    if requested_values.is_empty() {
+        return Err(invalid(
+            "at least one of cpuCores, memoryMb, gpuCount is required",
+        ));
+    }
+    let mut events = Vec::new();
+    let mut applied: Vec<(&'static str, i64)> = Vec::new();
+    for (key, requested) in requested_values {
+        let before = meta_i64(tx, key)?;
+        if requested == before {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, requested.to_string()],
+        )
+        .map_err(tx_err)?;
+        let dim = ResourceDimension {
+            meta_key: key,
+            quota: requested,
+            reserved: local_reserved(tx, key)?,
+        };
+        let pressure = dim.quota > 0 && dim.reserved > dim.quota;
+        let label = match key {
+            "local_cpu_quota" => "cpuCores",
+            "local_memory_mb_quota" => "memoryMb",
+            _ => "gpuCount",
+        };
+        events.push(NewEvent::new(
+            "resource.quota_changed",
+            json!({
+                "scope": "runtime",
+                "resource": label,
+                "before": before,
+                label: requested,
+                "reserved": dim.reserved,
+                "pressure": pressure,
+                "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+                "reason": opt_str(object, "reason").unwrap_or(""),
+                "atMs": now_ms,
+            }),
+        ));
+        if pressure {
+            events.push(NewEvent::new(
+                "resource.pressure",
+                json!({
+                    "scope": "runtime",
+                    "resource": label,
+                    "reason": "active_leases_exceed_new_quota",
+                    "quota": requested,
+                    "reserved": dim.reserved,
+                    "policy": "existing leases are not killed; their demand keeps the quota overcommitted until leases end and no new dispatches start on the limiting resource",
+                }),
+            ));
+        }
+        applied.push((key, requested));
+    }
+    // Re-evaluate queued work under the new quotas so raising (or relaxing to
+    // 0/unlimited) takes effect without waiting for another unrelated event.
+    let swarms_with_work: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.id FROM swarms s \
+                 WHERE s.state IN ('running','created') \
+                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.swarm_id=s.id AND t.status IN ('pending','ready','rework')) \
+                 ORDER BY (SELECT COUNT(*) FROM task_leases l WHERE l.swarm_id=s.id AND l.status='active') ASC, \
+                          s.spent_cny ASC, s.created_at_ms ASC, s.id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    let any_limited = applied.iter().any(|(_, value)| *value > 0);
+    for swarm_id in swarms_with_work {
+        if any_limited {
+            schedule_swarm_fair(tx, &swarm_id, now_ms, &mut events)?;
+        } else {
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        }
+    }
+    let mut result = json!({});
+    let map = result.as_object_mut().unwrap();
+    for (key, requested) in applied {
+        let label = match key {
+            "local_cpu_quota" => "cpuCores",
+            "local_memory_mb_quota" => "memoryMb",
+            _ => "gpuCount",
+        };
+        map.insert(label.to_string(), json!(requested));
+    }
+    Ok((result, events))
+}
+
+/// Sum of one local resource dimension reserved by active leases, via the
+/// joined task's demand (dynamic count; never a denormalized counter).
+fn local_reserved(tx: &Transaction<'_>, key: &str) -> Result<i64, RpcError> {
+    let column = match key {
+        "local_cpu_quota" => "cpu",
+        "local_memory_mb_quota" => "memory_mb",
+        _ => "gpu",
+    };
+    let sql = format!(
+        "SELECT COALESCE(SUM(t.{column}),0) FROM task_leases l JOIN tasks t ON t.id=l.task_id \
+         WHERE l.status='active' AND NOT EXISTS \
+         (SELECT 1 FROM remote_reservations r WHERE r.lease_id=l.lease_id)"
+    );
+    tx.query_row(sql.as_str(), [], |r| r.get::<_, i64>(0))
+        .map_err(internal)
+}
+
+/// `resource.quotas` — the live local CPU/RAM/GPU quota ledger (039).
+fn resource_quotas(conn: &Connection) -> Result<Value, RpcError> {
+    let dimensions = local_resource_dimensions(conn)?;
+    let active_leases: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let queued_tasks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending','ready','rework')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut limited = false;
+    let mut resources = Vec::new();
+    for (_, dim) in &dimensions {
+        let label = match dim.meta_key {
+            "local_cpu_quota" => "cpuCores",
+            "local_memory_mb_quota" => "memoryMb",
+            _ => "gpuCount",
+        };
+        if dim.quota > 0 && dim.reserved >= dim.quota {
+            limited = true;
+        }
+        resources.push(json!({
+            "resource": label,
+            "quota": dim.quota,
+            "reserved": dim.reserved,
+            "available": if dim.quota <= 0 { Value::Null } else { json!(dim.available()) },
+            "exhausted": dim.quota > 0 && dim.reserved >= dim.quota,
+        }));
+    }
+    Ok(json!({
+        "resources": resources,
+        "activeLeases": active_leases,
+        "queuedTasks": queued_tasks,
+        "quotaLimited": limited,
+    }))
+}
+
 fn set_swarm_concurrency(
     tx: &Transaction<'_>,
     params: &Value,
@@ -6536,10 +6931,8 @@ fn set_goal(
     } else {
         Vec::new()
     };
-    let required_permissions = string_list(
-        object.get("requiredPermissions"),
-        "requiredPermissions",
-    )?;
+    let required_permissions =
+        string_list(object.get("requiredPermissions"), "requiredPermissions")?;
     let mut paused_for_permissions = false;
     if !required_permissions.is_empty() {
         let revocations: i64 = tx
@@ -6688,6 +7081,10 @@ fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError
         .optional()
         .map_err(internal)?
         .unwrap_or(0);
+    let local = local_resource_dimensions(conn)?;
+    let local_quota_limited = local
+        .iter()
+        .any(|(_, dim)| dim.quota > 0 && dim.reserved >= dim.quota);
     let active_leases: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM task_leases WHERE status='active'",
@@ -6726,6 +7123,12 @@ fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError
         "activeLeases": active_leases,
         "queuedTasks": queued_tasks,
         "globalCapacityReached": global_limit > 0 && active_leases >= global_limit,
+        "localResources": json!({
+            "cpuCores": { "quota": local[0].1.quota, "reserved": local[0].1.reserved, "available": if local[0].1.quota <= 0 { Value::Null } else { json!(local[0].1.available()) } },
+            "memoryMb": { "quota": local[1].1.quota, "reserved": local[1].1.reserved, "available": if local[1].1.quota <= 0 { Value::Null } else { json!(local[1].1.available()) } },
+            "gpuCount": { "quota": local[2].1.quota, "reserved": local[2].1.reserved, "available": if local[2].1.quota <= 0 { Value::Null } else { json!(local[2].1.available()) } },
+            "quotaLimited": local_quota_limited,
+        }),
         "swarms": swarms,
     }))
 }
@@ -6936,10 +7339,7 @@ fn restore_archive_cmd(
         create["projectRoot"] = json!(project);
     }
     let (created, mut events) = create_swarm(tx, root, &create, now_ms)?;
-    let new_swarm_id = created["swarmId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let new_swarm_id = created["swarmId"].as_str().unwrap_or_default().to_string();
     let mut restored_members = Vec::new();
     for member in archive["members"].as_array().cloned().unwrap_or_default() {
         let params = json!({
@@ -7391,9 +7791,7 @@ fn latest_swarm_deliverables(
         )
         .map_err(internal)?;
     let rows = stmt
-        .query_map(params![swarm_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_map(params![swarm_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(internal)?;
     let mut out = Vec::new();
     for row in rows {
@@ -7505,7 +7903,10 @@ fn validate_acceptance_artifact_binding(
 ) -> Result<(), RpcError> {
     let deliverable_id_ref = evidence_ref(evidence, &["deliverableId", "deliverable_id"]);
     let digest_ref = evidence_ref(evidence, &["digest", "artifactDigest", "artifact_digest"]);
-    let ref_uri_ref = evidence_ref(evidence, &["refUri", "ref_uri", "commit", "commitSha", "gitRef"]);
+    let ref_uri_ref = evidence_ref(
+        evidence,
+        &["refUri", "ref_uri", "commit", "commitSha", "gitRef"],
+    );
     let integration_ref = evidence_ref(evidence, &["integrationBranch", "integration_branch"]);
     let has_deliverable_ref =
         deliverable_id_ref.is_some() || digest_ref.is_some() || ref_uri_ref.is_some();
@@ -7519,25 +7920,26 @@ fn validate_acceptance_artifact_binding(
     }
     let linked_task = criterion.get("taskId").and_then(Value::as_str);
     if let Some(wanted_id) = deliverable_id_ref {
-        let row: Option<(String, String, Option<String>, Option<String>)> =
-            if let Some(task_id) = linked_task {
-                tx.query_row(
-                    "SELECT id,task_id,digest,ref_uri FROM deliverables \
+        let row: Option<(String, String, Option<String>, Option<String>)> = if let Some(task_id) =
+            linked_task
+        {
+            tx.query_row(
+                "SELECT id,task_id,digest,ref_uri FROM deliverables \
                      WHERE id=?1 AND task_id=?2 AND swarm_id=?3",
-                    params![wanted_id, task_id, swarm_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(internal)?
-            } else {
-                tx.query_row(
-                    "SELECT id,task_id,digest,ref_uri FROM deliverables WHERE id=?1 AND swarm_id=?2",
-                    params![wanted_id, swarm_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(internal)?
-            };
+                params![wanted_id, task_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(internal)?
+        } else {
+            tx.query_row(
+                "SELECT id,task_id,digest,ref_uri FROM deliverables WHERE id=?1 AND swarm_id=?2",
+                params![wanted_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(internal)?
+        };
         let Some((id, task_id, digest, ref_uri)) = row else {
             return Err(conflict(
                 "evidence references an unknown or out-of-scope deliverable",
@@ -7546,11 +7948,9 @@ fn validate_acceptance_artifact_binding(
         let latest = latest_task_deliverable(tx, &task_id)?;
         match latest {
             Some((latest_id, _, _)) if latest_id == id => {}
-            _ => {
-                return Err(conflict(
-                    "evidence references a stale deliverable; evaluate against the current artifact",
-                ))
-            }
+            _ => return Err(conflict(
+                "evidence references a stale deliverable; evaluate against the current artifact",
+            )),
         }
         if let Some(digest_ref) = digest_ref {
             if digest.as_deref() != Some(digest_ref) {
@@ -7568,7 +7968,9 @@ fn validate_acceptance_artifact_binding(
         }
     } else if digest_ref.is_some() || ref_uri_ref.is_some() {
         let candidates = if let Some(task_id) = linked_task {
-            latest_task_deliverable(tx, task_id)?.into_iter().collect::<Vec<_>>()
+            latest_task_deliverable(tx, task_id)?
+                .into_iter()
+                .collect::<Vec<_>>()
         } else {
             latest_swarm_deliverables(tx, swarm_id)?
         };
@@ -7578,7 +7980,9 @@ fn validate_acceptance_artifact_binding(
             ));
         }
         let matched = candidates.iter().any(|(_, digest, ref_uri)| {
-            digest_ref.map(|d| digest.as_deref() == Some(d)).unwrap_or(true)
+            digest_ref
+                .map(|d| digest.as_deref() == Some(d))
+                .unwrap_or(true)
                 && ref_uri_ref
                     .map(|r| ref_uri_matches(ref_uri.as_deref(), r))
                     .unwrap_or(true)
@@ -7590,13 +7994,7 @@ fn validate_acceptance_artifact_binding(
         }
     }
     if let Some(branch) = integration_ref {
-        validate_integration_branch_binding(
-            tx,
-            swarm_id,
-            integration_branch,
-            linked_task,
-            branch,
-        )?;
+        validate_integration_branch_binding(tx, swarm_id, integration_branch, linked_task, branch)?;
     }
     Ok(())
 }
@@ -7787,7 +8185,6 @@ fn evaluate_acceptance(
         events,
     ))
 }
-
 
 pub(crate) fn check_swarm_completion(
     tx: &Transaction<'_>,
@@ -8549,9 +8946,7 @@ fn create_proposal(
             "taskId": task_id,
             "relatedTaskIds": related,
         });
-        if let (Some(target), Some(extra)) =
-            (routed_payload.as_object_mut(), meta.as_object())
-        {
+        if let (Some(target), Some(extra)) = (routed_payload.as_object_mut(), meta.as_object()) {
             for (key, value) in extra {
                 target.entry(key.clone()).or_insert_with(|| value.clone());
             }
@@ -8905,7 +9300,11 @@ fn validate_member_in_swarm(
     Ok(())
 }
 
-fn member_in_swarm(tx: &Transaction<'_>, swarm_id: &str, member_id: &str) -> Result<bool, RpcError> {
+fn member_in_swarm(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    member_id: &str,
+) -> Result<bool, RpcError> {
     let exists: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
@@ -9154,7 +9553,12 @@ fn redact_dispute_for_reviewer(doc: &Value) -> Value {
     }
     let base_label = labels.len();
     let mut external_labels = Vec::new();
-    for (index, item) in doc["partyRefs"].as_array().unwrap_or(&empty).iter().enumerate() {
+    for (index, item) in doc["partyRefs"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .enumerate()
+    {
         let member = item["memberId"].as_str().unwrap_or("");
         let label = item["label"]
             .as_str()
@@ -9215,8 +9619,7 @@ fn redact_dispute_for_reviewer(doc: &Value) -> Value {
         .map(|decision| {
             let mut out = decision.clone();
             if let Some(by) = out["decidedBy"].as_str() {
-                out["decidedBy"] =
-                    json!(label_of(by).unwrap_or_else(|| "redacted".to_string()));
+                out["decidedBy"] = json!(label_of(by).unwrap_or_else(|| "redacted".to_string()));
             }
             out["independentReviewerMemberId"] = Value::Null;
             out
@@ -9232,10 +9635,7 @@ fn redact_dispute_for_reviewer(doc: &Value) -> Value {
             out
         })
         .collect();
-    let rounds = doc["negotiations"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let rounds = doc["negotiations"].as_array().map(|a| a.len()).unwrap_or(0);
     let mut party_labels: Vec<String> = parties
         .iter()
         .filter_map(|p| p.as_str())
@@ -10104,9 +10504,17 @@ pub(crate) fn validate_broker_lease(
     now_ms: i64,
 ) -> Result<(), RpcError> {
     let object = obj(params)?;
-    let state: String = tx.query_row("SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0)).map_err(internal)?;
+    let state: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
     if !matches!(state.as_str(), "running" | "created") || has_non_running_ancestor(tx, swarm_id)? {
-        return Err(conflict("broker request blocked because swarm or ancestor is not running"));
+        return Err(conflict(
+            "broker request blocked because swarm or ancestor is not running",
+        ));
     }
     if let Some(lease_id) = opt_str(object, "leaseId") {
         let fencing_token = object
@@ -10226,19 +10634,34 @@ pub(crate) fn begin_action(
             if matches!(action_kind, "broker.http" | "model.request")
                 || matches!(existing_kind.as_str(), "broker.http" | "model.request")
             {
-                let matches: bool = tx.query_row(
-                    "SELECT action_kind=?2 AND actor=?3 AND swarm_id IS ?4 AND task_id IS ?5 \
+                let matches: bool = tx
+                    .query_row(
+                        "SELECT action_kind=?2 AND actor=?3 AND swarm_id IS ?4 AND task_id IS ?5 \
                      AND risk=?6 AND target_service IS ?7 AND params_digest IS ?8 \
                      FROM action_ledger WHERE id=?1",
-                    params![existing_id, action_kind, actor, swarm_id, opt_str(object, "taskId"),
-                            risk, opt_str(object, "targetService"), opt_str(object, "paramsDigest")],
-                    |r| r.get(0),
-                ).map_err(internal)?;
+                        params![
+                            existing_id,
+                            action_kind,
+                            actor,
+                            swarm_id,
+                            opt_str(object, "taskId"),
+                            risk,
+                            opt_str(object, "targetService"),
+                            opt_str(object, "paramsDigest")
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
                 if !matches {
-                    return Err(conflict("idempotency key belongs to another request or scope"));
+                    return Err(conflict(
+                        "idempotency key belongs to another request or scope",
+                    ));
                 }
-                if state == "intended" && (policy_match(action_kind, &policy.forbidden_kinds).is_some()
-                    || (approval_id.is_none() && policy_match(action_kind, &policy.require_approval_kinds).is_some())) {
+                if state == "intended"
+                    && (policy_match(action_kind, &policy.forbidden_kinds).is_some()
+                        || (approval_id.is_none()
+                            && policy_match(action_kind, &policy.require_approval_kinds).is_some()))
+                {
                     return Err(conflict("current policy no longer authorizes this intent"));
                 }
             }
@@ -10984,10 +11407,14 @@ fn record_cost(
         )
         .map_err(internal)?;
     if state != "running" && state != "created" {
-        return Err(conflict(format!("cost cannot be recorded while swarm is {state}")));
+        return Err(conflict(format!(
+            "cost cannot be recorded while swarm is {state}"
+        )));
     }
     if has_non_running_ancestor(tx, swarm_id)? {
-        return Err(conflict("cost cannot be recorded while a parent swarm is not running"));
+        return Err(conflict(
+            "cost cannot be recorded while a parent swarm is not running",
+        ));
     }
     if let Some(reason) = delegation_block_reason(tx, swarm_id, now_ms)? {
         return Err(conflict(format!("cost cannot be recorded: {reason}")));
@@ -11480,9 +11907,7 @@ fn decide_delegation(
                         )
                         .map_err(internal)?;
                     let rows = stmt
-                        .query_map(params![id], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                        })
+                        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .map_err(internal)?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(internal)?;
@@ -12265,7 +12690,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         conn,
         "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
          acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
-         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive,cpu,memory_mb,gpu FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
         &[&swarm_id],
         |r| {
             Ok(json!({
@@ -12292,6 +12717,9 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "requiredDirs": parse_json(&r.get::<_, String>(20)?),
                 "requiredTools": parse_json(&r.get::<_, String>(21)?),
                 "interactive": r.get::<_, i64>(22)? != 0,
+                "cpu": r.get::<_, i64>(23)?,
+                "memoryMb": r.get::<_, i64>(24)?,
+                "gpu": r.get::<_, i64>(25)?,
             }))
         },
     )?;
@@ -12305,7 +12733,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,swarm_id,title,description,status,risk,priority,assignee_member_id,attempt,\
              max_attempts,acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,\
-             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive FROM tasks WHERE id=?1",
+             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive,cpu,memory_mb,gpu FROM tasks WHERE id=?1",
             params![task_id],
             |r| {
                 Ok(json!({
@@ -12333,6 +12761,9 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "requiredDirs": parse_json(&r.get::<_, String>(21)?),
                     "requiredTools": parse_json(&r.get::<_, String>(22)?),
                     "interactive": r.get::<_, i64>(23)? != 0,
+                    "cpu": r.get::<_, i64>(24)?,
+                    "memoryMb": r.get::<_, i64>(25)?,
+                    "gpu": r.get::<_, i64>(26)?,
                 }))
             },
         )
@@ -12717,14 +13148,19 @@ fn worker_assignment(
     let mut assignment = match row {
         Some(value) => value,
         None => {
-            return Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": Value::Null }))
+            return Ok(
+                json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": Value::Null }),
+            )
         }
     };
     // Non-code DAGs hand work forward through published reports. A general-work
     // task receives the verified report of every general-work dependency it sits
     // behind so the worker can read it from its own attempt workspace.
     if assignment["workspaceKind"] == "general" {
-        let task_id = assignment["taskId"].as_str().unwrap_or_default().to_string();
+        let task_id = assignment["taskId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         let reports = dependency_report_handoffs(conn, root, &task_id)?;
         assignment["dependencyReports"] = Value::Array(reports);
     }
@@ -12816,7 +13252,13 @@ fn dependency_report_handoffs(
                      AND r.owner_id=dl.id AND r.digest=dl.digest AND r.role=('report:'||?2)) \
                  ORDER BY dl.created_at_ms DESC,dl.rowid DESC LIMIT 1",
                 params![dep_id, attempt],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(internal)?;
@@ -12929,6 +13371,23 @@ fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, 
         )
         .optional()
         .map_err(internal)?;
+    let mut row = row;
+    if let Some(assignment) = row.as_mut() {
+        let task = assignment["taskId"].as_str().unwrap_or_default();
+        // Only an actual remote reservation for this attempt allows staging a
+        // CAS copy. Missing local artifacts must still fail review.
+        let remote: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_reservations r JOIN task_leases l ON l.lease_id=r.lease_id \
+             JOIN tasks t ON t.id=r.task_id AND t.attempt=l.attempt \
+             WHERE t.id=?1 AND t.workspace_kind='general' AND r.release_reason='finished')",
+            [task], |r| r.get(0),
+        ).map_err(internal)?;
+        if remote {
+            let (_, digest) = crate::reports::current_report(conn, task)?
+                .ok_or_else(|| conflict("remote attempt has no verified report reference"))?;
+            assignment["remoteReportDigest"] = json!(digest);
+        }
+    }
     Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": row }))
 }
 

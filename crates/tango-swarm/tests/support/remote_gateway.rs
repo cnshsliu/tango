@@ -132,7 +132,29 @@ fn gateway_publishes_reviewed_bytes_and_passes_verified_dependency() {
         )
         .unwrap()["memberId"]
         .clone();
-    assert_eq!(c.request("task.review",json!({"taskId":t,"reviewerMemberId":r,"approved":true,"evidence":{"digest":digest,"verdict":"verified bytes"}})).unwrap()["status"],"completed");
+    let check = if cfg!(windows) {
+        "findstr /C:\"research evidence\" report.md"
+    } else {
+        "grep -Fx 'research evidence' report.md"
+    };
+    let review = Command::new(env!("CARGO_BIN_EXE_tango-swarm-runtime"))
+        .args(["worker", "review", "--root"])
+        .arg(root.path())
+        .args([
+            "--swarm",
+            s.as_str().unwrap(),
+            "--member",
+            r.as_str().unwrap(),
+            "--command",
+            check,
+        ])
+        .output()
+        .unwrap();
+    assert!(review.status.success(), "{review:?}");
+    let result: Value = serde_json::from_slice(&review.stdout).unwrap();
+    assert_eq!(result["taskId"], t);
+    assert_eq!(result["approved"], true, "{result}");
+    assert_eq!(result["status"], "completed");
     let next=c.request("task.create",json!({"swarmId":s,"title":"consumer","risk":"low","requiredCapabilities":["study"],"dependsOn":[t]})).unwrap()["taskId"].clone();
     let mut g = Gateway::new(&root, "alpha");
     let a = g.ok("remote.claim", json!({}))["assignment"].clone();

@@ -1286,6 +1286,10 @@ fn run_worker_invocation(
         .env("TANGO_MEMBER_ID", member_id)
         .env("TANGO_TASK_ID", &task_id)
         .env(
+            "TANGO_TASK_ATTEMPT",
+            assignment["attempt"].as_i64().unwrap_or(1).to_string(),
+        )
+        .env(
             "TANGO_TASK_TITLE",
             assignment["title"].as_str().unwrap_or(""),
         )
@@ -2138,7 +2142,12 @@ fn run_worker_review_once(
         (PathBuf::from(project), None)
     } else {
         let attempt = assignment["attempt"].as_i64().unwrap_or(1);
-        match task_workspace::resolve_general_workspace(&root, swarm_id, &task_id, attempt) {
+        let resolve = if assignment["remoteReportDigest"].is_string() {
+            task_workspace::ensure_general_workspace
+        } else {
+            task_workspace::resolve_general_workspace
+        };
+        match resolve(&root, swarm_id, &task_id, attempt) {
             Ok(workspace) => (workspace.clone(), Some(workspace)),
             Err(reason) => {
                 eprintln!("tango-swarm-runtime: {reason}");
@@ -2197,6 +2206,15 @@ fn run_worker_review_once(
             return EXIT_ERROR;
         }
     };
+    if let (Some(workspace), Some(digest)) =
+        (&task_workspace, assignment["remoteReportDigest"].as_str())
+    {
+        if let Err(reason) = task_workspace::stage_remote_review(&root, workspace, digest) {
+            review_writer.end();
+            eprintln!("tango-swarm-runtime: remote report staging failed: {reason}");
+            return EXIT_ERROR;
+        }
+    }
     let (mut process, confined) = match &task_workspace {
         Some(workspace) => {
             tango_swarm::sandbox::shell_command_with_workspace(command, &cwd, workspace)
