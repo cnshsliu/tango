@@ -636,14 +636,22 @@ impl Channel {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "transport: ssh unavailable".to_string())?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "transport: ssh stdin unavailable".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "transport: ssh stdout unavailable".to_string())?;
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("transport: ssh stdin unavailable".to_string());
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("transport: ssh stdout unavailable".to_string());
+            }
+        };
         Ok(Self {
             child: Some(child),
             stdin: Some(stdin),
