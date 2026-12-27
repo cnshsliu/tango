@@ -1276,6 +1276,10 @@ is code, never a directive.
 | `?suggest` | may sit inline: `?suggest <text>` | a side suggestion parked in `/todo`, acted on per item — unless it is phrased as a question or an offer, which is shown but not recorded |
 | `?done` | closes a line (`?done`, `✓ ?done`, `已补测试 ?done`) | retires the to-do the current turn is working on — judged by the work being finished, not by the Enter that sent it |
 
+`/todo <number> [supplement]` runs a note or suggestion with optional instructions for this run only.
+For example, `/todo 2 only test login` leaves the saved note unchanged. A queued note becomes the
+`?done` target when dispatched, not when queued. Choice rows still open their panel instead of sending an answer.
+
 The list is fed by **explicit intent only**: the user's own notes, and the markers above — when the
 mark names an actual task. A reply ending on a bare question mark records nothing (inferring a task
 from trailing punctuation was a guess, and it filled the panel with offers the user never asked to
