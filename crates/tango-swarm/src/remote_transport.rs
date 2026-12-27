@@ -176,6 +176,12 @@ fn is_reserved_key(key: &str) -> bool {
             | "knownhostsfile"
             | "identityfile"
             | "identity_file"
+            | "gatewayevidence"
+            | "gateway_evidence"
+            | "hostkeyfingerprint"
+            | "host_key_fingerprint"
+            | "gatewaygeneration"
+            | "generation"
             | "identity"
             | "ssh"
             | "sshcommand"
@@ -375,14 +381,14 @@ fn error_response(id: Value, error: GatewayError) -> Value {
 
 fn write_response_line<W: Write>(writer: &mut W, response: &Value) -> Result<(), GatewayError> {
     let mut bytes = serde_json::to_vec(response).map_err(|_| io_error())?;
-    if bytes.len() + 1 <= MAX_RESPONSE_BYTES {
+    if bytes.len() < MAX_RESPONSE_BYTES {
         bytes.push(b'\n');
         writer.write_all(&bytes).map_err(|_| io_error())?;
         writer.flush().map_err(|_| io_error())?;
         return Ok(());
     }
 
-    let id = response.get("id").cloned().unwrap_or_else(|| Value::Null);
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
     let fallback = error_response(id, payload_too_large());
     let mut fallback_bytes = serde_json::to_vec(&fallback).map_err(|_| io_error())?;
     fallback_bytes.push(b'\n');
@@ -493,15 +499,11 @@ fn process_gateway<R: Read, W: Write, S: LocalRpc + ?Sized>(
                     }
                     ok_response(id, result)
                 };
-                if let Err(error) = write_response_line(writer, &response) {
-                    return Err(error);
-                }
+                write_response_line(writer, &response)?;
             }
             Err(error) => {
                 let public = normalize_service_error(error);
-                if let Err(write_error) = write_response_line(writer, &error_response(id, public)) {
-                    return Err(write_error);
-                }
+                write_response_line(writer, &error_response(id, public))?;
             }
         }
     }
@@ -837,6 +839,21 @@ mod tests {
         let responses = response_lines(&output);
         assert_eq!(responses[0]["ok"], json!(false));
         assert_eq!(responses[0]["code"], json!("METHOD_NOT_ALLOWED"));
+    }
+
+    #[test]
+    fn gateway_rejects_peer_supplied_authority() {
+        for key in [
+            "gatewayEvidence",
+            "GatewayEvidence",
+            "hostKeyFingerprint",
+            "generation",
+        ] {
+            assert!(
+                sanitize_params("remote.connect", json!({(key): "fake"}), "alpha", None).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[test]

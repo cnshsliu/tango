@@ -8,6 +8,15 @@ use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
+    RemoteWorker {
+        host: String,
+        config: PathBuf,
+        once: bool,
+    },
+    RemoteGateway {
+        root: PathBuf,
+        node: String,
+    },
     Serve {
         root: Option<PathBuf>,
     },
@@ -219,6 +228,8 @@ impl Command {
     /// Short name used in "not implemented" messages while commands are stubs.
     pub fn label(&self) -> &'static str {
         match self {
+            Command::RemoteWorker { .. } => "remote-worker",
+            Command::RemoteGateway { .. } => "remote-gateway",
             Command::Serve { .. } => "serve",
             Command::Connect { .. } => "connect",
             Command::Status { .. } => "status",
@@ -282,6 +293,8 @@ tango-swarm-runtime - local Tango Swarm runtime
 
 USAGE:
     tango-swarm-runtime serve    [--root <dir>]
+    tango-swarm-runtime remote-gateway --root <dir> --node <identity>
+    tango-swarm-runtime remote-worker --host <alias> --config <path> [--once]
     tango-swarm-runtime connect  [--root <dir>]
     tango-swarm-runtime status   [--root <dir>] [--json]
     tango-swarm-runtime stop     [--root <dir>] [--grace-ms N]
@@ -584,6 +597,57 @@ pub fn parse(args: &[String]) -> ParseOutcome {
         return ParseOutcome::Help;
     };
     match cmd.as_str() {
+        "remote-worker" => {
+            let mut host = None;
+            let mut config = None;
+            let mut once = false;
+            let mut args = args[1..].iter();
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--host" if host.is_none() => host = args.next().cloned(),
+                    "--config" if config.is_none() => config = args.next().map(PathBuf::from),
+                    "--once" if !once => once = true,
+                    _ => {
+                        return ParseOutcome::UsageError(
+                            "remote-worker requires --host <alias> --config <path> [--once]".into(),
+                        )
+                    }
+                }
+            }
+            match (host, config) {
+                (Some(host), Some(config)) if !host.trim().is_empty() => {
+                    ParseOutcome::Run(Command::RemoteWorker { host, config, once })
+                }
+                _ => ParseOutcome::UsageError(
+                    "remote-worker requires --host <alias> --config <path> [--once]".into(),
+                ),
+            }
+        }
+        "remote-gateway" => {
+            let mut root = None;
+            let mut node = None;
+            let mut args = args[1..].iter();
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--root" if root.is_none() => root = args.next().map(PathBuf::from),
+                    "--node" if node.is_none() => node = args.next().cloned(),
+                    _ => {
+                        return ParseOutcome::UsageError(
+                            "remote-gateway requires only --root <dir> and --node <identity>"
+                                .into(),
+                        )
+                    }
+                }
+            }
+            match (root, node) {
+                (Some(root), Some(node)) if !node.trim().is_empty() => {
+                    ParseOutcome::Run(Command::RemoteGateway { root, node })
+                }
+                _ => ParseOutcome::UsageError(
+                    "remote-gateway requires --root <dir> --node <identity>".into(),
+                ),
+            }
+        }
         "help" => ParseOutcome::Help,
         "serve" => match parse_simple(&args[1..], &[]) {
             Ok(o) => ParseOutcome::Run(Command::Serve { root: o.root }),
@@ -1216,6 +1280,60 @@ mod tests {
         match parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
             ParseOutcome::UsageError(e) => e,
             other => panic!("expected UsageError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_worker_requires_host_and_config_only() {
+        assert_eq!(
+            parse_ok(&[
+                "remote-worker",
+                "--host",
+                "runtime",
+                "--config",
+                "worker.json",
+                "--once"
+            ])
+            .label(),
+            "remote-worker"
+        );
+        for bad in [
+            vec!["remote-worker"],
+            vec!["remote-worker", "--host", "runtime"],
+            vec![
+                "remote-worker",
+                "--host",
+                "runtime",
+                "--config",
+                "worker.json",
+                "--root",
+                "db",
+            ],
+        ] {
+            assert!(!parse_err(&bad).is_empty());
+        }
+    }
+
+    #[test]
+    fn gateway_requires_a_pinned_node_and_explicit_root() {
+        assert_eq!(
+            parse_ok(&["remote-gateway", "--root", "/srv/swarm", "--node", "alpha"]).label(),
+            "remote-gateway"
+        );
+        for bad in [
+            vec!["remote-gateway"],
+            vec!["remote-gateway", "--node", "alpha"],
+            vec![
+                "remote-gateway",
+                "--root",
+                "/srv/swarm",
+                "--node",
+                "alpha",
+                "--command",
+                "other",
+            ],
+        ] {
+            assert!(!parse_err(&bad).is_empty());
         }
     }
 

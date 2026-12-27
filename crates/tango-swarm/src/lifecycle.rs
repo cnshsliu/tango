@@ -1060,8 +1060,18 @@ fn run_server(
                 json!({ "count": recovered.len() }),
             );
         }
-        let invalidated = crate::collab::begin_runtime_lease_epoch(&mut store, now_ms())
+        let epoch_now = now_ms();
+        let invalidated = crate::collab::begin_runtime_lease_epoch(&mut store, epoch_now)
             .map_err(|e| ServerError::Store(format!("lease epoch bump failed: {e}")))?;
+        // Before accepting any new IPC, retire all pre-restart gateway capabilities.
+        store
+            .write_tx_with_events(Actor::runtime(), epoch_now, |tx| {
+                let mut events = Vec::new();
+                let count = crate::remote::invalidate_gateway_sessions(tx, epoch_now, &mut events)
+                    .map_err(|error| crate::store::StoreError::Invalid(error.message))?;
+                Ok((count, events))
+            })
+            .map_err(|e| ServerError::Store(format!("remote session invalidation failed: {e}")))?;
         if invalidated > 0 {
             log.info(
                 "runtime.leases_invalidated_on_restart",

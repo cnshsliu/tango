@@ -22,6 +22,7 @@ pub mod objects;
 pub mod paths;
 pub mod profiles;
 pub mod protocol;
+pub mod remote;
 mod reports;
 pub mod restore;
 pub mod retrospective;

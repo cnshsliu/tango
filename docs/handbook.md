@@ -815,6 +815,13 @@ Use [evidence memory](swarm-memory.md) to record hypotheses, verify them against
 promote confirmed findings. [Team learning](swarm-team-learning.md) uses comparable runs to
 suggest changes for future work. For disagreements between delegated teams, open a
 [dispute](swarm-arbitration.md) at their common parent and review the redacted evidence.
+For a non-code DAG the Runtime verifies each predecessor report's current-attempt CAS digest before
+staging a private copy at `dependencies/report-<taskId>.md`; the worker treats it as untrusted data
+and must create `report.md` rather than relying on stdout. A remote worker uses
+`tango-swarm-runtime remote-worker --host <alias> --config <file> [--once]` over the pinned OpenSSH
+forced command `tango-swarm-runtime remote-gateway --root <dir> --node <identity>`.
+See [remote worker](swarm-remote-worker.md), [transport](swarm-remote-transport.md) and the
+[organization design](swarm-organization.md). The Runtime remains the only SQLite writer.
 The foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
 event log, object store, IPC and protocol described in `docs/reference.md` ("Swarm Runtime").
 

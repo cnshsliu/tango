@@ -139,36 +139,16 @@ Zero exit code **and** a valid artifact are both required. If the command prints
 instead, that output is discarded — that is the intended contract, matching the local
 worker prompt ("console output is not a report").
 
-## Wiring (coordinator side, done by the operator)
-
-`crates/tango-swarm/src/cli.rs` already parses `remote-worker`:
+## Worker CLI
 
 ```text
 tango-swarm-runtime remote-worker --host <ssh-alias> --config <worker.json> [--once]
 ```
 
-The two lines it needs in `crates/tango-swarm/src/main.rs` (beside `mod remote_transport;`)
-are these — both are already present in the tree as of this writing, so wiring a fresh
-checkout means adding exactly them and nothing else:
-
-```rust
-mod remote_worker;
-
-// in run_command(command), beside the Command::RemoteGateway arm:
-Command::RemoteWorker { host, config, once } => {
-    if let Err(error) = remote_worker::run(&host, &config, once) {
-        eprintln!("tango-swarm-runtime: {error}");
-        return EXIT_ERROR;
-    }
-    EXIT_OK
-}
-```
-
-`run` returns `Ok(())` only when the loop was stopped cleanly (or, with `--once`, when a
-session completed and the task was not reported as failed); `Err` carries the reason and
-maps to `EXIT_ERROR`. Nothing else in the crate needs to change: `remote_worker` depends
-on `remote_transport::Channel`, `task_workspace`, `worker_guard::ManagedChild`,
-`agent_relay::sanitize_agent_environment` and `tango_swarm::sandbox` only.
+Without `--once` the process reconnects after each session. With it, an idle session
+also exits successfully. Check the task and its deliverable digest on the coordinator;
+a zero exit alone does not prove the worker received a task. The command is built into
+the runtime binary; no source edits or local Runtime service are required on the worker.
 
 ## Worker config reference
 
@@ -257,17 +237,20 @@ non-zero-exit / fenced / dead-channel / timed-out / drained sessions; process-gr
 termination of a sleeping child *and* its grandchild; the command time cap; and a
 confinement check that an escape attempt writes nothing outside the attempt directory.
 
-Two tests that must spawn a confined child print a `SKIPPING` line and return early when no
-OS sandbox is available on the test host — check for that line rather than trusting a green
-run. Beyond the unit tests, the end-to-end check is:
+Sandbox-dependent tests print `SKIPPING` and return early when no OS sandbox is
+available. Run with `-- --show-output` and check for that line. The
+[SSH acceptance run](swarm-ssh-e2e.md) exercises a real worker against a Linux
+coordinator. On the coordinator, use local operator RPCs, not worker JSONL, e.g.:
 
 ```sh
-# coordinator
-tango-swarm-runtime node.admit --identity swarm-node-1 --require-confined …   # see remote docs
-# worker
-tango-swarm-runtime remote-worker --host swarm-node-1 --config ~/worker.json --once
-tango-swarm-runtime status --json    # node online, sandboxEnforced true, maxConcurrency 1
+printf '%s\n' '{"identity":"node-1","capabilities":["research"],"cpuCores":1,"maxConcurrency":1,"maxReservedCny":6,"maxLeaseCny":2,"requireConfined":true}' | tango-swarm-runtime rpc node.admit --file - --root "$ROOT"
+printf '%s\n' '{"nodeId":"node-1"}' | tango-swarm-runtime rpc node.capacity --file - --root "$ROOT"
 ```
+
+Query capacity after the first connection. Bind an implementer using `member.add`
+with `nodeId: "node-1"` and matching capabilities. Reservations hold CNY headroom
+until lease release; they are not invoices. The node spend projection counts explicit
+CNY entries in the Runtime usage ledger and refuses claims on ledger read errors.
 
 ## Known limits
 

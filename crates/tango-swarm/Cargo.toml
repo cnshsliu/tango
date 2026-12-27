@@ -216,6 +216,14 @@ path = "tests/support/general_work.rs"
 name = "memory_e2e"
 path = "tests/support/memory_e2e.rs"
 
+[[test]]
+name = "remote"
+path = "tests/support/remote.rs"
+
+[[test]]
+name = "remote_gateway"
+path = "tests/support/remote_gateway.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

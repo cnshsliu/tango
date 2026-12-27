@@ -93,6 +93,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "016_memory",
         sql: include_str!("../../migrations/016_memory.sql"),
     },
+    Migration {
+        version: 17,
+        name: "017_remote",
+        sql: include_str!("../../migrations/017_remote.sql"),
+    },
 ];
 
 pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;

@@ -1419,6 +1419,8 @@ fallback) on macOS/Linux and a named pipe `\\.\pipe\tango-swarm-<hash16>` on Win
 
 ```text
 tango-swarm-runtime serve [--root <dir>]
+tango-swarm-runtime remote-gateway --root <dir> --node <identity>
+tango-swarm-runtime remote-worker --host <alias> --config <path> [--once]
 tango-swarm-runtime connect [--root <dir>]
 tango-swarm-runtime status [--root <dir>] [--json]
 tango-swarm-runtime stop [--root <dir>] [--grace-ms N]
@@ -1509,6 +1511,27 @@ global. Each subscription has a bounded queue (default 2048 frames / 4 MiB); a c
 behind receives `stream_closed {reason:"lag"}` with `lastDeliveredSeq` and can resume from that
 cursor with `afterSeq`. Shutdown pushes `stream_closed {reason:"shutdown"}`. While draining only
 mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final responses still work.
+
+### General-work handoff and remote nodes
+
+For general work `worker.assignment` returns `assignment.dependencyReports[]` with the producer
+`taskId`, `attempt`, `deliverableId`, `digest`, `sizeBytes`, `verified` and refusal `reason`.
+A missing or unverifiable prerequisite blocks execution. Workers stage private copies under
+`dependencies/report-<taskId>.md` and must produce `report.md`. The Runtime computes the digest
+from `reportText` and binds the CAS object to the current fenced attempt.
+
+Local operator methods: `node.admit`, `node.admissionRevoke`, `node.admissionList`, `node.list`,
+`node.get`, `node.capacity`, `node.assignments`, `node.drain`, `node.suspend`, `node.resume`,
+`node.revoke`, `node.unregister`, `node.disconnect`. Coordinator adapter methods `node.register`,
+`node.report`, `node.heartbeat`, `node.claim`, `node.renew`, `node.release` require gateway evidence.
+These are not worker methods. Use `remote-gateway` as a restricted OpenSSH forced command,
+never as a public RPC listener. `remote-worker` uses the operator's configured alias and local
+command, reconnecting unless `--once` is set. Its wire methods are `remote.connect` (protocolVersion 1),
+`remote.claim`, `remote.heartbeat`, `remote.finish`, `remote.fail`, `remote.disconnect`.
+The gateway pins identity and session. Claims reserve CNY and capacity and carry verified input
+bytes. Finishing requires `leaseId`, `fencingToken` and `reportText`, not a path or digest.
+See [worker configuration](swarm-remote-worker.md), [transport](swarm-remote-transport.md)
+and [organization design](swarm-organization.md). Organization roles are design only.
 
 ### Phase 1 M1–M3 domain protocol and CLI
 

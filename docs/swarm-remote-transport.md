@@ -168,10 +168,11 @@ It must not be able to:
 - forward ports;
 - impersonate another node id.
 
-The least-effort boundary is to make the runtime root owned by
-`tango-swarm-node` and restrict it to mode `0700`. If the root must be shared
-with a human operator, use OS ACLs and keep `auth.token` restricted to the
-gateway account.
+The local gateway is a trusted process. Running it as the Runtime owner does
+not enforce filesystem separation from SQLite. For that separation, provision
+a distinct account with access to the endpoint and token but not the database.
+Never copy the Runtime token to a worker. The forced command restricts the SSH
+peer; it does not confine a compromised local gateway.
 
 ### 2. Per-node SSH key and forced command
 

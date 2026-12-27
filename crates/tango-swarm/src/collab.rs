@@ -741,7 +741,7 @@ pub fn query(
         "audit.query" => audit_query(conn, params),
         "audit.export" => audit_export(conn, params),
         "deliverable.list" => list_deliverables(conn, params),
-        "worker.assignment" => worker_assignment(conn, params),
+        "worker.assignment" => worker_assignment(conn, root, params),
         "worker.reviewAssignment" => worker_review_assignment(conn, params),
         "worker.list" => list_workers(conn, params),
         "sandbox.status" => Ok(crate::sandbox::status_json()),
@@ -1651,11 +1651,24 @@ fn add_member(
         ],
     )
     .map_err(tx_err)?;
+    let node_id = opt_str(object, "nodeId");
+    if let Some(node) = node_id {
+        if kind == "attached" {
+            return Err(invalid("attached sessions cannot bind a remote worker"));
+        }
+        let bound = tx.execute(
+            "UPDATE swarm_members SET node_id=?1 WHERE id=?2 AND EXISTS
+             (SELECT 1 FROM remote_nodes WHERE node_id=?1 AND status NOT IN ('revoked','suspended'))",
+            params![node,id],
+        ).map_err(tx_err)?;
+        if bound != 1 { return Err(conflict("remote node not registered or unavailable")); }
+    }
     let mut events = vec![NewEvent::new(
         "member.added",
         json!({
             "swarmId": swarm_id,
             "memberId": id,
+            "nodeId": node_id,
             "role": role,
             "name": name,
             "kind": kind,
@@ -3279,7 +3292,7 @@ fn schedule_swarm_impl(
             let mut stmt = tx
                 .prepare(
                     "SELECT id,capabilities_json,role,budget_cny,spent_cny,model,allowed_dirs_json,allowed_tools_json FROM swarm_members \
-                     WHERE swarm_id=?1 AND status='idle' ORDER BY created_at_ms ASC, id ASC",
+                     WHERE swarm_id=?1 AND status='idle' AND node_id IS NULL ORDER BY created_at_ms ASC, id ASC",
                 )
                 .map_err(internal)?;
             let rows = stmt
@@ -8396,11 +8409,15 @@ fn create_proposal(
     } else {
         opt_i64(object, "priority", 0)?
     };
+    // Workspace feature unification can enable serde_json/preserve_order.
+    // Object insertion order, including nested fields, is not proposal identity.
+    let mut canonical = payload.clone();
+    canonical.sort_all_objects();
     let digest_input = format!(
         "{kind}|{}|{}|{}",
         task_id.as_deref().unwrap_or(""),
         related.join(","),
-        serde_json::to_string(&payload).unwrap_or_default()
+        canonical
     );
     let digest = crate::objects::sha256_hex(digest_input.as_bytes());
     let idempotency = opt_str(object, "idempotencyKey");
@@ -12662,7 +12679,11 @@ fn list_workers(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "swarmId": swarm_id, "workers": rows }))
 }
 
-fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+fn worker_assignment(
+    conn: &Connection,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
     let member_id = req_str(object, "memberId")?;
@@ -12693,7 +12714,177 @@ fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcErro
         )
         .optional()
         .map_err(internal)?;
-    Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": row }))
+    let mut assignment = match row {
+        Some(value) => value,
+        None => {
+            return Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": Value::Null }))
+        }
+    };
+    // Non-code DAGs hand work forward through published reports. A general-work
+    // task receives the verified report of every general-work dependency it sits
+    // behind so the worker can read it from its own attempt workspace.
+    if assignment["workspaceKind"] == "general" {
+        let task_id = assignment["taskId"].as_str().unwrap_or_default().to_string();
+        let reports = dependency_report_handoffs(conn, root, &task_id)?;
+        assignment["dependencyReports"] = Value::Array(reports);
+    }
+    Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": assignment }))
+}
+
+/// Resolves the verified current-attempt report of each general-work dependency of
+/// `task_id`.
+///
+/// Every identity comes from trusted Runtime tables, never from anything a worker
+/// can write: `task_dependencies` for the edge, `deliverables` plus attempt-bound
+/// `object_refs` (`role = 'report:<attempt>'`) for the published version, `objects`
+/// for the registered size, and the content-addressed file for the bytes (re-hashed
+/// here, so a missing or edited object is reported unverified rather than handed
+/// over). Missing bindings are reported as `verified: false` with a reason instead
+/// of failing the query; the worker driver refuses to spawn against them.
+fn dependency_report_handoffs(
+    conn: &Connection,
+    root: &crate::paths::SwarmRoot,
+    task_id: &str,
+) -> Result<Vec<Value>, RpcError> {
+    const MAX_HANDOFF: i64 = 16;
+    // Mirrors the Runtime's 256 KiB reportText bound (`reports.rs`, and
+    // `task_workspace::MAX_REPORT_BYTES` in the worker binary).
+    const MAX_REPORT_BYTES: i64 = 256 * 1024;
+    if task_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let edges = list_rows(
+        conn,
+        "SELECT dep.id,dep.title,dep.status,dep.attempt FROM task_dependencies d \
+         JOIN tasks dep ON dep.id=d.depends_on_task_id \
+         WHERE d.task_id=?1 AND dep.workspace_kind='general' \
+         ORDER BY d.depends_on_task_id LIMIT ?2",
+        &[&task_id, &(MAX_HANDOFF + 1)],
+        |r| {
+            Ok(json!({
+                "taskId": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "attempt": r.get::<_, i64>(3)?,
+            }))
+        },
+    )?;
+    let store = crate::objects::ObjectStore::new(root);
+    let mut reports = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let dep_id = edge["taskId"].as_str().unwrap_or_default().to_string();
+        if reports.len() as i64 >= MAX_HANDOFF {
+            reports.push(json!({
+                "taskId": dep_id,
+                "title": edge["title"].clone(),
+                "attempt": edge["attempt"].clone(),
+                "deliverableId": Value::Null,
+                "digest": Value::Null,
+                "sizeBytes": Value::Null,
+                "verified": false,
+                "reason": format!("task has more than {MAX_HANDOFF} report dependencies"),
+            }));
+            continue;
+        }
+        let attempt = edge["attempt"].as_i64().unwrap_or(0);
+        let unresolved = |reason: String| {
+            json!({
+                "taskId": dep_id,
+                "title": edge["title"].clone(),
+                "attempt": attempt,
+                "deliverableId": Value::Null,
+                "digest": Value::Null,
+                "sizeBytes": Value::Null,
+                "verified": false,
+                "reason": reason,
+            })
+        };
+        if edge["status"] != "completed" {
+            reports.push(unresolved(format!(
+                "dependency is {}, not completed",
+                edge["status"].as_str().unwrap_or("unknown")
+            )));
+            continue;
+        }
+        let published: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT dl.id,dl.digest,o.size FROM deliverables dl \
+                 JOIN objects o ON o.digest=dl.digest \
+                 WHERE dl.task_id=?1 AND dl.kind='report' AND dl.digest IS NOT NULL \
+                   AND dl.ref_uri=('cas:sha256:'||dl.digest) \
+                   AND EXISTS(SELECT 1 FROM object_refs r WHERE r.owner_kind='deliverable' \
+                     AND r.owner_id=dl.id AND r.digest=dl.digest AND r.role=('report:'||?2)) \
+                 ORDER BY dl.created_at_ms DESC,dl.rowid DESC LIMIT 1",
+                params![dep_id, attempt],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((deliverable_id, digest, registered_size)) = published else {
+            reports.push(unresolved(format!(
+                "no CAS report deliverable is bound to attempt {attempt}"
+            )));
+            continue;
+        };
+        if !(1..=MAX_REPORT_BYTES).contains(&registered_size)
+            || !crate::objects::is_valid_digest(&digest)
+        {
+            reports.push(json!({
+                "taskId": dep_id,
+                "title": edge["title"].clone(),
+                "attempt": attempt,
+                "deliverableId": deliverable_id,
+                "digest": digest,
+                "sizeBytes": registered_size,
+                "verified": false,
+                "reason": "registered report object is empty or above the report size limit",
+            }));
+            continue;
+        }
+        match store.read_verified(&digest) {
+            Ok(bytes) if bytes.len() as i64 == registered_size => {
+                reports.push(json!({
+                    "taskId": dep_id,
+                    "title": edge["title"].clone(),
+                    "attempt": attempt,
+                    "deliverableId": deliverable_id,
+                    "digest": digest,
+                    "sizeBytes": bytes.len(),
+                    "verified": true,
+                    "reason": Value::Null,
+                }));
+            }
+            Ok(bytes) => {
+                reports.push(json!({
+                    "taskId": dep_id,
+                    "title": edge["title"].clone(),
+                    "attempt": attempt,
+                    "deliverableId": deliverable_id,
+                    "digest": digest,
+                    "sizeBytes": registered_size,
+                    "verified": false,
+                    "reason": format!(
+                        "stored object is {} bytes but {} bytes are registered",
+                        bytes.len(),
+                        registered_size
+                    ),
+                }));
+            }
+            Err(error) => {
+                reports.push(json!({
+                    "taskId": dep_id,
+                    "title": edge["title"].clone(),
+                    "attempt": attempt,
+                    "deliverableId": deliverable_id,
+                    "digest": digest,
+                    "sizeBytes": registered_size,
+                    "verified": false,
+                    "reason": format!("content-addressed object failed verification: {error}"),
+                }));
+            }
+        }
+    }
+    Ok(reports)
 }
 
 fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {

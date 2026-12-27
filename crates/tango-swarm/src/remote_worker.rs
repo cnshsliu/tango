@@ -674,6 +674,7 @@ fn connect_params(cfg: &WorkerConfig, status: &SandboxStatus) -> Value {
         "cpuCores": 1,
         "maxConcurrency": 1,
         "protocolVersion": 1,
+        "runtimeVersion": env!("CARGO_PKG_VERSION"),
     })
 }
 
@@ -1213,7 +1214,29 @@ fn build_command(
         &prepared.workspace,
         &prepared.workspace,
     );
+    // Integration scenarios execute the packaged runtime (CARGO_BIN_EXE), but
+    // unit-test harnesses are not the `__sandbox_exec` dispatcher. Pass the
+    // original command arguments via a JSON environment variable so the
+    // test-only shim can reconstruct and run them in an AppContainer.
+    #[cfg(all(test, windows))]
+    let launcher_args = {
+        let mut argv = command.get_args();
+        assert_eq!(argv.next(), Some(std::ffi::OsStr::new("__sandbox_exec")));
+        let args: Vec<_> = argv.map(|s| s.to_str().unwrap()).collect();
+        let encoded = serde_json::to_string(&args).unwrap();
+        let mut shim = Command::new(command.get_program());
+        shim.args(["--exact", "remote_worker::tests::appcontainer_launcher"]);
+        for (k, v) in command.get_envs() {
+            if let Some(v) = v {
+                shim.env(k, v);
+            }
+        }
+        command = shim;
+        encoded
+    };
     sanitize_agent_environment(&mut command, &prepared.home);
+    #[cfg(all(test, windows))]
+    command.env("SWARM_TEST_LAUNCHER_ARGS", launcher_args);
     // The relay path points a Tango agent at its private home; a plain worker
     // command gets no Tango identity variable at all, so nothing downstream can
     // mistake this child for a runtime-backed agent.
@@ -1573,6 +1596,7 @@ fn sleep_interruptible(total: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::collections::VecDeque;
     use std::io::Read;
 
@@ -1581,6 +1605,8 @@ mod tests {
     struct MockRpc {
         calls: Vec<(String, Value)>,
         answers: VecDeque<Result<Value, String>>,
+        #[cfg(windows)]
+        heartbeat_signal: Option<PathBuf>,
     }
 
     impl MockRpc {
@@ -1588,6 +1614,8 @@ mod tests {
             Self {
                 calls: Vec::new(),
                 answers: answers.into(),
+                #[cfg(windows)]
+                heartbeat_signal: None,
             }
         }
 
@@ -1609,6 +1637,16 @@ mod tests {
     impl Rpc for MockRpc {
         fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
             self.calls.push((method.to_string(), params));
+            #[cfg(windows)]
+            if method == "remote.heartbeat" {
+                if let Some(path) = &self.heartbeat_signal {
+                    if path.ends_with("running.lock") {
+                        assert_eq!(exclusive_open(path).unwrap_err().raw_os_error(), Some(32));
+                    } else {
+                        std::fs::write(path, b"heartbeat").unwrap();
+                    }
+                }
+            }
             if let Some(answer) = self.answers.pop_front() {
                 return answer;
             }
@@ -1638,6 +1676,37 @@ mod tests {
         path
     }
 
+    #[cfg(all(test, windows))]
+    #[test]
+    fn appcontainer_launcher() {
+        let Ok(raw) = std::env::var("SWARM_TEST_LAUNCHER_ARGS") else {
+            return;
+        };
+        let args: Vec<String> = serde_json::from_str(&raw).unwrap();
+        std::env::remove_var("SWARM_TEST_LAUNCHER_ARGS");
+        std::process::exit(tango_swarm::sandbox_win::run(&args));
+    }
+
+    #[cfg(windows)]
+    fn exclusive_open(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+    }
+
+    #[cfg(windows)]
+    fn verify_child_released(scratch: &Path) {
+        exclusive_open(&scratch.join("workspaces/swarm-1/task-1/1/running.lock")).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn windows_loop_body() -> &'static str {
+        // The nested shell owns the redirection for the lifetime of the loop.
+        r#"cmd /d /c ">running.lock (for /L %i in (1,1,1000000) do @if exist stop.flag exit /b 1)""#
+    }
+
     fn write(path: &Path, text: &str) {
         std::fs::write(path, text).unwrap();
     }
@@ -1650,6 +1719,19 @@ mod tests {
     fn config_for(command: &str, label: &str) -> WorkerConfig {
         let scratch = scratch_dir(label);
         let mut cfg = WorkerConfig::default();
+        #[cfg(windows)]
+        let command = match label {
+            "finish" => {
+                r#"type dependencies\report-task-a.md >partial.txt && echo stdout must never leave this box && (echo # report&echo review-marker)>report.md"#
+            }
+            "nonzero" => "echo private failure detail >&2 & exit /b 3",
+            "fence" | "deadchannel" | "timeout" => windows_loop_body(),
+            "drain" => "echo slow>report.md & for /L %i in (1,1,1000000) do @if exist drained.flag exit /b 0",
+            // /U emits UTF-16LE, including embedded NUL bytes for ASCII.
+            "nul" => "cmd /d /u /c echo ABC>report.md",
+            "confine" => r#"echo escaped>..\..\outside.txt & echo confined>report.md & exit /b 0"#,
+            _ => command,
+        };
         cfg.command = command.to_string();
         cfg.scratch = scratch.display().to_string();
         cfg.validate().expect("test config must validate")
@@ -1883,6 +1965,7 @@ mod tests {
                 "maxConcurrency",
                 "os",
                 "protocolVersion",
+                "runtimeVersion",
                 "sandboxEnforced"
             ]
         );
@@ -2652,7 +2735,12 @@ mod tests {
         assert_eq!(finish["sessionId"], json!("sess-1"));
         assert_eq!(finish["leaseId"], json!("lease-1"));
         assert_eq!(finish["fencingToken"], json!(7));
-        assert_eq!(finish["reportText"], json!("# report\nreview-marker\n"));
+        let expected = if cfg!(windows) {
+            "# report\r\nreview-marker\r\n"
+        } else {
+            "# report\nreview-marker\n"
+        };
+        assert_eq!(finish["reportText"], json!(expected));
         assert_eq!(finish.as_object().unwrap().len(), 4);
         // Only the artifact left the machine: not stdout, not the input copies,
         // not even the file name the command used for its scratch.
@@ -2730,9 +2818,18 @@ mod tests {
             Ok(json!({ "directives": { "stopWorkers": true } })),
             Ok(json!({ "ok": true })),
         ]);
+        // Wire heartbeat_signal to verify running.lock is held during execution
+        // and released after termination.
+        #[cfg(windows)]
+        {
+            let lock_path = scratch.join("workspaces/swarm-1/task-1/1/running.lock");
+            rpc.heartbeat_signal = Some(lock_path);
+        }
         let started = Instant::now();
         let outcome = drive(&mut rpc, &cfg, &sandbox::status()).unwrap();
         let elapsed = started.elapsed();
+        #[cfg(windows)]
+        verify_child_released(&scratch);
         assert!(
             matches!(&outcome, SessionOutcome::Failed(reason) if reason.contains("fenced")),
             "{outcome:?}"
@@ -2857,6 +2954,10 @@ mod tests {
             Ok(json!({ "directives": { "drain": true } })),
             Ok(json!({ "ok": true })),
         ]);
+        #[cfg(windows)]
+        {
+            rpc.heartbeat_signal = Some(scratch.join("workspaces/swarm-1/task-1/1/drained.flag"));
+        }
         let outcome = drive(&mut rpc, &cfg, &sandbox::status()).unwrap();
         assert_eq!(outcome, SessionOutcome::Drained, "{outcome:?}");
         assert_eq!(
@@ -2913,15 +3014,28 @@ mod tests {
 
     #[test]
     fn supervised_child_is_killed_as_a_group_and_reaped() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", "sleep 60"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        // Use cmd builtins on Windows, not the optional PowerShell CLR. The supervisor
+        // still proves it terminated the entire child tree.
+        #[cfg(windows)]
+        let command = {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/d", "/c", "for /L %i in (1,1,100000000) do @rem busy"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 60"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd
+        };
         let Ok(mut child) = ManagedChild::spawn(command) else {
-            eprintln!("remote_worker: cannot spawn /bin/sh; skipping");
-            return;
+            panic!("ManagedChild::spawn failed");
         };
         let pid = child.pid();
         child.termination_handle().terminate(TERMINATE_GRACE);
