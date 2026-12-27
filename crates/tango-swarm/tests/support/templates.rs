@@ -28,6 +28,7 @@ fn software_template_catalog_selects_roles_plan_and_respects_overrides() {
     assert_eq!(software["version"], 1);
     assert_eq!(software["source"], "builtin");
     assert_eq!(software["autoPlan"], true);
+    assert_eq!(software["planStrategy"], "software");
     assert_eq!(software["maxConcurrency"], 3);
     assert_eq!(software["roles"].as_array().unwrap().len(), 3);
 
@@ -394,11 +395,27 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
     let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
     let c = Client::connect_local(&root).unwrap();
     let listed = c.request("template.list", json!({})).unwrap();
-    assert!(listed["templates"]
+    let research = listed["templates"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|t| t["id"] == "research-analysis"));
+        .find(|t| t["id"] == "research-analysis")
+        .expect("research-analysis template");
+    assert_eq!(research["autoPlan"], true);
+    assert_eq!(research["planStrategy"], "research");
+    let roles = research["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 3);
+    let role_caps = |role: &str| {
+        roles
+            .iter()
+            .find(|r| r["role"] == role)
+            .unwrap_or_else(|| panic!("missing role {role}: {roles:?}"))["capabilities"]
+            .clone()
+    };
+    assert_eq!(role_caps("researcher"), json!(["research"]));
+    assert_eq!(role_caps("analyst"), json!(["analysis"]));
+    assert_eq!(role_caps("reviewer"), json!(["review"]));
+
     let created = c
         .request(
             "swarm.create",
@@ -410,11 +427,67 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
         )
         .unwrap();
     assert_eq!(created["template"]["id"], "research-analysis", "{created}");
+    assert_eq!(created["template"]["roles"].as_array().unwrap().len(), 3);
+    assert_eq!(created["integrationBranch"], Value::Null, "{created}");
+    let swarm_id = created["swarmId"].as_str().unwrap();
+    let planned = created["tasks"].as_array().unwrap();
+    assert_eq!(planned.len(), 4, "{planned:?}");
+    let refs: Vec<&str> = planned
+        .iter()
+        .map(|task| task["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, vec!["research", "analyze", "review", "verify"]);
+    let task_id = |index: usize| planned[index]["taskId"].as_str().unwrap().to_string();
+    assert_eq!(planned[0]["dependsOn"], json!([]));
+    assert_eq!(planned[1]["dependsOn"], json!([task_id(0)]));
+    assert_eq!(planned[2]["dependsOn"], json!([task_id(1)]));
+    assert_eq!(planned[3]["dependsOn"], json!([task_id(2)]));
+    let stored = c.request("task.list", json!({ "swarmId": swarm_id })).unwrap();
+    let stored_tasks = stored["tasks"].as_array().unwrap();
+    assert_eq!(stored_tasks.len(), 4);
+    let mut caps_seen = std::collections::BTreeSet::new();
+    for task in stored_tasks {
+        for cap in task["requiredCapabilities"].as_array().unwrap() {
+            let cap = cap.as_str().unwrap().to_string();
+            assert!(
+                matches!(cap.as_str(), "research" | "analysis" | "review"),
+                "unexpected research capability {cap}"
+            );
+            caps_seen.insert(cap);
+        }
+        assert_eq!(task["branch"], Value::Null);
+        assert_eq!(task["worktreePath"], Value::Null);
+    }
+    assert_eq!(
+        caps_seen.into_iter().collect::<Vec<_>>(),
+        vec!["analysis", "research", "review"]
+    );
+    let detail = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(detail["swarm"]["integrationBranch"], Value::Null);
+    let members = detail["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3);
+    assert!(members.iter().any(|m| m["role"] == "reviewer" && m["capabilities"] == json!(["review"])));
+    let worktrees = c.request("worktree.list", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(worktrees["worktrees"], json!([]));
+    let integration = c.request("integration.list", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(integration["queue"], json!([]));
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    let events = audit["events"].as_array().unwrap();
+    for kind in ["worktree.created", "integration.queued", "integration.merged"] {
+        assert!(
+            !events.iter().any(|event| event["kind"] == kind),
+            "unexpected {kind}: {events:?}"
+        );
+    }
+
     let exported = c
         .request("template.export", json!({"templateId": "research-analysis"}))
         .unwrap();
     assert_eq!(exported["metadataOnly"], true);
     assert_eq!(exported["template"]["id"], "research-analysis");
+    assert_eq!(exported["template"]["planStrategy"], "research");
     let mut imported = exported["template"].clone();
     imported["id"] = json!("custom-research");
     imported["version"] = json!(1);
@@ -423,12 +496,20 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
         .unwrap();
     assert_eq!(result["imported"], true);
     assert_eq!(result["template"]["source"], "user");
+    assert_eq!(result["template"]["planStrategy"], "research");
     // Permission expansion fields are rejected by the same validation.
     let mut bad = exported["template"].clone();
     bad["id"] = json!("evil");
     bad["allowedDirs"] = json!(["/"]);
     let err = c
         .request("template.import", json!({"template": bad}))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let mut bad_strategy = exported["template"].clone();
+    bad_strategy["id"] = json!("evil-strategy");
+    bad_strategy["planStrategy"] = json!("unbounded");
+    let err = c
+        .request("template.import", json!({"template": bad_strategy}))
         .unwrap_err();
     assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
     c.request("runtime.shutdown", json!({"graceMs": 500}))

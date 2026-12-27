@@ -1,6 +1,6 @@
 mod common;
 use common::TestRoot;
-use serde_json::json;
+use serde_json::{json, Value};
 use tango_swarm::client::Client;
 use tango_swarm::config::SwarmConfig;
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
@@ -151,6 +151,304 @@ fn create_with_auto_plan_builds_dependency_aware_software_dag() {
         .unwrap_err();
     assert_eq!(duplicate.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
     let _ = tests_id;
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+fn normalized_preview_plan(preview: &Value) -> Vec<Value> {
+    preview["planPreview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| {
+            json!({
+                "ref": task["ref"],
+                "title": task["title"],
+                "description": task["description"],
+                "risk": task["risk"],
+                "priority": task["priority"],
+                "requiredCapabilities": task["requiredCapabilities"],
+                "acceptance": task["acceptance"],
+                "dependsOn": task["dependsOn"],
+                "maxAttempts": task["maxAttempts"],
+            })
+        })
+        .collect()
+}
+
+fn normalized_stored_plan(c: &Client, response: &Value) -> Vec<Value> {
+    let rows = response["tasks"].as_array().unwrap();
+    let id_to_ref: std::collections::HashMap<String, String> = rows
+        .iter()
+        .map(|row| {
+            (
+                row["taskId"].as_str().unwrap().to_string(),
+                row["ref"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    rows.iter()
+        .map(|row| {
+            let detail = c
+                .request("task.get", json!({ "taskId": row["taskId"] }))
+                .unwrap();
+            let task = &detail["task"];
+            let depends_on: Vec<String> = detail["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|dep| {
+                    id_to_ref
+                        .get(dep.as_str().unwrap())
+                        .cloned()
+                        .unwrap_or_else(|| dep.as_str().unwrap().to_string())
+                })
+                .collect();
+            json!({
+                "ref": row["ref"],
+                "title": task["title"],
+                "description": task["description"],
+                "risk": task["risk"],
+                "priority": task["priority"],
+                "requiredCapabilities": task["requiredCapabilities"],
+                "acceptance": task["acceptance"],
+                "dependsOn": depends_on,
+                "maxAttempts": task["maxAttempts"],
+            })
+        })
+        .collect()
+}
+
+fn assert_research_dag(plan: &[Value]) {
+    let refs: Vec<&str> = plan
+        .iter()
+        .map(|task| task["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, vec!["research", "analyze", "review", "verify"]);
+    let caps: Vec<Vec<&str>> = plan
+        .iter()
+        .map(|task| {
+            task["requiredCapabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cap| cap.as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        caps,
+        vec![
+            vec!["research"],
+            vec!["analysis"],
+            vec!["review"],
+            vec!["review"],
+        ]
+    );
+    let deps: Vec<Vec<&str>> = plan
+        .iter()
+        .map(|task| {
+            task["dependsOn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|dep| dep.as_str().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        deps,
+        vec![
+            Vec::<&str>::new(),
+            vec!["research"],
+            vec!["analyze"],
+            vec!["review"],
+        ]
+    );
+    for task in plan {
+        for cap in task["requiredCapabilities"].as_array().unwrap() {
+            assert!(
+                !matches!(cap.as_str().unwrap(), "code" | "test"),
+                "research plan must not request code/test: {cap}"
+            );
+        }
+    }
+}
+
+#[test]
+fn research_template_define_create_and_plan_share_general_dag_without_git() {
+    let (_t, srv, c) = start("plan-research");
+    let goal = "competitive market analysis for a developer tool";
+    let params = json!({
+        "goal": goal,
+        "templateId": "research-analysis",
+        "autonomy": "guarded",
+        "budgetCny": 15,
+        "acceptance": [{"text": "report cites sources and dates"}],
+    });
+    let preview = c.request("swarm.define", params.clone()).unwrap();
+    assert_eq!(preview["definition"]["templateId"], "research-analysis");
+    assert_eq!(preview["definition"]["templateVersion"], 1);
+    assert_eq!(preview["definition"]["autoPlan"], true);
+    assert_eq!(preview["planPreview"].as_array().unwrap().len(), 4);
+    let preview_plan = normalized_preview_plan(&preview);
+    assert_research_dag(&preview_plan);
+
+    let created = c.request("swarm.create", params).unwrap();
+    assert_eq!(created["template"]["id"], "research-analysis");
+    assert_eq!(created["template"]["roles"], preview["template"]["roles"]);
+    assert_eq!(created["integrationBranch"], Value::Null);
+    let created_plan = normalized_stored_plan(&c, &created);
+    assert_eq!(created_plan, preview_plan, "define/create plan preview parity");
+    let swarm_id = created["swarmId"].as_str().unwrap().to_string();
+    let detail = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(detail["swarm"]["integrationBranch"], Value::Null);
+    let worktrees = c.request("worktree.list", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(worktrees["worktrees"], json!([]));
+    let integration = c.request("integration.list", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(integration["queue"], json!([]));
+    let tasks = c.request("task.list", json!({ "swarmId": swarm_id })).unwrap();
+    for task in tasks["tasks"].as_array().unwrap() {
+        assert_eq!(task["branch"], Value::Null);
+        assert_eq!(task["worktreePath"], Value::Null);
+    }
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    let events = audit["events"].as_array().unwrap();
+    for kind in [
+        "worktree.created",
+        "worktree.create",
+        "integration.queued",
+        "integration.merged",
+    ] {
+        assert!(
+            !events.iter().any(|event| event["kind"] == kind),
+            "unexpected git/integration event {kind}: {events:?}"
+        );
+    }
+
+    // swarm.plan uses the stored research template's plan strategy by default.
+    let planned = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": goal,
+                "templateId": "research-analysis",
+                "autoPlan": false,
+                "autonomy": "guarded",
+                "budgetCny": 15,
+                "acceptance": [{"text": "report cites sources and dates"}],
+            }),
+        )
+        .unwrap();
+    assert_eq!(planned["tasks"], json!([]));
+    let planned_id = planned["swarmId"].as_str().unwrap();
+    let plan = c
+        .request("swarm.plan", json!({ "swarmId": planned_id }))
+        .unwrap();
+    assert_eq!(plan["mode"], "research");
+    assert_eq!(plan["tasks"].as_array().unwrap().len(), 4);
+    let plan_plan = normalized_stored_plan(&c, &plan);
+    assert_eq!(plan_plan, preview_plan, "create/swarm.plan parity");
+    let planned_detail = c
+        .request("swarm.get", json!({ "swarmId": planned_id }))
+        .unwrap();
+    assert_eq!(planned_detail["swarm"]["integrationBranch"], Value::Null);
+    let planned_integration = c
+        .request("integration.list", json!({ "swarmId": planned_id }))
+        .unwrap();
+    assert_eq!(planned_integration["queue"], json!([]));
+
+    // Explicit mode works on a non-template swarm and rejects unknown modes.
+    let generic = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "organize the quarterly planning notes",
+                "autonomy": "guarded",
+                "budgetCny": 5,
+            }),
+        )
+        .unwrap();
+    let generic_id = generic["swarmId"].as_str().unwrap();
+    let explicit = c
+        .request(
+            "swarm.plan",
+            json!({ "swarmId": generic_id, "mode": "research" }),
+        )
+        .unwrap();
+    assert_eq!(explicit["mode"], "research");
+    assert_eq!(explicit["tasks"].as_array().unwrap().len(), 4);
+    let define_explicit = c
+        .request(
+            "swarm.define",
+            json!({ "goal": "organize the quarterly planning notes", "mode": "research" }),
+        )
+        .unwrap();
+    assert_eq!(define_explicit["definition"]["mode"], "research");
+    let defined_plan = normalized_preview_plan(&define_explicit);
+    assert_research_dag(&defined_plan);
+    let define_created = c
+        .request(
+            "swarm.create",
+            define_explicit["definition"].clone(),
+        )
+        .unwrap();
+    assert_eq!(
+        normalized_stored_plan(&c, &define_created),
+        defined_plan,
+        "define definition must reproduce the same plan on create"
+    );
+    let invalid_mode = c
+        .request(
+            "swarm.plan",
+            json!({ "swarmId": generic_id, "mode": "not-a-mode" }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        invalid_mode.code,
+        tango_swarm::protocol::ErrorCode::InvalidRequest
+    );
+    let mode_with_tasks = c
+        .request(
+            "swarm.plan",
+            json!({
+                "swarmId": generic_id,
+                "mode": "research",
+                "tasks": [{"ref": "x", "title": "explicit"}],
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        mode_with_tasks.code,
+        tango_swarm::protocol::ErrorCode::InvalidRequest
+    );
+
+    // Software stays the default for non-template swarms.
+    let software_plan = c
+        .request("swarm.plan", json!({ "swarmId": generic_id }))
+        .unwrap();
+    assert_eq!(software_plan["mode"], "software");
+    let software_tasks = c
+        .request("task.list", json!({ "swarmId": generic_id }))
+        .unwrap();
+    let software_caps: Vec<String> = software_tasks["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|task| {
+            task["requiredCapabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cap| cap.as_str().unwrap().to_string())
+        })
+        .collect();
+    assert!(software_caps.contains(&"code".to_string()), "{software_caps:?}");
+    assert!(software_caps.contains(&"test".to_string()), "{software_caps:?}");
 
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();

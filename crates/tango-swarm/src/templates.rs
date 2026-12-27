@@ -32,6 +32,7 @@ pub struct TeamTemplate {
     pub max_attempts: i64,
     pub suggested_budget_cny: f64,
     pub auto_plan: bool,
+    pub plan_strategy: String,
     pub roles: Vec<TemplateRole>,
 }
 
@@ -53,6 +54,7 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
         max_attempts: 3,
         suggested_budget_cny: 50.0,
         auto_plan: true,
+        plan_strategy: "software".into(),
         roles: vec![
             TemplateRole {
                 role: "implementer".into(),
@@ -85,7 +87,8 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
         max_concurrency: 2,
         max_attempts: 3,
         suggested_budget_cny: 20.0,
-        auto_plan: false,
+        auto_plan: true,
+        plan_strategy: "research".into(),
         roles: vec![
             TemplateRole {
                 role: "researcher".into(),
@@ -95,7 +98,12 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
             TemplateRole {
                 role: "analyst".into(),
                 name: "analyst".into(),
-                capabilities: vec!["analysis".into(), "review".into()],
+                capabilities: vec!["analysis".into()],
+            },
+            TemplateRole {
+                role: "reviewer".into(),
+                name: "reviewer".into(),
+                capabilities: vec!["review".into()],
             },
         ],
     },
@@ -225,6 +233,8 @@ struct TemplateFile {
     suggested_budget_cny: Option<f64>,
     #[serde(default)]
     auto_plan: Option<bool>,
+    #[serde(default)]
+    plan_strategy: Option<String>,
     roles: Vec<TemplateRoleFile>,
 }
 
@@ -294,6 +304,15 @@ fn parse_template_file(path: &Path, source: &str) -> Result<TeamTemplate, String
     if topology.trim().is_empty() {
         return Err(format!("template {}: topology must not be empty", path.display()));
     }
+    let plan_strategy = parsed
+        .plan_strategy
+        .unwrap_or_else(|| "software".into());
+    if !matches!(plan_strategy.as_str(), "software" | "research") {
+        return Err(format!(
+            "template {}: planStrategy must be \"software\" or \"research\"",
+            path.display()
+        ));
+    }
     Ok(TeamTemplate {
         name: parsed.name.unwrap_or_else(|| parsed.id.clone()),
         description: parsed.description.unwrap_or_default(),
@@ -306,6 +325,7 @@ fn parse_template_file(path: &Path, source: &str) -> Result<TeamTemplate, String
         max_attempts,
         suggested_budget_cny,
         auto_plan: parsed.auto_plan.unwrap_or(true),
+        plan_strategy,
         roles,
     })
 }
@@ -394,6 +414,7 @@ pub fn template_json(template: &TeamTemplate) -> Value {
         "maxAttempts": template.max_attempts,
         "suggestedBudgetCny": template.suggested_budget_cny,
         "autoPlan": template.auto_plan,
+        "planStrategy": template.plan_strategy,
         "roles": template.roles.iter().map(role_json).collect::<Vec<_>>(),
     })
 }

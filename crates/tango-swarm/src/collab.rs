@@ -544,7 +544,7 @@ pub fn handle(
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     match method {
         "swarm.create" => create_swarm(tx, root, params, now_ms),
-        "swarm.plan" => plan_swarm(tx, params, now_ms),
+        "swarm.plan" => plan_swarm(tx, root, params, now_ms),
         "swarm.setGoal" => set_goal(tx, params, now_ms),
         "delegation.decide" => decide_delegation(tx, params, now_ms),
         "archive.prune" => prune_archive(tx, root, params, now_ms),
@@ -764,6 +764,46 @@ fn planned_task_json(task: &PlannedTask) -> Value {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanMode {
+    Software,
+    Research,
+}
+
+impl PlanMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            Self::Research => "research",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, RpcError> {
+        match value {
+            "software" => Ok(Self::Software),
+            "research" => Ok(Self::Research),
+            other => Err(invalid(format!("unknown plan mode {other:?}"))),
+        }
+    }
+
+    fn from_template(template: Option<&crate::templates::TeamTemplate>) -> Self {
+        match template.map(|t| t.plan_strategy.as_str()) {
+            Some("research") => Self::Research,
+            _ => Self::Software,
+        }
+    }
+}
+
+fn resolve_plan_mode(
+    object: &serde_json::Map<String, Value>,
+    template: Option<&crate::templates::TeamTemplate>,
+) -> Result<(PlanMode, bool), RpcError> {
+    match opt_str(object, "mode") {
+        Some(mode) => Ok((PlanMode::parse(mode)?, true)),
+        None => Ok((PlanMode::from_template(template), false)),
+    }
+}
+
 /// Unified creation preview shared by natural-language, wizard and declarative-file entry points.
 /// It never mutates Runtime state; callers turn the returned definition into `swarm.create` once
 /// required confirmations (autonomy, budgetCny, reviewable acceptance) are supplied.
@@ -855,17 +895,18 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
     if max_members <= 0 || max_concurrency <= 0 || max_attempts <= 0 {
         return Err(invalid("limits must be positive integers"));
     }
+    let (plan_mode, explicit_mode) = resolve_plan_mode(object, template.as_ref())?;
     let auto_plan = object
         .get("autoPlan")
         .and_then(Value::as_bool)
         .or_else(|| template.as_ref().map(|t| t.auto_plan))
-        .unwrap_or(false);
-    let mode = opt_str(object, "mode");
+        .unwrap_or(false)
+        || explicit_mode;
     let planned: Vec<PlannedTask> = if object.get("tasks").is_some() {
-        let (specs, _) = parse_plan_tasks(object.get("tasks"), goal, &acceptance)?;
+        let (specs, _) = parse_plan_tasks(object.get("tasks"), goal, &acceptance, plan_mode)?;
         specs
-    } else if auto_plan || mode == Some("software") {
-        plan_mode_software(goal, &acceptance)
+    } else if auto_plan {
+        plan_for_mode(plan_mode, goal, &acceptance)
     } else {
         Vec::new()
     };
@@ -901,6 +942,9 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
     if let Some(template) = &template {
         definition.insert("templateId".into(), json!(template.id));
         definition.insert("templateVersion".into(), json!(template.version));
+    }
+    if explicit_mode {
+        definition.insert("mode".into(), json!(plan_mode.as_str()));
     }
     if let Some(project) = project_root {
         definition.insert("projectRoot".into(), json!(project));
@@ -956,6 +1000,7 @@ fn create_swarm(
         "supervised" => "supervised",
         other => return Err(invalid(format!("unknown autonomy {other:?}"))),
     };
+    let requested_plan_mode = opt_str(object, "mode").map(PlanMode::parse).transpose()?;
     let requested_template = opt_str(object, "templateId");
     let auto_template = object
         .get("autoTemplate")
@@ -1010,7 +1055,9 @@ fn create_swarm(
             let explicit_auto_plan = object
                 .get("autoPlan")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || requested_plan_mode.is_some();
+            let plan_mode = requested_plan_mode.unwrap_or(PlanMode::Software);
             return finish_create_swarm(
                 tx,
                 object,
@@ -1023,6 +1070,7 @@ fn create_swarm(
                 max_attempts,
                 None,
                 explicit_auto_plan,
+                plan_mode,
                 now_ms,
             );
         }
@@ -1063,7 +1111,9 @@ fn create_swarm(
     let auto_plan = object
         .get("autoPlan")
         .and_then(Value::as_bool)
-        .unwrap_or(template.auto_plan);
+        .unwrap_or(template.auto_plan)
+        || requested_plan_mode.is_some();
+    let plan_mode = requested_plan_mode.unwrap_or_else(|| PlanMode::from_template(Some(&template)));
     finish_create_swarm(
         tx,
         object,
@@ -1076,6 +1126,7 @@ fn create_swarm(
         max_attempts,
         Some(&template),
         auto_plan,
+        plan_mode,
         now_ms,
     )
 }
@@ -1093,6 +1144,7 @@ fn finish_create_swarm(
     max_attempts: i64,
     template: Option<&crate::templates::TeamTemplate>,
     auto_plan: bool,
+    plan_mode: PlanMode,
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let parent_id = opt_str(object, "parentSwarmId").map(str::to_string);
@@ -1289,7 +1341,11 @@ fn finish_create_swarm(
     let stored_template_version = template
         .map(|t| t.version)
         .or_else(|| object.get("templateVersion").and_then(Value::as_i64));
-    let integration_branch = format!("swarm/{id}/integration");
+    let integration_branch = if plan_mode == PlanMode::Research {
+        None
+    } else {
+        Some(format!("swarm/{id}/integration"))
+    };
     tx.execute(
         "INSERT INTO swarms(id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
          state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,\
@@ -1469,8 +1525,15 @@ fn finish_create_swarm(
         ));
     }
     let plan_tasks = if auto_plan || object.get("tasks").is_some() {
-        let (planned, plan_events) =
-            plan_and_insert_tasks(tx, &id, goal, &normalized, object.get("tasks"), now_ms)?;
+        let (planned, plan_events, _) = plan_and_insert_tasks(
+            tx,
+            &id,
+            goal,
+            &normalized,
+            object.get("tasks"),
+            plan_mode,
+            now_ms,
+        )?;
         events.extend(plan_events);
         Some(planned)
     } else {
@@ -1999,6 +2062,94 @@ struct PlannedTask {
     depends_on: Vec<String>,
 }
 
+fn plan_for_mode(mode: PlanMode, goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
+    match mode {
+        PlanMode::Software => plan_mode_software(goal, acceptance),
+        PlanMode::Research => plan_mode_research(goal, acceptance),
+    }
+}
+
+fn research_description(base: &str, acceptance: &[Value]) -> String {
+    let mut description = base.to_string();
+    if !acceptance.is_empty() {
+        description.push_str("\n\nAcceptance criteria:");
+        for criterion in acceptance {
+            if let Some(text) = criterion.get("text").and_then(Value::as_str) {
+                description.push_str(&format!("\n- {text}"));
+            }
+        }
+    }
+    description
+}
+
+fn plan_mode_research(goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
+    let task = |ref_id: &str,
+                title: String,
+                base: String,
+                risk: &str,
+                priority: i64,
+                capability: &str,
+                depends_on: Vec<String>| PlannedTask {
+        ref_id: ref_id.into(),
+        title,
+        description: research_description(&base, acceptance),
+        risk: risk.into(),
+        priority,
+        max_attempts: None,
+        required_capabilities: vec![capability.into()],
+        required_dirs: Vec::new(),
+        required_tools: Vec::new(),
+        acceptance: Vec::new(),
+        depends_on,
+    };
+    vec![
+        task(
+            "research",
+            format!("Research: {goal}"),
+            format!(
+                "Collect source-backed facts with citations, dates, amounts and currencies for the goal: {goal}"
+            ),
+            "medium",
+            10,
+            "research",
+            Vec::new(),
+        ),
+        task(
+            "analyze",
+            format!("Analyze: {goal}"),
+            format!(
+                "Analyze the collected research, separate facts from assumptions and produce the report for the goal: {goal}"
+            ),
+            "medium",
+            8,
+            "analysis",
+            vec!["research".into()],
+        ),
+        task(
+            "review",
+            format!("Review: {goal}"),
+            format!(
+                "Independently review the research and analysis deliverables against the goal and acceptance criteria, recording discrepancies and gaps: {goal}"
+            ),
+            "low",
+            6,
+            "review",
+            vec!["analyze".into()],
+        ),
+        task(
+            "verify",
+            format!("Verify final report: {goal}"),
+            format!(
+                "Verify the final report against every acceptance criterion, confirm sources and calculations are traceable and attach objective verification evidence: {goal}"
+            ),
+            "low",
+            5,
+            "review",
+            vec!["review".into()],
+        ),
+    ]
+}
+
 fn plan_mode_software(goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
     let mut description = format!("Implement the goal: {goal}");
     if !acceptance.is_empty() {
@@ -2045,9 +2196,13 @@ fn parse_plan_tasks(
     tasks: Option<&Value>,
     goal: &str,
     acceptance: &[Value],
+    default_mode: PlanMode,
 ) -> Result<(Vec<PlannedTask>, &'static str), RpcError> {
     let Some(tasks) = tasks else {
-        return Ok((plan_mode_software(goal, acceptance), "software"));
+        return Ok((
+            plan_for_mode(default_mode, goal, acceptance),
+            default_mode.as_str(),
+        ));
     };
     let items = tasks
         .as_array()
@@ -2128,11 +2283,12 @@ fn plan_and_insert_tasks(
     goal: &str,
     acceptance: &[Value],
     tasks: Option<&Value>,
+    default_mode: PlanMode,
     now_ms: i64,
-) -> Result<(Vec<Value>, Vec<NewEvent>), RpcError> {
+) -> Result<(Vec<Value>, Vec<NewEvent>, &'static str), RpcError> {
     let (_state, _budget, _spent, _max_members, _max_conc, swarm_max_attempts) =
         swarm_state(tx, swarm_id)?;
-    let (specs, mode) = parse_plan_tasks(tasks, goal, acceptance)?;
+    let (specs, mode) = parse_plan_tasks(tasks, goal, acceptance, default_mode)?;
     let mut ref_to_id: HashMap<String, String> = HashMap::new();
     let mut created: Vec<(String, PlannedTask)> = Vec::new();
     for spec in specs {
@@ -2240,51 +2396,74 @@ fn plan_and_insert_tasks(
             "goal": goal,
         }),
     ));
-    Ok((summary, events))
+    Ok((summary, events, mode))
 }
 
 fn plan_swarm(
     tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
     params: &Value,
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
-    let row: Option<(String, String, String)> = tx
+    let row: Option<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    )> = tx
         .query_row(
-            "SELECT state,goal,acceptance_json FROM swarms WHERE id=?1",
+            "SELECT state,goal,acceptance_json,template_id,template_version,project_root \
+             FROM swarms WHERE id=?1",
             params![swarm_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(internal)?;
-    let Some((state, goal, acceptance_json)) = row else {
+    let Some((state, goal, acceptance_json, template_id, template_version, project_root)) = row
+    else {
         return Err(not_found("swarm not found"));
     };
     if !matches!(state.as_str(), "running" | "created") {
         return Err(conflict(format!("swarm is {state}")));
     }
-    if let Some(mode) = object.get("mode").and_then(Value::as_str) {
-        if mode != "software" || object.get("tasks").is_some() {
-            return Err(invalid(
-                "swarm.plan mode only supports \"software\" when tasks are omitted",
-            ));
-        }
+    let requested_mode = opt_str(object, "mode").map(PlanMode::parse).transpose()?;
+    if requested_mode.is_some() && object.get("tasks").is_some() {
+        return Err(invalid(
+            "swarm.plan mode cannot be combined with explicit tasks",
+        ));
     }
+    let template = match template_id.as_deref() {
+        Some(id) => {
+            let catalog =
+                crate::templates::load_catalog(root, project_root.as_deref()).map_err(invalid)?;
+            crate::templates::get_template_from(&catalog, id, template_version)
+        }
+        None => None,
+    };
+    let default_mode = requested_mode.unwrap_or_else(|| PlanMode::from_template(template.as_ref()));
     let acceptance: Vec<Value> = serde_json::from_str(&acceptance_json).unwrap_or_default();
-    let (tasks, events) = plan_and_insert_tasks(
+    let (tasks, events, mode) = plan_and_insert_tasks(
         tx,
         swarm_id,
         &goal,
         &acceptance,
         object.get("tasks"),
+        default_mode,
         now_ms,
     )?;
-    let mode = if object.get("tasks").is_some() {
-        "explicit"
-    } else {
-        "software"
-    };
     Ok((
         json!({ "swarmId": swarm_id, "mode": mode, "tasks": tasks }),
         events,
@@ -6298,12 +6477,13 @@ fn set_goal(
         revalidated.push(task_id.clone());
     }
     let added_tasks = if object.get("tasks").is_some() {
-        let (planned, plan_events) = plan_and_insert_tasks(
+        let (planned, plan_events, _) = plan_and_insert_tasks(
             tx,
             swarm_id,
             goal,
             &new_acceptance,
             object.get("tasks"),
+            PlanMode::Software,
             now_ms,
         )?;
         events.extend(plan_events);
@@ -8468,12 +8648,13 @@ fn decide_proposal(
                         .map_err(internal)?;
                     let acceptance: Vec<Value> =
                         serde_json::from_str(&acceptance_json).unwrap_or_default();
-                    let (planned, plan_events) = plan_and_insert_tasks(
+                    let (planned, plan_events, _) = plan_and_insert_tasks(
                         tx,
                         &swarm_id,
                         &goal,
                         &acceptance,
                         Some(&tasks),
+                        PlanMode::Software,
                         now_ms,
                     )?;
                     result = json!({ "tasks": planned });
