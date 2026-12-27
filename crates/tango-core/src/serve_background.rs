@@ -1365,7 +1365,7 @@ mod tests {
     /// scan stops at the first content entry.
     #[test]
     fn session_meta_takes_the_last_meta_entry() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let root = temp_root("session-meta");
         std::env::set_var("TANGO_HOME", &root);
@@ -1436,7 +1436,7 @@ mod tests {
     /// leading line) and drops empty lines, like `log_tail`.
     #[test]
     fn item_log_caps_history_output_and_drops_empty_lines() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let root = temp_root("history-output");
         std::env::set_var("TANGO_HOME", &root);
@@ -1603,7 +1603,7 @@ mod tests {
         );
         assert!(text.contains("xxxx") , "the tail is there: {text}");
         // the caller's bounded, redacted tail path: a secret in the output never reaches the text
-        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let root = temp_root("reconcile-redact");
         std::env::set_var("TANGO_HOME", &root);

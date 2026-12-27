@@ -71,3 +71,11 @@ pub mod worktrees;
 /// Tests that mutate process env (TANGO_HOME etc.) must not run concurrently.
 #[cfg(test)]
 pub static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lock [`ENV_MUTEX`] without letting one test's panic poison the rest: the lock only
+/// serialises env mutation, and a panicked holder has already left its mutations behind —
+/// the next test still takes its place in line instead of failing on a PoisonError.
+#[cfg(test)]
+pub fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+    ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}

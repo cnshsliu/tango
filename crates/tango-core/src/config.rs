@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn hub_only_fresh_install_fetches_before_selection() {
         use std::io::{Read, Write};
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
@@ -943,7 +943,7 @@ mod tests {
 
     #[test]
     fn save_load_merge_round_trip() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let dir = std::env::temp_dir().join(format!("tango-config-rs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -991,7 +991,7 @@ mod local_model_tests {
 
     #[test]
     fn local_models_file_is_read_directly_and_leniently() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let dir = std::env::temp_dir().join(format!("tango-local-models-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

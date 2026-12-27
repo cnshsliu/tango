@@ -542,7 +542,7 @@ mod tests {
     /// A session list over an hour old is still answered at once; the refetch runs behind.
     #[test]
     fn a_stale_session_list_is_used_at_once_and_refetched_behind() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let dir = std::env::temp_dir().join(format!("tango-grok-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(".grok")).unwrap();

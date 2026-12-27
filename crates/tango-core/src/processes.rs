@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn background_bash_defaults_to_continue_but_accepts_notify() {
         let _table = table_lock();
-        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let home = isolated_home("on-complete");
         std::env::set_var("TANGO_HOME", &home);
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn finish_listeners_can_read_the_process_table_without_deadlocking() {
         let _table = table_lock();
-        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let home = isolated_home("finish-listener");
         std::env::set_var("TANGO_HOME", &home);
@@ -574,7 +574,7 @@ mod tests {
     #[test]
     fn start_listeners_see_exactly_one_started_per_process_and_reset_clears_them() {
         let _table = table_lock();
-        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let home = isolated_home("start-listener");
         std::env::set_var("TANGO_HOME", &home);

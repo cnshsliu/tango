@@ -290,7 +290,7 @@ mod tests {
     }
     #[test]
     fn file_beats_export_then_edit_seen() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let dir = std::env::temp_dir().join("tango-env-file-rs");
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home");
@@ -336,7 +336,7 @@ mod tests {
     }
     #[test]
     fn project_dotenv_beats_tango_env_beats_environment() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let dir = std::env::temp_dir().join("tango-project-dotenv-rs");
         let _ = std::fs::remove_dir_all(&dir);
         let home = dir.join("home");
@@ -407,7 +407,7 @@ mod tests {
 
     #[test]
     fn set_env_var_writes_replaces_and_keeps_other_lines() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let dir = std::env::temp_dir().join(format!("tango-env-set-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

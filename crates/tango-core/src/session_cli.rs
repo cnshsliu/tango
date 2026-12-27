@@ -509,7 +509,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let dir = home.join("sessions");
         std::fs::create_dir_all(&dir).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &home);
         // two old sessions in /a (newest stays as the project's latest), one old in /b,
@@ -518,7 +518,11 @@ mod tests {
         write_session(&dir, "aaa2", "/a", "2026-11-03T00:00:00Z", "2026-11-03T00:00:00Z");
         write_session(&dir, "bbb1", "/b", "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z");
         write_session(&dir, "pin1", "/c", "2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z");
-        write_session(&dir, "new1", "/d", "2026-12-19T00:00:00Z", "2026-12-19T00:00:00Z");
+        // fresh = relative to now, not a literal date: a hard-coded "recent" day becomes an
+        // idle one a week later and the whole test (plus every ENV_MUTEX holder behind it)
+        // fails on the calendar alone
+        let now_iso = crate::session::iso_of(std::time::SystemTime::now());
+        write_session(&dir, "new1", "/d", &now_iso, &now_iso);
         sidx::overlay_set(&dir, "pin1", "pinned", json!(true)).unwrap();
         let a = args(&["sessions", "gc", "--idle", "7d", "--trash"]);
         assert_eq!(gc(&a, &["--trash".to_string()]).unwrap(), 0);

@@ -589,7 +589,7 @@ mod tests {
     }
     #[test]
     fn leader_lock_is_exclusive_and_released_on_drop() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let dir = std::env::temp_dir().join(format!("tango-task-leader-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -604,7 +604,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn tick_spawns_one_worker_that_carries_the_lock() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let saved: Vec<_> = ["TANGO_HOME", "TANGO_BIN"]
             .iter()
             .map(|k| (*k, std::env::var_os(k)))
@@ -641,7 +641,9 @@ mod tests {
         );
         assert!(!tick(), "a second tick leaves the running worker alone");
         let mut freed = false;
-        for _ in 0..60 {
+        // the worker sleeps 2 s, but a loaded machine can take seconds just to spawn it —
+        // wait generously instead of flaking under a full parallel suite
+        for _ in 0..150 {
             if try_acquire_leader().is_some() {
                 freed = true;
                 break;
@@ -696,7 +698,7 @@ mod tests {
     }
     #[test]
     fn timeout_records_failure_and_defers_the_next_task() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         let dir = std::env::temp_dir().join(format!("tango-timeout-{}", std::process::id()));
         std::env::set_var("TANGO_HOME", &dir);

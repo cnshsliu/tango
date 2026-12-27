@@ -2291,7 +2291,7 @@ mod task_log_tests {
 
     #[test]
     fn web_fetch_obeys_the_parent_turn_deadline_instead_of_its_own_30s_timeout() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let saved = std::env::var_os("NO_PROXY");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2405,7 +2405,7 @@ mod task_log_tests {
 
     #[test]
     fn ask_secret_tool_saves_the_value_without_returning_it() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let dir = std::env::temp_dir().join(format!("tango-ask-secret-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

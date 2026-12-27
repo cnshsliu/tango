@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn a_request_is_written_read_and_taken_once() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let h = home("one");
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &h);
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn an_expired_request_is_ignored_and_removed() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let h = home("stale");
         let d = h.join("restart");
         std::fs::create_dir_all(&d).unwrap();

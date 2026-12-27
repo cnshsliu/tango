@@ -298,7 +298,7 @@ mod tests {
     fn plan_finds_each_bucket_and_apply_removes_only_those() {
         let home = tmp("all");
         let sessions = home.join("sessions");
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &home);
 
@@ -396,7 +396,7 @@ mod tests {
     fn a_trashed_session_keeps_its_snapshot_and_goal() {
         let home = tmp("trashkeep");
         let sessions = home.join("sessions");
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &home);
         write_session(&sessions.join("s1.jsonl"), "s1", true);

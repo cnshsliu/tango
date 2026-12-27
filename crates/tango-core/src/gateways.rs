@@ -550,7 +550,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-gw-rs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &dir);
         std::fs::write(
@@ -629,7 +629,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-gw-rs-dup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &dir);
         let ids = json!([
@@ -666,7 +666,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-gw-rs-filter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &dir);
         let ids = json!(["seedream-5-5", "gpt-image-2.6-sunburst", "claude-opus-5-5"]);
@@ -702,7 +702,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-gw-rs-vision-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &dir);
         std::fs::write(
@@ -755,7 +755,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-gw-rs-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let saved: Vec<_> = ["TANGO_HOME", "TANGO_GATEWAYS_JSON", "TANGO_TEST_GW_KEY"]
             .iter()
             .map(|k| (*k, std::env::var_os(k)))
@@ -809,7 +809,7 @@ mod tests {
     /// The startup notice names the hub keys that are set — both, one, or none.
     #[test]
     fn hub_keys_found_give_the_startup_notice() {
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let dir = std::env::temp_dir().join(format!("tango-hub-notice-rs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

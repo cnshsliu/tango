@@ -301,7 +301,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-collab-rs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
-        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let _g = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &dir);
         let mut store = SessionStore::create(

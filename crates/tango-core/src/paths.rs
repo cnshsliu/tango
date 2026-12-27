@@ -38,7 +38,7 @@ mod tests {
     use super::*;
     #[test]
     fn tango_home_override_wins() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", "/tmp/tango-paths-test");
         assert_eq!(tango_dir(), PathBuf::from("/tmp/tango-paths-test"));

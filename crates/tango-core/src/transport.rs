@@ -751,7 +751,7 @@ mod tests {
     /// service away retries on its own, after telling every face to drop the partial.
     #[test]
     fn a_hub_retries_a_transient_error_after_its_first_event() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, _) = gateway(vec![Script::Flaky, Script::Answer]);
         let spec = json!({
@@ -779,7 +779,7 @@ mod tests {
     /// again, and no reset event is invented for it.
     #[test]
     fn another_host_still_does_not_retry_once_the_stream_started() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, accepted) = gateway(vec![Script::Flaky, Script::Answer]);
         let spec = json!({
@@ -802,7 +802,7 @@ mod tests {
     /// error frame follows it) and the failure still says it had already started.
     #[test]
     fn a_hub_that_keeps_failing_resets_and_gives_up_as_a_started_stream() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, _) = gateway(vec![Script::Flaky; 6]);
         let spec = json!({
@@ -826,7 +826,7 @@ mod tests {
     /// `service_unavailable` event: the gate retries it and resets the partial first.
     #[test]
     fn a_mid_stream_cut_is_retried_after_a_reset() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, _) = gateway(vec![Script::CutMid, Script::Answer]);
         let spec = json!({
@@ -853,7 +853,7 @@ mod tests {
     /// min(max, UNCLASSIFIED_RETRIES = 3), never the full retry budget.
     #[test]
     fn a_mid_stream_maybe_error_keeps_the_unclassified_cap() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, accepted) = gateway(vec![Script::FlakyMaybe; 8]);
         let spec = json!({
@@ -882,7 +882,7 @@ mod tests {
     /// partial is already discarded, the error is an abort, and nothing restarts the stream.
     #[test]
     fn an_interrupt_during_the_mid_stream_backoff_stops_the_retry() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, accepted) = gateway(vec![Script::Flaky, Script::Answer]);
         let spec = json!({
@@ -1095,7 +1095,7 @@ mod tests {
     /// Two requests to one endpoint ride one connection.
     #[test]
     fn two_requests_ride_one_connection() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, accepted) = gateway(vec![Script::Answer, Script::Answer]);
         let (a, _, _) = call(&base, 0.0);
@@ -1109,7 +1109,7 @@ mod tests {
     /// again — the documented contract, which a cut body used to break with a flat refusal.
     #[test]
     fn a_body_cut_before_its_first_event_is_retried() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, _) = gateway(vec![Script::Cut, Script::Answer]);
         let (out, retries, _) = call(&base, 3.0);
@@ -1125,7 +1125,7 @@ mod tests {
     /// answer without a retry line for what was not a failure of theirs.
     #[test]
     fn a_request_that_got_no_answer_is_sent_again_at_once() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, accepted) = gateway(vec![Script::Close, Script::Answer]);
         let (out, retries, _) = call(&base, 0.0);
@@ -1139,7 +1139,7 @@ mod tests {
     /// user reads counts 1, 2, 3 — not 1, 2 and then 1, 2 again for the same request.
     #[test]
     fn the_retry_count_spans_the_headers_and_the_body() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, _) = gateway(vec![Script::Close, Script::Close, Script::Cut, Script::Answer]);
         let (out, retries, _) = call(&base, 3.0);
@@ -1152,7 +1152,7 @@ mod tests {
     /// The budget is the whole request's: a body that keeps dying cannot spend it twice over.
     #[test]
     fn a_cut_body_cannot_spend_the_budget_twice() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let (base, accepted) = gateway(vec![Script::Cut; 20]);
         let (out, retries, _) = call(&base, 2.0);
@@ -1166,7 +1166,7 @@ mod tests {
     /// interrupt must end the wait for the response headers too, not only a stream under way.
     #[test]
     fn an_interrupt_ends_the_wait_for_a_response_that_never_starts() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let saved = std::env::var_os("NO_PROXY");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1217,7 +1217,7 @@ mod tests {
     /// A model that keeps one SSE line going a byte at a time: no newline arrives for seconds.
     #[test]
     fn an_interrupt_ends_a_stream_inside_an_unterminated_line() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let saved = std::env::var_os("NO_PROXY");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1286,7 +1286,7 @@ mod tests {
     /// the first parked attempt is abandoned and the second answers.
     #[test]
     fn a_response_that_never_starts_times_out_and_retries_without_an_interrupt() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let saved = std::env::var_os("NO_PROXY");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1342,7 +1342,7 @@ mod tests {
     /// event-based wall clock still calls it stalled instead of waiting for hours.
     #[test]
     fn keepalive_bytes_without_a_model_event_still_time_out() {
-        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let _guard = crate::env_guard();
         let saved = std::env::var_os("NO_PROXY");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
