@@ -1219,6 +1219,13 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             if failover && self.chain_over.is_none() {
                 self.select_attempt(spec.clone());
             }
+            // A free/quota primary can hand the turn to a metered fallback within this same
+            // request. Gate that first fallback attempt too, not only the next tool round.
+            if failover && self.chain_over.is_none() && tried.len() > 1 {
+                if let Some(note) = self.check_budget(on_event) {
+                    return Ok(note);
+                }
+            }
             let mut one = req.clone();
             if let Some(route) = self.active_route() {
                 if route.chain[0]["id"] != id {
@@ -4373,6 +4380,27 @@ mod tests {
         assert_eq!(a.model_stream.seen, ["m/a", "m/b"]);
         assert_eq!(a.skipped_ids(), ["m/a"]);
         assert_eq!(a.model()["id"], "m/b");
+    }
+
+    #[test]
+    fn a_metered_fallback_is_budget_gated_before_its_first_request() {
+        let mut a = rec_agent(
+            vec![
+                Err(ModelError::Other("m/a: HTTP 503 upstream".into())),
+                Ok(done(json!([{"type":"text","text":"should not run"}]), "stop")),
+            ],
+            vec![
+                json!({"id":"m/a","billing":"quota"}),
+                json!({"id":"m/b","cost":{"input":10.0,"output":50.0}}),
+            ],
+        );
+        a.lv().total_cost_usd = 999.0;
+        a.lv().budget = crate::budget::Budget::default();
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        let text = text_of(&m);
+        assert!(text.contains("?choice"), "the fallback must pause before spending: {text}");
+        assert!(text.contains("m/b"), "the pause names the metered fallback: {text}");
+        assert_eq!(a.model_stream.ids, ["m/a"], "the metered fallback was never sent");
     }
 
     const TEXT_ONLY_ZH: &str = "ruaara/qwen4-35b-a3b: HTTP 400 {\"error\":{\"message\":\"这个服务只开放文本输入，messages 里只能有 text 内容\",\"type\":\"invalid_request_error\",\"code\":400}}";
