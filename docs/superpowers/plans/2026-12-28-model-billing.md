@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-28-model-billing-design.md`
 
+**Completion:** All seven tasks were implemented and verified on 2026-12-28. The checkbox list below is the original execution plan.
+
 **Execution worktree:** `/Users/lucas/.tango/worktrees/model-billing`, branch `tango/model-billing`. Do not stage or commit unrelated changes in `/Users/lucas/tango`.
 
 ---

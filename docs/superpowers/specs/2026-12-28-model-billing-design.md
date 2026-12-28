@@ -1,7 +1,7 @@
 # Model billing kinds design
 
 Date: 2026-12-28
-Status: approved for implementation
+Status: implemented and verified
 
 ## Goal
 
