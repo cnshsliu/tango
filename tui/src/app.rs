@@ -6995,17 +6995,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             TodoAction::Expand(i) => self.expand_choice(i),
             TodoAction::Run(i) => {
                 if let Some(TodoKind::Suggest { text }) = self.todos.get(i).map(|t| t.kind.clone()) {
-                    // the suggestion names a task: mark it as the worked to-do so the reply's
-                    // ?done also closes an identical /todo note (the base text — a supplement
-                    // rides the prompt, not the match)
-                    self.working_todo = Some(text.clone());
-                    let text = supplemented(&text);
+                    let display = supplemented(&text);
                     self.todos.remove(i);
-                    self.submit_text(
-                        serve,
-                        tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
-                        vec![],
-                    );
+                    // Match an identical saved note by its original text, not the supplement.
+                    let prompt = tr!("请执行这条建议：{display}" | "Please carry out this suggestion: {display}");
+                    if self.busy {
+                        self.local_queue.push(QueuedPrompt {
+                            text: prompt,
+                            images: vec![],
+                            label: None,
+                            choice: None,
+                            todo: Some(text),
+                        });
+                        self.open_queue_on_arrival();
+                    } else {
+                        self.working_todo = Some(text);
+                        self.submit_text(serve, prompt, vec![]);
+                    }
                 }
             }
             TodoAction::Done(i) => {
@@ -45874,7 +45880,9 @@ mod tests {
             .iter()
             .position(|t| matches!(&t.kind, TodoKind::Suggest { .. }))
             .expect("a suggestion row to run");
-        app.todo_action(&mut serve, TodoAction::Run(idx));
+        app.run_slash(&format!("/todo {} 只看本地日志", idx + 1), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert!(sent["text"].as_str().unwrap().contains("只看本地日志"));
         assert!(
             app.working_todo.as_deref() == Some("查 decode 变慢"),
             "running the row works the task"
