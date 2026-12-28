@@ -351,11 +351,13 @@ fn finish_list(mut items: Vec<BgWorkItem>, cwd: &str, all_dirs: bool, co: &Coord
     items.retain(|i| i.status == BgStatus::Running || all_dirs || same_cwd(&i.cwd, cwd));
     let mut kept: Vec<BgWorkItem> = items.into_iter().map(|i| coordinate(i, co)).collect();
     kept.sort_by(|a, b| b.started_at.cmp(&a.started_at));
-    let running = kept.iter().filter(|i| i.status == BgStatus::Running).count();
-    let unread = kept.iter().filter(|i| i.unread).count();
+    let running = kept.iter().filter(|i| i.status == BgStatus::Running && !i.is_resource()).count();
+    let resources = kept.iter().filter(|i| i.is_resource()).count();
+    let unread = kept.iter().filter(|i| i.unread && !i.is_resource()).count();
     json!({
         "items": kept.iter().map(|i| i.to_json()).collect::<Vec<_>>(),
         "running": running,
+        "resources": resources,
         "unread": unread,
     })
 }
@@ -1137,6 +1139,7 @@ mod tests {
 
     fn item(uid: &str, cwd: &str, status: BgStatus, started: &str) -> BgWorkItem {
         BgWorkItem {
+            resource_kind: "job".into(),
             uid: uid.into(),
             id: uid.into(),
             kind: BgKind::Process,
@@ -1152,6 +1155,17 @@ mod tests {
             unread: false,
             on_complete: OnComplete::Continue,
         }
+    }
+
+    #[test]
+    fn service_is_visible_but_is_not_running_work() {
+        let mut service = item("process:42:1", "/w", BgStatus::Running, "now");
+        service.resource_kind = "service".into();
+        let co = Coordination::load(&temp_root("resource-count"));
+        let list = finish_list(vec![service], "/w", false, &co);
+        assert_eq!(list["running"], 0);
+        assert_eq!(list["resources"], 1);
+        assert_eq!(list["items"][0]["resourceKind"], "service");
     }
 
     /// `background_list`: finished items of another directory are filtered out, Running is
@@ -1227,6 +1241,7 @@ mod tests {
         };
         let item = |uid: &str, kind: crate::background::BgKind, status: crate::background::BgStatus, on: crate::background::OnComplete| {
             crate::background::BgWorkItem {
+                resource_kind: "job".into(),
                 uid: uid.to_string(),
                 id: "p1".into(),
                 kind,

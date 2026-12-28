@@ -165,6 +165,15 @@ fn fake_model_verdict(
                 std::thread::sleep(Duration::from_secs(3));
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
+            let launch_failing_job = last_user.contains("launch-failing-job")
+                && !body.contains("tool_call_id");
+            if launch_failing_job {
+                let args = json!({"command": "exit 3", "background": true}).to_string();
+                let chunk = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "bgfail1", "type": "function", "function": {"name": "bash", "arguments": args}}]}, "finish_reason": "tool_calls"}]});
+                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                return;
+            }
             let answer = if last_user.contains("route-probe") {
                 if body.contains("# Flow decide") && body.contains("model: fast|smart|keep")
                     && body.contains("\"enable_thinking\":false") && !body.contains("\"thinking_budget\":") {
@@ -649,6 +658,302 @@ fn goal_off_retires_a_continuation_already_in_the_queue() {
         "and nothing wakes the goal again: {after:?}"
     );
     assert!(s.goal()["goal"].is_null());
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Write a goal file directly (the restored state a resumed session sees).
+fn write_goal_file(h: &Path, sid: &str, v: Value) {
+    let dir = h.join("goal");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{sid}.json")), format!("{v}\n")).unwrap();
+}
+
+fn restored_goal_value(text: &str, paused: bool, supervisor: Value) -> Value {
+    json!({
+        "text": text,
+        "maxRounds": 20,
+        "paused": paused,
+        "rounds": 0,
+        "supervisor": supervisor,
+    })
+}
+
+/// Collect frames until a notice contains `needle`; panics with the seen frames on timeout.
+fn wait_notice(s: &Serve, needle: &str, timeout_ms: u64) -> Vec<Value> {
+    let mut out = Vec::new();
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(timeout_ms) {
+        if let Ok(v) = s.rx.recv_timeout(Duration::from_millis(100)) {
+            let hit = v["type"] == "notice"
+                && v["text"].as_str().unwrap_or("").contains(needle);
+            out.push(v);
+            if hit {
+                return out;
+            }
+        }
+    }
+    panic!("timed out waiting for notice containing {needle:?}: {out:?}");
+}
+
+#[test]
+fn a_failed_verdict_is_rechecked_without_blocking_itself() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("retry-check", hits.clone(), "YES", 0);
+    let mut s = start(&h, None);
+    let sid = s.session.clone();
+    s.cmd(json!({"cmd":"prompt", "text":"prepare session"}));
+    s.shutdown();
+    write_goal_file(&h, &sid, restored_goal_value("verify result", false,
+        json!({"active":[],"failed":["goal:check"],"deadline":1,"attempts":1})));
+    let mut s = start(&h, Some(&sid));
+    assert_eq!(s.goal()["supervisor"]["failed"], 1);
+    s.cmd(json!({"cmd":"prompt", "text":"continue verification"}));
+    wait_notice(&s, "Goal done", 5000);
+    assert!(s.goal()["goal"].is_null());
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(h);
+}
+
+/// A failed background job cannot be cleared by a model YES done-check. The first half is the
+/// control (no failure: YES completes the goal); the second restores a persisted failed job and
+/// proves YES never even gets a chance to approve it.
+#[test]
+fn a_supervised_failure_cannot_be_cleared_by_a_yes_done_check() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("supervised-yes", hits.clone(), "YES", 0);
+    let mut s = start(&h, None);
+    let sid = s.session.clone();
+    // control: a clean goal completes on YES
+    s.cmd(json!({"cmd": "goal", "text": "ship the guarded release"}));
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "hello"}))["ok"], true);
+    let after = drain(&s, 1500);
+    assert!(
+        after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("Goal done")),
+        "control: a clean YES completes the goal: {after:?}"
+    );
+    assert!(s.goal()["goal"].is_null());
+    s.shutdown();
+
+    let far = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 600_000;
+    write_goal_file(
+        &h,
+        &sid,
+        restored_goal_value(
+            "ship the guarded release",
+            false,
+            json!({
+                "active": ["process:424242:1"],
+                "failed": [],
+                "deadline": far,
+                "attempts": 0,
+                "fingerprints": {},
+                "resources": [],
+                "unknown": [],
+                "interrupted": false,
+                "awaiting_user": null,
+                "blocked_reason": null,
+                "needs_resume": false,
+            }),
+        ),
+    );
+    let mut s = start(&h, Some(&sid));
+    let g = s.goal();
+    assert_eq!(g["goal"], "ship the guarded release", "{g}");
+    assert_eq!(g["state"], "recovering", "{g}");
+    assert_eq!(g["supervisor"]["failed"], 1, "{g}");
+    assert_eq!(g["supervisor"]["unknown"], 1, "restored active work is marked unknown: {g}");
+    assert!(
+        g["blockedReason"].as_str().unwrap_or("").contains("verification required"),
+        "restart requires verification: {g}"
+    );
+    let before = hits.load(Ordering::SeqCst);
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "continue please"}))["ok"], true);
+    let after = drain(&s, 1800);
+    assert_eq!(hits.load(Ordering::SeqCst) - before, 1, "only the user turn ran; no YES done-check: {after:?}");
+    assert!(
+        !after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("Goal done")),
+        "a failed job is never silently completed: {after:?}"
+    );
+    let g = s.goal();
+    assert_eq!(g["goal"], "ship the guarded release", "the goal stays active: {g}");
+    assert_eq!(g["supervisor"]["failed"], 1, "the failure stays tracked: {g}");
+    let raw: Value = serde_json::from_str(
+        &std::fs::read_to_string(h.join("goal").join(format!("{sid}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert!(raw["supervisor"]["failed"].as_array().unwrap().iter().any(|u| u == "process:424242:1"));
+    assert!(!raw.to_string().contains("cargo test"), "no raw command is persisted");
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Restored failed work does not recover before the first user prompt, then uses bounded retry
+/// (persisted counter before dispatch), pauses with an explicit blocked reason when exhausted,
+/// and never queues a duplicate recovery turn.
+#[test]
+fn restored_failed_work_is_bounded_and_does_not_duplicate_a_turn() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("supervised-bounded", hits.clone(), "NO", 0);
+    let mut s = start(&h, None);
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "seed"}))["ok"], true);
+    let sid = s.session.clone();
+    s.shutdown();
+    write_goal_file(
+        &h,
+        &sid,
+        restored_goal_value(
+            "ship the bounded goal",
+            false,
+            json!({
+                "active": [],
+                "failed": ["process:777777:2"],
+                "deadline": 1,
+                "attempts": 2,
+                "fingerprints": {},
+                "resources": [],
+                "unknown": [],
+                "interrupted": false,
+                "awaiting_user": null,
+                "blocked_reason": null,
+                "needs_resume": false,
+            }),
+        ),
+    );
+    let mut s = start(&h, Some(&sid));
+    // no automatic turn before the first user prompt of this serve
+    let before = hits.load(Ordering::SeqCst);
+    let early = drain(&s, 2500);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "no wake before first prompt: {early:?}");
+    assert!(!early.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")));
+    assert_eq!(s.goal()["supervisor"]["attempts"], 2, "attempt counter unchanged before prompt");
+    // first user prompt arms the tick
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "go ahead"}))["ok"], true);
+    let recovery = wait_notice(&s, "goal recovery (attempt 3/3)", 8000);
+    assert_eq!(
+        recovery.iter().filter(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")).count(),
+        1,
+        "exactly one recovery turn: {recovery:?}"
+    );
+    let paused = wait_notice(&s, "Goal paused: background recovery failed 3 times", 8000);
+    assert!(
+        !paused.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")),
+        "no duplicate continuation: {paused:?}"
+    );
+    let g = s.goal();
+    assert_eq!(g["paused"], true, "{g}");
+    assert_eq!(g["state"], "paused", "{g}");
+    assert_eq!(g["supervisor"]["attempts"], 3, "{g}");
+    assert!(
+        g["blockedReason"].as_str().unwrap_or("").contains("3 attempts"),
+        "explicit blocked reason: {g}"
+    );
+    let before = hits.load(Ordering::SeqCst);
+    let quiet = drain(&s, 2500);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "exhausted recovery spends no more turns: {quiet:?}");
+    assert!(!quiet.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")));
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Pause, off and interrupt all block automatic supervision; off clears persisted failure state.
+#[test]
+fn pause_off_and_interrupt_prevent_automatic_recovery() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("supervised-boundaries", hits.clone(), "NO", 0);
+    let mut s = start(&h, None);
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "seed"}))["ok"], true);
+    let sid = s.session.clone();
+    s.shutdown();
+    let sup = json!({
+        "active": [],
+        "failed": ["process:888888:3"],
+        "deadline": 1,
+        "attempts": 0,
+        "fingerprints": {},
+        "resources": [],
+        "unknown": [],
+        "interrupted": false,
+        "awaiting_user": null,
+        "blocked_reason": null,
+        "needs_resume": false,
+    });
+    // paused: no recovery even though due
+    write_goal_file(&h, &sid, restored_goal_value("paused goal", true, sup.clone()));
+    let mut s = start(&h, Some(&sid));
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "hello"}))["ok"], true);
+    let before = hits.load(Ordering::SeqCst);
+    let after = drain(&s, 2500);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "paused goal schedules nothing: {after:?}");
+    assert!(!after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")));
+    assert_eq!(s.goal()["paused"], true);
+    // off clears the goal and its supervised failure state
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    assert!(s.goal()["goal"].is_null());
+    let before = hits.load(Ordering::SeqCst);
+    let after = drain(&s, 2200);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "off never recovers: {after:?}");
+    let raw: Value = serde_json::from_str(
+        &std::fs::read_to_string(h.join("goal").join(format!("{sid}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(raw["supervisor"]["failed"].as_array().map(|a| a.len()), Some(0), "{raw}");
+    s.shutdown();
+
+    // interrupt: a stop mid-turn keeps the goal but suppresses recovery
+    write_goal_file(&h, &sid, restored_goal_value("interrupted goal", false, sup));
+    let mut s = start(&h, Some(&sid));
+    s.next += 1;
+    let turn = s.next;
+    writeln!(s.stdin, "{}", json!({"id": turn, "cmd": "prompt", "text": "slow hello"})).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    writeln!(s.stdin, "{}", json!({"cmd": "interrupt"})).unwrap();
+    s.wait(|v| v["type"] == "result" && v["id"] == json!(turn), "interrupted prompt result");
+    let before = hits.load(Ordering::SeqCst);
+    let after = drain(&s, 2500);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "interrupt stops automatic recovery: {after:?}");
+    assert!(!after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")));
+    let g = s.goal();
+    assert_eq!(g["goal"], "interrupted goal", "the goal survives an interrupt: {g}");
+    assert_eq!(g["state"], "interrupted", "{g}");
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// A real background job launched by the mock SSE tool (`exit 3`) is registered as supervised
+/// work, triggers one bounded recovery wake, and its failure can never be approved by the
+/// done-check.
+#[test]
+fn a_real_failed_background_job_wakes_the_goal_once_without_completing_it() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("supervised-real-fail", hits.clone(), "NO", 0);
+    let mut s = start(&h, None);
+    s.cmd(json!({"cmd": "goal", "text": "run the failing job and recover"}));
+    assert_eq!(s.cmd(json!({"cmd": "prompt", "text": "please launch-failing-job"}))["ok"], true);
+    let frames = wait_notice(&s, "goal recovery (attempt 1/3)", 10_000);
+    let g = s.goal();
+    assert_eq!(g["goal"], "run the failing job and recover", "the goal is not completed: {g}");
+    assert!(
+        g["supervisor"]["failed"].as_u64().unwrap_or(0) >= 1,
+        "the failed background job is tracked: {g}"
+    );
+    assert!(!frames.is_empty(), "the recovery cue reached the client");
+    // let the one recovery turn actually run, then verify no duplicate follows in the window
+    std::thread::sleep(Duration::from_millis(1000));
+    let before = hits.load(Ordering::SeqCst);
+    assert_eq!(before, 3, "tool-call turn (2 requests) + one recovery turn, no done-check");
+    let quiet = drain(&s, 2600);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "no duplicate recovery turn inside the retry window: {quiet:?}");
+    assert!(!quiet.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")));
+    assert_eq!(s.goal()["goal"], "run the failing job and recover");
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }

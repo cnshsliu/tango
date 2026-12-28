@@ -5886,10 +5886,12 @@ impl App {
         self.background_rows.clear();
     }
 
+    /// Running **job** items only — services, watchers and persistent resources stay out of
+    /// the badge and the pinned strip, but remain visible and manageable in the panel.
     fn background_running_count(&self) -> usize {
         self.background_items
             .values()
-            .filter(|i| i.status == BgStatus::Running)
+            .filter(|i| i.status == BgStatus::Running && !i.is_resource())
             .count()
     }
 
@@ -5899,13 +5901,14 @@ impl App {
         self.animations && (self.busy || self.background_running_count() > 0)
     }
 
-    /// Running items in the same newest-first order as the Background Center's Running
-    /// section, for the pinned strip above the input box.
+    /// Running **job** items in the same newest-first order as the Background Center's Running
+    /// section, for the pinned strip above the input box. Services, watchers and persistent
+    /// resources are excluded — they stay only in the panel.
     fn background_running_items(&self) -> Vec<&BgWorkItem> {
         let mut items: Vec<&BgWorkItem> = self
             .background_items
             .values()
-            .filter(|i| i.status == BgStatus::Running)
+            .filter(|i| i.status == BgStatus::Running && !i.is_resource())
             .collect();
         items.sort_by(|a, b| {
             b.started_at
@@ -5973,12 +5976,12 @@ impl App {
         (rows + 2).min(term_h / 4).max(3)
     }
 
-    /// Unread finished items, the way the default panel would show them: the badge
+    /// Unread **finished job** items, the way the default panel would show them: the badge
     /// speaks for the panel, so the same directory filter applies — unread finished
     /// work outside this directory waits for `d`, like the panel's unread section.
     /// `background_all_dirs` does not widen the badge: it describes the view you get
-    /// by clicking it. Running is counted separately and globally, because the panel
-    /// never hides running either.
+    /// by clicking it. Services, watchers and persistent resources are excluded entirely
+    /// from the badge (running or finished) — they only live in the panel.
     ///
     /// Returns `(failed, finished)` unread counts in this directory: a failed row draws
     /// `✗`, every other unread finish (an unhandled `notify` completion) draws `✓`.
@@ -5986,7 +5989,7 @@ impl App {
         let mut failed = 0;
         let mut finished = 0;
         for i in self.background_items.values() {
-            if i.status == BgStatus::Running || !i.unread {
+            if i.status == BgStatus::Running || !i.unread || i.is_resource() {
                 continue;
             }
             if let Some(cwd) = &self.serve_cwd {
@@ -6080,8 +6083,8 @@ impl App {
         }
     }
 
-    /// The panel's drawn lines: Running / Unread finished / History sections, each row an
-    /// item uid. Running ignores directory filtering; history defaults to the cwd.
+    /// The panel's drawn lines: Running / Services / Unread finished / History sections,
+    /// each row an item uid. Running ignores directory filtering; history defaults to the cwd.
     fn background_panel_rows(&self) -> Vec<BgPanelRow> {
         let mut items: Vec<&BgWorkItem> = self
             .background_items
@@ -6098,10 +6101,15 @@ impl App {
                 .cmp(&a.started_at)
                 .then_with(|| a.uid.cmp(&b.uid))
         });
-        let running: Vec<&BgWorkItem> = items
+        let running_jobs: Vec<&BgWorkItem> = items
             .iter()
             .copied()
-            .filter(|i| i.status == BgStatus::Running)
+            .filter(|i| i.status == BgStatus::Running && !i.is_resource())
+            .collect();
+        let services: Vec<&BgWorkItem> = items
+            .iter()
+            .copied()
+            .filter(|i| i.status == BgStatus::Running && i.is_resource())
             .collect();
         let unread: Vec<&BgWorkItem> = items
             .iter()
@@ -6114,12 +6122,19 @@ impl App {
             .filter(|i| i.status != BgStatus::Running && !i.unread)
             .collect();
         let mut rows = Vec::new();
-        if !running.is_empty() {
+        if !running_jobs.is_empty() {
             rows.push(BgPanelRow::Section(tr!(
                 "运行中 ({})" | "Running ({})",
-                running.len()
+                running_jobs.len()
             )));
-            rows.extend(running.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+            rows.extend(running_jobs.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+        }
+        if !services.is_empty() {
+            rows.push(BgPanelRow::Section(tr!(
+                "服务/资源 ({})" | "Services/Resources ({})",
+                services.len()
+            )));
+            rows.extend(services.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
         }
         if !unread.is_empty() {
             rows.push(BgPanelRow::Section(tr!(
@@ -6381,6 +6396,8 @@ impl App {
                 BgAction::Session(it.uid.clone()),
             ));
         }
+        // Services, watchers and persistent resources can still be stopped, even if they
+        // are excluded from the Running badge/count.
         if it.status == BgStatus::Running {
             actions.push((
                 t("[停止]", "[Stop]").to_string(),
@@ -36967,6 +36984,24 @@ mod tests {
         })
     }
 
+    fn bg_item_with_resource(
+        uid: &str,
+        id: &str,
+        kind: &str,
+        title: &str,
+        cwd: &str,
+        status: &str,
+        resource_kind: &str,
+    ) -> Value {
+        json!({
+            "uid": uid, "id": id, "kind": kind, "title": title, "cwd": cwd,
+            "status": status, "startedAt": "2026-12-19T00:00:00Z",
+            "logFile": format!("/tmp/{uid}.log"),
+            "sessionId": Value::Null, "unread": false, "onComplete": "notify",
+            "resourceKind": resource_kind
+        })
+    }
+
     fn live_finish(app: &mut App, serve: &mut Serve, uid: &str, resume: bool) {
         for (event, status) in [("started", "running"), ("finished", "done")] {
             let mut item = bg_item(uid, "p4", "process", "cargo test", "/w", status);
@@ -37851,6 +37886,118 @@ mod tests {
             Some("BG ▶1 · ✗1 · ✓1"),
             "running first, then failures, then notify results"
         );
+    }
+
+    #[test]
+    fn bg_badge_and_strip_exclude_services_watchers_and_persistent() {
+        let mut app = App::new();
+        app.serve_cwd = Some("/w".into());
+        // two jobs and three resources, all running
+        app.background_items.insert(
+            "task:job1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "task:job1", "id": "job1", "kind": "bg", "title": "build", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "unread": false, "onComplete": "notify"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:1:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:1:1", "id": "1", "kind": "process", "title": "test", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:01:00Z",
+                "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:svc:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:svc:1", "id": "svc", "kind": "process", "title": "dev server",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:02:00Z",
+                "resourceKind": "service", "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:watch:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:watch:1", "id": "watch", "kind": "process", "title": "watcher",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:03:00Z",
+                "resourceKind": "watcher", "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:persistent:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:persistent:1", "id": "persistent", "kind": "process",
+                "title": "database", "cwd": "/w", "status": "running",
+                "startedAt": "2026-12-19T00:04:00Z", "resourceKind": "persistent",
+                "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        // badge counts only the two jobs
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶2"));
+        // the pinned strip takes only the two jobs too
+        let running = app.background_running_items();
+        assert_eq!(running.len(), 2);
+        assert!(running.iter().all(|i| !i.is_resource()));
+        // all five are visible in the panel, however
+        assert_eq!(app.background_visible_uids().len(), 5);
+        // and all five are manageable: running resources still get a Stop action
+        for uid in [
+            "task:job1",
+            "process:1:1",
+            "process:svc:1",
+            "process:watch:1",
+            "process:persistent:1",
+        ] {
+            let it = app.background_items.get(uid).unwrap();
+            assert!(
+                app.background_row_actions(it)
+                    .iter()
+                    .any(|(_, a)| matches!(a, BgAction::Stop(_))),
+                "{uid} is running and must offer Stop"
+            );
+        }
+        // a finished resource does not raise the unread badge either
+        app.background_items.get_mut("process:svc:1").unwrap().status = BgStatus::Done;
+        app.background_items.get_mut("process:svc:1").unwrap().unread = true;
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG ▶2"),
+            "the done service does not add ✓"
+        );
+    }
+
+    #[test]
+    fn bg_services_only_never_raise_badge_or_strip() {
+        let mut app = App::new();
+        app.background_items.insert(
+            "process:svc:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:svc:1", "id": "svc", "kind": "process", "title": "api",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "resourceKind": "service", "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.background_badge_text(), None, "a service alone is silent");
+        assert!(!app.background_badge_visible());
+        assert!(app.background_running_items().is_empty());
+        // but it is in the panel and can be stopped
+        assert_eq!(app.background_visible_uids(), vec!["process:svc:1"]);
+        let it = app.background_items.get("process:svc:1").unwrap();
+        assert!(app
+            .background_row_actions(it)
+            .iter()
+            .any(|(_, a)| matches!(a, BgAction::Stop(_))));
+        // and it still wants the animation tick while running
+        app.animations = true;
+        assert!(!app.wants_animation(), "services do not spin the thinking wave");
     }
 
     #[test]
@@ -39788,6 +39935,27 @@ mod tests {
         );
         assert!(app.background_manage);
         shot("background-center-running", &mut app);
+
+        // resources: services, watchers and persistent run alongside jobs — the badge
+        // counts jobs only, the panel shows all five and offers Stop on each
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:job1", "job1", "bg", "build", "/w", "running"),
+                bg_item("process:1:1", "1", "process", "test", "/w", "running"),
+                bg_item_with_resource("process:svc:1", "svc", "process", "dev server", "/w", "running", "service"),
+                bg_item_with_resource("process:watch:1", "watch", "process", "watcher", "/w", "running", "watcher"),
+                bg_item_with_resource("process:db:1", "db", "process", "database", "/w", "running", "persistent")
+            ], "running": 5, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶2"));
+        assert_eq!(app.background_visible_uids().len(), 5);
+        shot("background-center-resources", &mut app);
 
         // unread: one live completion nobody has looked at, driven through the real
         // frame path — `started` then `finished` — not a hand-inserted done row
