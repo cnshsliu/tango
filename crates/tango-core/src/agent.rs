@@ -776,6 +776,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// made of — so a bill from here can be checked against the provider's statement.
     pub fn bill(&self) -> SessionBill {
         let entries = self.st().visible_entries();
+        let bill_models = self.model_chain_for_bill();
         let mut usage = [0u64; 4];
         let mut calls = 0u64;
         let mut total_usd = 0.0f64;
@@ -796,9 +797,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 .get("model")
                 .and_then(|v| v.as_str())
                 .and_then(|id| {
-                    self.model_chain_for_bill()
-                        .into_iter()
+                    bill_models
+                        .iter()
                         .find(|s| s["id"].as_str() == Some(id))
+                        .cloned()
                 })
                 .unwrap_or_else(|| self.model());
             let c = crate::cost::cost_usd(&spec, u);
