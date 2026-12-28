@@ -445,11 +445,25 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
   the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
   ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
-  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
+  (`{text,maxRounds,paused,rounds,supervisor}`): text, cap, round state, supervisor state and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail). A queued
   auto-continuation is retired by `/goal off`, `pause`, a new goal or an external adopt: it carries the
   goal's generation, and one whose generation is stale is dropped at the head of the queue without a
-  model call, so `off` really ends the goal.
+  model call, so `off` really ends the goal. Goal supervision: while an explicit goal is active,
+  background `job`s with the `continue` policy are tracked by stable process uid (command+cwd is kept
+  only as a hash, never raw; `service`/`watcher` resources are tracked separately and released on
+  goal done/off/new; `notify` jobs and `persistent` resources are skipped). The done-check is
+  suppressed while supervised jobs are active or failed. A failed verdict itself can be checked
+  again. While a replacement job runs, retries do not consume another attempt. A YES cannot clear an outstanding
+  failure; only a later successful job with the exact same command+cwd fingerprint clears it. A
+  failure schedules bounded recovery on the 2s idle slot through the serial queue (3 attempts,
+  10s apart, counter persisted before dispatch, never before the first user prompt after a restart,
+  no duplicate in-flight turn), and exhaustion pauses the goal with `state: "blocked"` and a
+  `blockedReason`. `?choice` questions, budget pauses, `/goal pause`, interrupt, pending permission
+  or secret gates and `/discuss` all hold recovery. Restored active work is marked unknown/failed
+  pending verification and commands are never blindly re-run. Limitations: verification only sees
+  background `job` processes registered by this serve instance; a foreground re-run does not clear
+  a failure, and services/watchers are not counted as goal work or blockers.
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
   are the API's own and differ per model, so tango offers what the current one takes — `low | medium |
@@ -656,7 +670,7 @@ transition is an event.
 The TUI applies the frame at once, without a prompt: `started` puts the item (running) in the
 cache, the badge and the panel (no notice); `finished` updates it and appends one chat notice,
 `✓` for `done` or `✗` for `failed`/`stopped`/`unknown`,
-with the display id and the redacted title, never the log (only for a shell process or a `/bg`
+with the display id and a one-row preview of the redacted title, never the log. Single-click the notice or press Ctrl+O for the latest expandable entry to view the full redacted command; Esc closes it (only for a shell process or a `/bg`
 task: `/subagent` and `task` workers keep the serve's own richer notice — `⑂ subagent … 完成：…`
 summary, `⑂ 后台 … 完成 · … /resume …` — as the single line, so a completion never prints two). A `finished` frame for an item not
 seen live (old-history replay) updates the cache/history quietly, and a repeated `finished` frame
@@ -1062,7 +1076,15 @@ prints shows up in `process_logs` and in `tango bg`. A backgrounded call may car
 (the bash tool's parameter): `"continue"` (default) offers the result to the model at a safe
 boundary; `"notify"` only updates the Background Center (and its ✓/✗ notice), with
 `pendingReconcile: false` on its `background` frame. Anything else is refused before any process
-starts (`bash: onComplete must be notify or continue`); a foreground call ignores it. When tango
+starts (`bash: onComplete must be notify or continue`); a foreground call ignores it. A
+backgrounded call may also pass `resourceKind` — `"job"` (default), `"service"`, `"watcher"`
+or `"persistent"` — and `dependsOn` (process ids such as `p1`); invalid values are refused before
+any spawn. On Unix backgrounded commands run under `set -o pipefail`, so `cargo test | tail` keeps
+the failing exit status. The serve owns these resources: temporary `service`/`watcher` instances
+it started are reclaimed after every dependency/consumer exits plus a 5-minute idle grace, and
+only through the process table identity (never PID/command matching); `job` and `persistent` are
+never auto-reaped. Services and watchers are shown in the Background Center but excluded from the
+`running` work count (reported separately as `resources`). When tango
 exits (serve shutdown, a one-shot or a task run ending) it stops every background process it
 started: SIGTERM to the whole tree, SIGKILL after 2 s for whatever is still running.
 
@@ -2021,7 +2043,10 @@ Defaults to `--program tango --model swarm/runtime`. This selects the sandbox-on
 (`TANGO_SWARM_MODEL_STDIO=1`); the wrapper retains the session token and forwards only model
 frames to `model.request`. When `swarm.modelProxy` is configured the Runtime authorizes the
 request and returns the SSE body; if unset or refused the call fails closed with a generic child
-error and there is no network fallback. An explicit other model selects direct program invocation. Unix sandbox profiles
+error and there is no network fallback. Task audit keeps only a bounded safe reason code such as
+`model_proxy_not_configured`, `model_secret_unavailable`, or `model_request_rejected`; raw RPC
+messages, credential-shaped text and provider response bodies never enter the child reply or
+failure evidence. An explicit other model selects direct program invocation. Unix sandbox profiles
 also mask detected Runtime state and host Tango configuration files.
 `worker agent-loop` repeats under lease renewal and Runtime
 supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANGO_HOME`
@@ -2029,7 +2054,13 @@ supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANG
 `env`, `config.json`, gateway settings or model catalogs from the user's home. In particular,
 providers that depend on those files are not automatically available. The HTTP Secret Broker
 is a separate interface, not an automatic model adapter. A temporary home alone is not an OS
-filesystem sandbox.
+filesystem sandbox. Every task-worker invocation renews its assigned lease synchronously before
+spawning the child, then continues the normal five-second renewal/watch cycle. Starting a driver
+late in the lease lifetime therefore extends a still-valid lease instead of letting the first
+model request cross its old expiry; an already-expired, revoked, or paused lease still fails closed
+before the child starts. The startup response must name the same `leaseId` and a future
+`expiresAtMs`; an empty response, missing/mismatched identity, or non-extending expiry is rejected
+instead of being mistaken for a successful renewal.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),
@@ -2105,7 +2136,11 @@ private `~/.tango/env` file with 0600 ownership/permission checks, or `source: "
 reads the Runtime process environment). Values are never stored in SQLite, event payloads, audit
 rows, backups or Worker environments, and there is no protocol method returning plaintext values;
 `secret.list` reports reference metadata plus `available`, while `secret.revoke` removes the
-reference.
+reference. With `source: "environment"`, the value must be present in the **Runtime process**
+environment, not merely in the shell that creates the Swarm or registers the reference. A dummy
+non-secret value is sufficient for an open loopback provider. If it is absent, `secret.list` reports
+`available: false` and `model.request` fails before creating an Action Ledger intent or contacting
+the provider.
 
 `broker.request {secretName, swarmId, memberId, taskId?, url, method?, body?, idempotencyKey?}`
 performs an outbound HTTP or HTTPS request inside the Runtime process: it validates the member

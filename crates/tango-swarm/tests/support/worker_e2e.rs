@@ -733,6 +733,10 @@ exit 0
         reason.contains("model relay failed"),
         "task failure reason should name the relay: {reason}"
     );
+    assert!(
+        reason.contains("model_proxy_not_configured"),
+        "the audit side keeps a safe diagnostic reason code: {reason}"
+    );
     for leaked in ["model.request", "unknown method", "TANGO_MODEL_V1"] {
         assert!(
             !reason.contains(leaked),
@@ -819,6 +823,9 @@ exit 0
         let (mut stream, _) = listener.accept().unwrap();
         let raw = read_request(&mut stream);
         *cap.lock().unwrap() = raw;
+        // Keep the request open beyond the deliberately shortened initial lease. A worker that
+        // does not renew synchronously at startup loses its lease before this answer arrives.
+        std::thread::sleep(Duration::from_millis(3000));
         let sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello-e2e\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
@@ -860,6 +867,22 @@ exit 0
         "allowedHosts":[format!("127.0.0.1:{port}")],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
     })).unwrap();
 
+    let assignment = c
+        .request(
+            "worker.assignment",
+            json!({"swarmId":swarm_id,"memberId":member_id}),
+        )
+        .unwrap()["assignment"]
+        .clone();
+    c.request(
+        "lease.renew",
+        json!({
+            "leaseId":assignment["leaseId"],
+            "fencingToken":assignment["fencingToken"],
+            "ttlMs":2000
+        }),
+    )
+    .unwrap();
     let out = Command::new(bin())
         .args([
             "worker", "agent", "--root", root_path.to_str().unwrap(),

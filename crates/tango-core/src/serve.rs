@@ -92,6 +92,9 @@ struct Stats {
     sub_cost: f64,
 }
 
+#[path = "serve_supervisor.rs"]
+mod supervisor;
+
 #[derive(Default)]
 struct Goal {
     text: Option<String>,
@@ -102,6 +105,10 @@ struct Goal {
     /// auto-continuation carries the gen it was enqueued with, and one whose gen is stale is
     /// retired at the head of the queue instead of spending a model call on a goal that moved on
     gen: u32,
+    /// Recovery state for the Background Center’s continue policy.  It lets a
+    /// failure produce a bounded retry without treating a failed background job as
+    /// completion.  Persisted with the goal file so a restart can recover safely.
+    supervisor: supervisor::Supervisor,
 }
 
 /// Everything both lanes read or change.
@@ -153,6 +160,8 @@ pub struct Serve {
     warming: Shared<tools2::Warming>,
     /// how the last finished turn stopped (a prediction follows only a clean one)
     last_stop: Mutex<String>,
+    /// serializes the 2s goal supervisor tick
+    supervisor_tick_lock: Mutex<()>,
     /// the model switch one prompt borrowed (`/model <id> <prompt>`, `/smart`, `/fast`,
     /// `/lastmodel`): restored when that turn ends, so the session's own model is untouched
     one_shot: Mutex<Option<OneShotRun>>,
@@ -2139,6 +2148,7 @@ pub fn run(mut args: Args) -> i32 {
         checking_subtasks: AtomicBool::new(false),
         warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
         last_stop: Mutex::new(String::new()),
+        supervisor_tick_lock: Mutex::new(()),
         one_shot: Mutex::new(None),
     });
     run_serve(sv, args, config, mcp, moved_from, model_note, lock_file)
@@ -2789,6 +2799,27 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
         }}));
     }
 
+    /// Advance the serial queue after one prompt slot finishes or is retired. Returns whether
+    /// the worker is now idle. Shared by the normal end of a prompt and stale-generation drops
+    /// so a retired continuation never wedges the queue.
+    fn advance_prompt_queue(self: &Arc<Self>) -> bool {
+        let idle = {
+            let mut f = self.flow.lock().unwrap();
+            if f.queued.is_empty() {
+                f.running_text = None;
+                f.in_flight = false;
+            } else {
+                let (t, _) = f.queued.remove(0);
+                f.running_text = Some(t);
+            }
+            !f.in_flight
+        };
+        if idle {
+            self.check_subtasks_later();
+        }
+        idle
+    }
+
     fn prompt(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
         // a queued goal continuation whose goal moved on since it was enqueued (/goal off,
         // pause, a new goal, an external adopt): retire it at the head of the queue — no
@@ -2798,6 +2829,10 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
             .is_some_and(|g| self.goal.lock().unwrap().gen != g as u32);
         if stale_goal {
             self.ok(cmd, json!({"goalRetired": true}));
+            let idle = self.advance_prompt_queue();
+            if idle {
+                self.pump_auto();
+            }
             return;
         }
         let text = cmd["text"].as_str().unwrap_or("").to_string();
@@ -2814,7 +2849,14 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
             })
             .unwrap_or_default();
         if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
+            let idle = self.advance_prompt_queue();
+            if idle {
+                self.pump_auto();
+            }
             return self.fail(cmd, "prompt: empty text");
+        }
+        if cmd["auto"] != json!(true) {
+            self.prepare_goal_for_user_prompt();
         }
         // The budget pause's own answers (P0-1). The pause ends the turn with a `?choice`, so the
         // person answers it the way they answer any other: with their next message. Three of the
@@ -2857,20 +2899,7 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
         if let Some(a) = auto_turn {
             self.auto_feedback(&a);
         }
-        let idle = {
-            let mut f = self.flow.lock().unwrap();
-            if f.queued.is_empty() {
-                f.running_text = None;
-                f.in_flight = false;
-            } else {
-                let (t, _) = f.queued.remove(0);
-                f.running_text = Some(t);
-            }
-            !f.in_flight
-        };
-        if idle {
-            self.check_subtasks_later();
-        }
+        let idle = self.advance_prompt_queue();
         // the prediction rides on the worker like any turn: never concurrent with one
         // no guesses of a next reply while a discussion is on: the only next step offered is
         // the discussion's own "理解正确，请执行" row, and a second suggestion would crowd it
@@ -3099,15 +3128,50 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
             Err(_) => *self.last_stop.lock().unwrap() = String::new(),
         }
         // The claimed background batch's receipt: recorded only when this turn succeeded and
-        // was not interrupted. An error, a content block, an abort or a hook-blocked prompt
-        // leaves every uid pending, to be offered again.
+        // was not interrupted. An error, a content block, an abort, a `?choice` question, a
+        // budget pause or a hook-blocked prompt leaves every uid pending, to be offered again.
         let bg_interrupted = self.abort.load(Ordering::SeqCst)
             || matches!(&r, Ok(m) if m["stopReason"].as_str() == Some("aborted"));
+        let result_text: String = match &r {
+            Ok(m) => m["content"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|b| b["type"] == "text")
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        };
+        let turn_choice = !result_text.is_empty()
+            && crate::markers::strip_choice_blocks(&result_text) != result_text;
+        let budget_paused = {
+            let lv = self.live.lock().unwrap();
+            let spent = crate::cost::usd_to_cny(lv.total_cost_usd, crate::cost::cny_rate());
+            !lv.budget_ignored
+                && crate::budget::verdict(spent, &lv.budget) == crate::budget::Verdict::Pause
+        };
+        let turn_failed = r.is_err()
+            || matches!(
+                &r,
+                Ok(m) if matches!(
+                    m["stopReason"].as_str(),
+                    Some("aborted" | "content_filter" | "error" | "omit_images")
+                )
+            );
         let bg_ok = matches!(
             &r,
-            Ok(m) if !matches!(m["stopReason"].as_str(), Some("aborted" | "content_filter" | "error" | "omit_images")) && !bg_interrupted
+            Ok(m) if !matches!(m["stopReason"].as_str(), Some("aborted" | "content_filter" | "error" | "omit_images"))
+                && !bg_interrupted
+                && !turn_choice
+                && !budget_paused
         );
         self.settle_background(agent, bg_ok);
+        // A question, budget pause or failed turn must not bypass supervision or clear a
+        // failed background item silently. Interrupts are respected and do not count as failures.
+        self.note_goal_turn_outcome(turn_failed && !bg_interrupted, turn_choice, budget_paused);
         if cmd["reconcile"].is_array() && cmd["waitForOutcome"] == true {
             self.ok(cmd, json!({
                 "started": true, "batch": cmd["reconcile"],
@@ -3435,7 +3499,11 @@ fn run_serve(
     // never a second message from the 2s poll.
     crate::processes::on_start({
         let out = sv.out.clone();
+        let weak = Arc::downgrade(&sv);
         Arc::new(move |p: &crate::processes::BgProcess| {
+            if let Some(sv) = weak.upgrade() {
+                sv.supervise_process_start(p);
+            }
             let item = crate::background::process_item(p);
             out.send(crate::background::background_frame("started", &item));
         })
@@ -3443,7 +3511,11 @@ fn run_serve(
     crate::processes::on_finish({
         let out = sv.out.clone();
         let coordination = sv.background.coordination.clone();
+        let weak = Arc::downgrade(&sv);
         Arc::new(move |p: &crate::processes::BgProcess| {
+            if let Some(sv) = weak.upgrade() {
+                sv.supervise_process_finish(p);
+            }
             let item = crate::background::finished_process_item(p);
             // a live finish settles its unread marker in persisted coordination (the source of
             // truth for list/show replies and restarts) before the frame goes out: only a
@@ -3603,6 +3675,11 @@ fn run_serve(
                         svw.settle_background(&mut agent, false);
                         if !cmd["id"].is_null() {
                             svw.out.send(json!({"type": "result", "id": cmd["id"], "ok": false, "error": "interrupted (dropped from queue)"}));
+                        }
+                        // retire this queue slot too, or the stale retirement wedges the flow
+                        let idle = svw.advance_prompt_queue();
+                        if idle {
+                            svw.pump_auto();
                         }
                         continue;
                     }
@@ -3822,6 +3899,16 @@ impl Serve {
                     self.receive_mail();
                     self.merge_inbox();
                 }
+                // Reap owned temporary resources and advance bounded goal recovery at a safe
+                // idle boundary every 2s.
+                let idle = {
+                    let f = self.flow.lock().unwrap();
+                    !f.in_flight && f.queued.is_empty()
+                };
+                if idle {
+                    crate::processes::reap_idle_resources(now_ms());
+                }
+                self.supervisor_tick();
                 self.check_subtasks();
                 ticks += 1;
                 if ticks >= 10 {
@@ -3951,7 +4038,9 @@ impl Serve {
             f.gen += 1;
         }
         // the goal stays: an interrupt stops this round (and its auto-continuation), not the
-        // goal — /goal off is how a goal ends
+        // goal — /goal off is how a goal ends. Automatic failure recovery stays off until the
+        // next explicit user prompt or /goal resume.
+        self.mark_goal_interrupted();
         self.stop_loop();
         self.abort.store(true, Ordering::SeqCst);
     }

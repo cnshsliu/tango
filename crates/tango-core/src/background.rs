@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+fn job_kind() -> String { "job".into() }
+fn is_job(kind: &String) -> bool { kind == "job" }
+
 const STATE_FILE: &str = "background-state.json";
 const LOCK_FILE: &str = "background-state.lock";
 const STATE_VERSION: u32 = 1;
@@ -52,6 +55,8 @@ pub enum OnComplete {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BgWorkItem {
+    #[serde(default = "job_kind", skip_serializing_if = "is_job")]
+    pub resource_kind: String,
     pub uid: String,
     pub id: String,
     pub kind: BgKind,
@@ -75,6 +80,10 @@ pub fn process_uid(pid: u32, started_at_ms: u64) -> String {
 }
 
 impl BgWorkItem {
+    pub fn is_resource(&self) -> bool {
+        matches!(self.resource_kind.as_str(), "service" | "watcher" | "persistent")
+    }
+
     /// The protocol JSON shape emitted in serve frames and returned by `background_list`/`show`.
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
@@ -162,6 +171,7 @@ pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
         process_status(p.exit_code.map(i64::from), p.signal.as_deref())
     };
     BgWorkItem {
+        resource_kind: p.resource_kind.clone(),
         uid: process_uid(p.pid, p.started_at),
         id: p.id.clone(),
         kind: BgKind::Process,
@@ -229,6 +239,7 @@ pub fn result_item(result: &serde_json::Value) -> BgWorkItem {
         _ => format!("process-result:{id}:{}", ended.unwrap_or(0)),
     };
     BgWorkItem {
+        resource_kind: "job".into(),
         uid,
         id,
         kind: BgKind::Process,
@@ -305,6 +316,7 @@ pub fn registry_item(t: &serde_json::Value) -> BgWorkItem {
         .and_then(|v| v.as_i64())
         .and_then(|n| u32::try_from(n).ok());
     BgWorkItem {
+        resource_kind: "job".into(),
         uid: format!("task:{id}"),
         id,
         kind,
@@ -335,6 +347,7 @@ pub fn worker_session_item(meta: &serde_json::Value) -> BgWorkItem {
     let id = s("id");
     let log = crate::paths::sessions_dir().join(format!("{id}.jsonl"));
     BgWorkItem {
+        resource_kind: "job".into(),
         uid: format!("worker:{parent}:{id}"),
         id: id.clone(),
         kind: BgKind::Task,
@@ -825,7 +838,7 @@ fn open_private_new(path: &Path) -> io::Result<File> {
 
 /// Write a temp file owner-only, with a process-unique name, then rename it over `path`.
 /// The temp file is removed on any failure after creation.
-fn write_atomic_private(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic_private(root: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut attempt = 0u32;
     let (tmp, mut file) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -909,6 +922,7 @@ mod tests {
         let root = temp_root("attention");
         let mut co = Coordination::load(&root);
         let item = |uid: &str, kind: BgKind, status: BgStatus, on: OnComplete| BgWorkItem {
+            resource_kind: "job".into(),
             uid: uid.to_string(),
             id: "p1".into(),
             kind,
@@ -1024,6 +1038,7 @@ mod tests {
 
     fn full_item() -> BgWorkItem {
         BgWorkItem {
+            resource_kind: "job".into(),
             uid: "process:42:1000".into(),
             id: "p1".into(),
             kind: BgKind::Process,
@@ -1065,6 +1080,7 @@ mod tests {
         );
 
         let finished = BgWorkItem {
+            resource_kind: "job".into(),
             uid: "task:bg-abc".into(),
             id: "bg-abc".into(),
             kind: BgKind::Bg,
@@ -1405,6 +1421,8 @@ mod tests {
             output: String::new(),
             dropped: 0,
             on_complete: "continue".into(),
+            resource_kind: "job".into(),
+            depends_on: Vec::new(),
         }
     }
 

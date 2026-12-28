@@ -460,6 +460,35 @@ fn classify_renew(result: Result<Value, String>) -> Result<bool, String> {
     }
 }
 
+/// Startup is stricter than the background writer check: a successful RPC must prove the exact
+/// lease was extended. An empty or malformed success response is not write authority.
+pub(crate) fn classify_initial_renewal(
+    result: Result<Value, String>,
+    expected_lease_id: &str,
+    now_ms: i64,
+) -> Result<bool, String> {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => return Err(format!("lease renewal failed: {error}")),
+    };
+    match classify_renew(Ok(value.clone())) {
+        Ok(false) => {}
+        Ok(true) => return Ok(true),
+        Err(reason) => return Err(reason),
+    }
+    if value.get("leaseId").and_then(Value::as_str) != Some(expected_lease_id) {
+        return Err("lease renewal returned a mismatched lease id".into());
+    }
+    let expires_at = value
+        .get("expiresAtMs")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "lease renewal response is missing expiresAtMs".to_string())?;
+    if expires_at <= now_ms {
+        return Err("lease renewal did not extend the lease expiry".into());
+    }
+    Ok(false)
+}
+
 fn response_requests_pause(value: &Value) -> bool {
     let nested = ["lease", "state"].iter().filter_map(|key| value.get(*key));
     std::iter::once(value).chain(nested).any(|candidate| {
@@ -709,6 +738,30 @@ mod tests {
         assert!(!guard.pause_requested());
         assert_eq!(terminations.load(Ordering::SeqCst), 0);
         guard.stop();
+    }
+
+    #[test]
+    fn initial_renewal_requires_matching_lease_and_future_expiry() {
+        let valid = json!({"leaseId":"l1","expiresAtMs":2000});
+        assert_eq!(
+            classify_initial_renewal(Ok(valid), "l1", 1000).unwrap(),
+            false
+        );
+        for bad in [
+            json!({}),
+            json!({"leaseId":"other","expiresAtMs":2000}),
+            json!({"leaseId":"l1"}),
+            json!({"leaseId":"l1","expiresAtMs":1000}),
+        ] {
+            let err = classify_initial_renewal(Ok(bad.clone()), "l1", 1000)
+                .expect_err(&format!("malformed renewal must fail closed: {bad}"));
+            assert!(!err.is_empty());
+        }
+        let paused = json!({"leaseId":"l1","expiresAtMs":1000,"pauseRequested":true});
+        assert_eq!(
+            classify_initial_renewal(Ok(paused), "l1", 1000).unwrap(),
+            true
+        );
     }
 
     #[test]

@@ -88,7 +88,16 @@ model turn at the next safe idle boundary of the TUI, ACP adapter or desktop win
 needing another "continue" from you (busy turns, drafts and dialogs wait; `notify` never starts
 a turn); `/stop` stops what you point it
 at (a `task` worker has no stop command, and its row says so instead of claiming a stop).
-Model roles (`/agents`) put each on a model of its own.
+Background work is classified as `job` (default), `service`, `watcher` or `persistent`, and a
+started resource may name `dependsOn` process ids; temporary `service`/`watcher` resources owned
+by the serve are reclaimed after their dependencies exit and an idle grace period, while
+`persistent` resources and `job`s are never auto-reaped. Services and watchers stay visible in
+the Background Center but are counted as resources, not as running work. On Unix a backgrounded
+bash command runs with `pipefail` so a failed pipeline stage is not hidden by a successful
+consumer. While an explicit `/goal` is active, failed `continue` jobs trigger a bounded,
+persisted supervisor recovery (at most 3 attempts, 10s apart, never before the first user prompt
+after a restart); a model YES cannot clear an outstanding failure, and exhaustion pauses the goal
+with a visible blocked reason. Model roles (`/agents`) put each on a model of its own.
 
 **🔁 Scheduled tasks** — ask in plain words: "每两小时检查一次 CI，有失败发飞书". Stored in
 `~/.tango/tasks.json`, run by any open tango window while it runs (one elected with a lock, so

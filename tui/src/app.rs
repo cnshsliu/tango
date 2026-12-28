@@ -5189,6 +5189,16 @@ impl App {
                 self.chat_last_click = None;
                 return;
             }
+            // Background completion notices are single-click disclosures. Resolve the
+            // displayed row back to its source even when another turn is folded.
+            if let Some((li, _, _)) = self.chat_line_hit(row, column, chat_y)
+                && let Some(line) = self.chat_lines().get(li)
+                && line.notice && line.call.is_some()
+            {
+                self.open_line_viewer_quiet(line.source_index);
+                self.chat_last_click = None;
+                return;
+            }
             // a click on a ⚙ sub-agent task row toggles its inline log window
             if let Some(key) = self.task_row_key_at(row, chat_y) {
                 self.toggle_task_log(&key);
@@ -5886,10 +5896,12 @@ impl App {
         self.background_rows.clear();
     }
 
+    /// Running **job** items only — services, watchers and persistent resources stay out of
+    /// the badge and the pinned strip, but remain visible and manageable in the panel.
     fn background_running_count(&self) -> usize {
         self.background_items
             .values()
-            .filter(|i| i.status == BgStatus::Running)
+            .filter(|i| i.status == BgStatus::Running && !i.is_resource())
             .count()
     }
 
@@ -5899,13 +5911,14 @@ impl App {
         self.animations && (self.busy || self.background_running_count() > 0)
     }
 
-    /// Running items in the same newest-first order as the Background Center's Running
-    /// section, for the pinned strip above the input box.
+    /// Running **job** items in the same newest-first order as the Background Center's Running
+    /// section, for the pinned strip above the input box. Services, watchers and persistent
+    /// resources are excluded — they stay only in the panel.
     fn background_running_items(&self) -> Vec<&BgWorkItem> {
         let mut items: Vec<&BgWorkItem> = self
             .background_items
             .values()
-            .filter(|i| i.status == BgStatus::Running)
+            .filter(|i| i.status == BgStatus::Running && !i.is_resource())
             .collect();
         items.sort_by(|a, b| {
             b.started_at
@@ -5973,12 +5986,12 @@ impl App {
         (rows + 2).min(term_h / 4).max(3)
     }
 
-    /// Unread finished items, the way the default panel would show them: the badge
+    /// Unread **finished job** items, the way the default panel would show them: the badge
     /// speaks for the panel, so the same directory filter applies — unread finished
     /// work outside this directory waits for `d`, like the panel's unread section.
     /// `background_all_dirs` does not widen the badge: it describes the view you get
-    /// by clicking it. Running is counted separately and globally, because the panel
-    /// never hides running either.
+    /// by clicking it. Services, watchers and persistent resources are excluded entirely
+    /// from the badge (running or finished) — they only live in the panel.
     ///
     /// Returns `(failed, finished)` unread counts in this directory: a failed row draws
     /// `✗`, every other unread finish (an unhandled `notify` completion) draws `✓`.
@@ -5986,7 +5999,7 @@ impl App {
         let mut failed = 0;
         let mut finished = 0;
         for i in self.background_items.values() {
-            if i.status == BgStatus::Running || !i.unread {
+            if i.status == BgStatus::Running || !i.unread || i.is_resource() {
                 continue;
             }
             if let Some(cwd) = &self.serve_cwd {
@@ -6080,8 +6093,8 @@ impl App {
         }
     }
 
-    /// The panel's drawn lines: Running / Unread finished / History sections, each row an
-    /// item uid. Running ignores directory filtering; history defaults to the cwd.
+    /// The panel's drawn lines: Running / Services / Unread finished / History sections,
+    /// each row an item uid. Running ignores directory filtering; history defaults to the cwd.
     fn background_panel_rows(&self) -> Vec<BgPanelRow> {
         let mut items: Vec<&BgWorkItem> = self
             .background_items
@@ -6098,10 +6111,15 @@ impl App {
                 .cmp(&a.started_at)
                 .then_with(|| a.uid.cmp(&b.uid))
         });
-        let running: Vec<&BgWorkItem> = items
+        let running_jobs: Vec<&BgWorkItem> = items
             .iter()
             .copied()
-            .filter(|i| i.status == BgStatus::Running)
+            .filter(|i| i.status == BgStatus::Running && !i.is_resource())
+            .collect();
+        let services: Vec<&BgWorkItem> = items
+            .iter()
+            .copied()
+            .filter(|i| i.status == BgStatus::Running && i.is_resource())
             .collect();
         let unread: Vec<&BgWorkItem> = items
             .iter()
@@ -6114,12 +6132,19 @@ impl App {
             .filter(|i| i.status != BgStatus::Running && !i.unread)
             .collect();
         let mut rows = Vec::new();
-        if !running.is_empty() {
+        if !running_jobs.is_empty() {
             rows.push(BgPanelRow::Section(tr!(
                 "运行中 ({})" | "Running ({})",
-                running.len()
+                running_jobs.len()
             )));
-            rows.extend(running.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+            rows.extend(running_jobs.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+        }
+        if !services.is_empty() {
+            rows.push(BgPanelRow::Section(tr!(
+                "服务/资源 ({})" | "Services/Resources ({})",
+                services.len()
+            )));
+            rows.extend(services.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
         }
         if !unread.is_empty() {
             rows.push(BgPanelRow::Section(tr!(
@@ -6214,38 +6239,21 @@ impl App {
     /// The one-line chat notice for a live finish: ✓ for Done, ✗ for Failed/Stopped/Unknown,
     /// the display id and the redacted title — never the log. Redacted like the other
     /// notices serve sends, so a title that echoed a secret is not shown raw.
-    fn background_finish_notice(item: &BgWorkItem) -> String {
+    fn background_finish_notice(item: &BgWorkItem) -> (String, String) {
         let id = if item.id.is_empty() {
             item.uid.as_str()
         } else {
             item.id.as_str()
         };
-        let title = item.title.as_str();
-        let text = match item.status {
-            BgStatus::Done => tr!(
-                "✓ 后台 {id} 完成：{title}" | "✓ background {id} done: {title}",
-                id = id,
-                title = title
-            ),
-            BgStatus::Failed => tr!(
-                "✗ 后台 {id} 失败：{title}" | "✗ background {id} failed: {title}",
-                id = id,
-                title = title
-            ),
-            BgStatus::Stopped => tr!(
-                "✗ 后台 {id} 已停止：{title}" | "✗ background {id} stopped: {title}",
-                id = id,
-                title = title
-            ),
-            _ => tr!(
-                "✗ 后台 {id} 已结束（状态未知）：{title}"
-                    | "✗ background {id} ended (unknown status): {title}",
-                id = id,
-                title = title
-            ),
+        let head = match item.status {
+            BgStatus::Done => tr!("✓ 后台 {id} 完成：" | "✓ background {id} done: "),
+            BgStatus::Failed => tr!("✗ 后台 {id} 失败：" | "✗ background {id} failed: "),
+            BgStatus::Stopped => tr!("✗ 后台 {id} 已停止：" | "✗ background {id} stopped: "),
+            _ => tr!("✗ 后台 {id} 已结束（状态未知）：" | "✗ background {id} ended (unknown status): "),
         };
         let secrets = tango_core::redact::known_secrets();
-        tango_core::redact::redact_text(&text, &secrets)
+        (tango_core::redact::redact_text(&head, &secrets),
+         tango_core::redact::redact_text(&item.title, &secrets))
     }
 
     /// A live Background Center transition from serve's `background` frame. The item is in
@@ -6327,12 +6335,15 @@ impl App {
         }
         self.background_items.insert(uid, item);
         self.background_keep_selection(sel);
-        if let Some(text) = notice {
-            let from = self.lines.len();
+        if let Some((head, command)) = notice {
             let tone = if done { Tone::Success } else { Tone::Warning };
-            self.push(text, tone);
-            for line in &mut self.lines[from..] {
+            // Keep a single source row. `call` is available to the full viewer even
+            // at density 2, and `frame` refits the preview when the terminal resizes.
+            self.push_tool(format!("{head}{}", fit_call(&command, BRIEF_CHARS)), tone, None);
+            if let Some(line) = self.lines.last_mut() {
                 line.notice = true;
+                line.frame = Some((head, " · Ctrl+O".into()));
+                line.call = Some(command);
             }
             self.jump_to_bottom();
         }
@@ -6381,6 +6392,8 @@ impl App {
                 BgAction::Session(it.uid.clone()),
             ));
         }
+        // Services, watchers and persistent resources can still be stopped, even if they
+        // are excluded from the Running badge/count.
         if it.status == BgStatus::Running {
             actions.push((
                 t("[停止]", "[Stop]").to_string(),
@@ -6982,17 +6995,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             TodoAction::Expand(i) => self.expand_choice(i),
             TodoAction::Run(i) => {
                 if let Some(TodoKind::Suggest { text }) = self.todos.get(i).map(|t| t.kind.clone()) {
-                    // the suggestion names a task: mark it as the worked to-do so the reply's
-                    // ?done also closes an identical /todo note (the base text — a supplement
-                    // rides the prompt, not the match)
-                    self.working_todo = Some(text.clone());
-                    let text = supplemented(&text);
+                    let display = supplemented(&text);
                     self.todos.remove(i);
-                    self.submit_text(
-                        serve,
-                        tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
-                        vec![],
-                    );
+                    // Match an identical saved note by its original text, not the supplement.
+                    let prompt = tr!("请执行这条建议：{display}" | "Please carry out this suggestion: {display}");
+                    if self.busy {
+                        self.local_queue.push(QueuedPrompt {
+                            text: prompt,
+                            images: vec![],
+                            label: None,
+                            choice: None,
+                            todo: Some(text),
+                        });
+                        self.open_queue_on_arrival();
+                    } else {
+                        self.working_todo = Some(text);
+                        self.submit_text(serve, prompt, vec![]);
+                    }
                 }
             }
             TodoAction::Done(i) => {
@@ -22024,7 +22043,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let ts = if self.timestamps { 8 } else { 0 };
                     let avail =
                         width.saturating_sub(display_width(head) + display_width(tail) + ts + 1);
-                    format!("{head}{}{tail}", fit_call(call, avail))
+                    let brief = format!("{head}{}{tail}", fit_call(call, avail));
+                    if line.notice {
+                        // Even the line count and shortcut may not fit a narrow pane.
+                        fit_call(&brief, width.saturating_sub(ts + 1))
+                    } else {
+                        brief
+                    }
                 } else {
                     line.text.clone()
                 };
@@ -36967,6 +36992,24 @@ mod tests {
         })
     }
 
+    fn bg_item_with_resource(
+        uid: &str,
+        id: &str,
+        kind: &str,
+        title: &str,
+        cwd: &str,
+        status: &str,
+        resource_kind: &str,
+    ) -> Value {
+        json!({
+            "uid": uid, "id": id, "kind": kind, "title": title, "cwd": cwd,
+            "status": status, "startedAt": "2026-12-19T00:00:00Z",
+            "logFile": format!("/tmp/{uid}.log"),
+            "sessionId": Value::Null, "unread": false, "onComplete": "notify",
+            "resourceKind": resource_kind
+        })
+    }
+
     fn live_finish(app: &mut App, serve: &mut Serve, uid: &str, resume: bool) {
         for (event, status) in [("started", "running"), ("finished", "done")] {
             let mut item = bg_item(uid, "p4", "process", "cargo test", "/w", status);
@@ -37851,6 +37894,118 @@ mod tests {
             Some("BG ▶1 · ✗1 · ✓1"),
             "running first, then failures, then notify results"
         );
+    }
+
+    #[test]
+    fn bg_badge_and_strip_exclude_services_watchers_and_persistent() {
+        let mut app = App::new();
+        app.serve_cwd = Some("/w".into());
+        // two jobs and three resources, all running
+        app.background_items.insert(
+            "task:job1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "task:job1", "id": "job1", "kind": "bg", "title": "build", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "unread": false, "onComplete": "notify"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:1:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:1:1", "id": "1", "kind": "process", "title": "test", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:01:00Z",
+                "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:svc:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:svc:1", "id": "svc", "kind": "process", "title": "dev server",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:02:00Z",
+                "resourceKind": "service", "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:watch:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:watch:1", "id": "watch", "kind": "process", "title": "watcher",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:03:00Z",
+                "resourceKind": "watcher", "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:persistent:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:persistent:1", "id": "persistent", "kind": "process",
+                "title": "database", "cwd": "/w", "status": "running",
+                "startedAt": "2026-12-19T00:04:00Z", "resourceKind": "persistent",
+                "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        // badge counts only the two jobs
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶2"));
+        // the pinned strip takes only the two jobs too
+        let running = app.background_running_items();
+        assert_eq!(running.len(), 2);
+        assert!(running.iter().all(|i| !i.is_resource()));
+        // all five are visible in the panel, however
+        assert_eq!(app.background_visible_uids().len(), 5);
+        // and all five are manageable: running resources still get a Stop action
+        for uid in [
+            "task:job1",
+            "process:1:1",
+            "process:svc:1",
+            "process:watch:1",
+            "process:persistent:1",
+        ] {
+            let it = app.background_items.get(uid).unwrap();
+            assert!(
+                app.background_row_actions(it)
+                    .iter()
+                    .any(|(_, a)| matches!(a, BgAction::Stop(_))),
+                "{uid} is running and must offer Stop"
+            );
+        }
+        // a finished resource does not raise the unread badge either
+        app.background_items.get_mut("process:svc:1").unwrap().status = BgStatus::Done;
+        app.background_items.get_mut("process:svc:1").unwrap().unread = true;
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG ▶2"),
+            "the done service does not add ✓"
+        );
+    }
+
+    #[test]
+    fn bg_services_only_never_raise_badge_or_strip() {
+        let mut app = App::new();
+        app.background_items.insert(
+            "process:svc:1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:svc:1", "id": "svc", "kind": "process", "title": "api",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "resourceKind": "service", "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(app.background_badge_text(), None, "a service alone is silent");
+        assert!(!app.background_badge_visible());
+        assert!(app.background_running_items().is_empty());
+        // but it is in the panel and can be stopped
+        assert_eq!(app.background_visible_uids(), vec!["process:svc:1"]);
+        let it = app.background_items.get("process:svc:1").unwrap();
+        assert!(app
+            .background_row_actions(it)
+            .iter()
+            .any(|(_, a)| matches!(a, BgAction::Stop(_))));
+        // and it still wants the animation tick while running
+        app.animations = true;
+        assert!(!app.wants_animation(), "services do not spin the thinking wave");
     }
 
     #[test]
@@ -39365,6 +39520,39 @@ mod tests {
         assert!(serve.sent.is_empty());
     }
 
+    #[test]
+    fn bg_command_notice_collapses_and_opens_by_click_or_ctrl_o() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("build");
+        app.density = 2;
+        let command = "cd /tmp && set -euo pipefail\ncargo test --locked\necho finished";
+        for (event, status) in [("started", "running"), ("finished", "done")] {
+            app.frame(json!({"type":"background", "event":event,
+                "item":bg_item("process:125:1", "p125", "process", command, "/w", status)}), &mut serve);
+        }
+        assert_eq!(app.lines.iter().filter(|l| l.notice).count(), 1);
+        let mut term = Terminal::new(TestBackend::new(66, 18)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let lines = app.chat_lines();
+        assert!(!lines.iter().any(|l| l.text.contains("cargo test")));
+        let row = app.chat_rows.iter().position(|r| lines[r.line].text.contains("p125")).unwrap() as u16;
+        app.chat_press(row, 4);
+        app.chat_release(0, row, 4);
+        assert!(app.viewer.as_ref().expect("one click opens the command").text.contains(command));
+        app.viewer = None;
+        ctrl_key(&mut app, 'o', &mut serve);
+        assert!(app.viewer.as_ref().unwrap().text.contains(command));
+        ctrl_key(&mut app, 'o', &mut serve);
+        assert!(app.viewer.is_none());
+        let mut narrow = Terminal::new(TestBackend::new(34, 18)).unwrap();
+        narrow.draw(|f| app.draw(f)).unwrap();
+        let lines = app.chat_lines();
+        let notice = lines.iter().position(|l| l.notice).unwrap();
+        assert_eq!(app.chat_rows.iter().filter(|r| r.line == notice).count(), 1);
+    }
+
     /// A live finish serve stamped read (a done `continue` result, a task worker, a stop)
     /// stays in History: the frame updates the cache and appends its ✓/✗ notice, but never
     /// raises an unread marker or the `BG ✓n` badge — the TUI does not invent a second rule.
@@ -39762,6 +39950,18 @@ mod tests {
             std::fs::write(format!("/tmp/tango-shots/{name}.html"), html).unwrap();
         };
 
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("Run the release checks");
+        let command = "cd /tmp/release && set -euo pipefail\ncargo test --locked --workspace\ncargo build --release";
+        for (event, status) in [("started", "running"), ("finished", "done")] {
+            app.frame(json!({"type":"background", "event":event,
+                "item":bg_item("process:125:1", "p125", "process", command, "/w", status)}), &mut serve);
+        }
+        shot("bg-command-folded", &mut app);
+        ctrl_key(&mut app, 'o', &mut serve);
+        shot("bg-command-expanded", &mut app);
+
         // empty: the panel is open and nothing is in it
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -39788,6 +39988,27 @@ mod tests {
         );
         assert!(app.background_manage);
         shot("background-center-running", &mut app);
+
+        // resources: services, watchers and persistent run alongside jobs — the badge
+        // counts jobs only, the panel shows all five and offers Stop on each
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:job1", "job1", "bg", "build", "/w", "running"),
+                bg_item("process:1:1", "1", "process", "test", "/w", "running"),
+                bg_item_with_resource("process:svc:1", "svc", "process", "dev server", "/w", "running", "service"),
+                bg_item_with_resource("process:watch:1", "watch", "process", "watcher", "/w", "running", "watcher"),
+                bg_item_with_resource("process:db:1", "db", "process", "database", "/w", "running", "persistent")
+            ], "running": 5, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶2"));
+        assert_eq!(app.background_visible_uids().len(), 5);
+        shot("background-center-resources", &mut app);
 
         // unread: one live completion nobody has looked at, driven through the real
         // frame path — `started` then `finished` — not a hand-inserted done row
@@ -45659,7 +45880,9 @@ mod tests {
             .iter()
             .position(|t| matches!(&t.kind, TodoKind::Suggest { .. }))
             .expect("a suggestion row to run");
-        app.todo_action(&mut serve, TodoAction::Run(idx));
+        app.run_slash(&format!("/todo {} 只看本地日志", idx + 1), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert!(sent["text"].as_str().unwrap().contains("只看本地日志"));
         assert!(
             app.working_todo.as_deref() == Some("查 decode 变慢"),
             "running the row works the task"

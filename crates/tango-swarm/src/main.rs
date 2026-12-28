@@ -1432,6 +1432,48 @@ fn run_worker_invocation(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     }
+    // A driver can start late in the lease's lifetime. Renew synchronously before spawning
+    // the child: waiting for the ordinary five-second renewal cycle would let an otherwise
+    // valid short-remaining lease expire under the first model request.
+    let initial_renewal = guard_client
+        .request_with_timeout(
+            "lease.renew",
+            json!({
+                "leaseId": lease_id,
+                "fencingToken": fencing_token,
+                "ttlMs": worker_guard::RENEW_TTL_MS,
+            }),
+            Duration::from_secs(10),
+        )
+        .map_err(|error| error.to_string());
+    let initial_problem = match worker_guard::classify_initial_renewal(
+        initial_renewal,
+        &lease_id,
+        tango_swarm::util::now_ms(),
+    ) {
+        Ok(false) => None,
+        Ok(true) => Some((true, "lease pause requested by runtime".to_string())),
+        Err(reason) => Some((false, reason)),
+    };
+    if let Some((paused, reason)) = initial_problem {
+        if paused {
+            acknowledge_pause(&client, &lease_id, fencing_token);
+        } else {
+            let _ = client.request(
+                "task.fail",
+                json!({"leaseId": lease_id, "fencingToken": fencing_token, "reason": reason}),
+            );
+        }
+        writer_registration.end();
+        if let Some(home) = &agent_home {
+            let _ = std::fs::remove_dir_all(home);
+        }
+        if let Some(session_id) = &member_session_id {
+            let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
+        }
+        eprintln!("tango-swarm-runtime: {reason}");
+        return EXIT_ERROR;
+    }
     let mut child = match worker_guard::ManagedChild::spawn(process) {
         Ok(child) => child,
         Err(error) => {
