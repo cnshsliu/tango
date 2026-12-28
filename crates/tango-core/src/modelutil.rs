@@ -259,6 +259,57 @@ pub enum Switch {
     Skip,
 }
 
+/// How a model is paid for, from `spec["billing"]`. `Quota` is a plan with a limited allowance:
+/// when that allowance runs out another model may answer, rather than dropping the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillingKind {
+    Free,
+    Quota,
+    Metered,
+}
+
+/// The model's billing kind; an absent, null or unknown value is treated as metered.
+pub fn billing_kind(spec: &Value) -> BillingKind {
+    match spec.get("billing").and_then(Value::as_str) {
+        Some("free") => BillingKind::Free,
+        Some("quota") => BillingKind::Quota,
+        _ => BillingKind::Metered,
+    }
+}
+
+/// Check `spec["billing"]` for config validation: absent, null or one of free/quota/metered.
+pub fn validate_billing(spec: &Value) -> Result<(), String> {
+    let v = spec.get("billing");
+    match v {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(s)) if matches!(s.as_str(), "free" | "quota" | "metered") => Ok(()),
+        Some(other) => Err(format!(
+            "billing must be one of free, quota, metered (got {other})"
+        )),
+    }
+}
+
+/// A provider's explicit refusal because an allowance or balance is used up. A plain 429, 401
+/// or 503 is not one: those are rate limits, bad keys and outages.
+pub fn quota_exhausted(message: &str) -> bool {
+    let t = message.to_lowercase();
+    let re = regex::Regex::new(
+        r"(?i)http\s*402|insufficient[\s_-]*(?:quota|balance|credits?)|(?:quota|credits?|balance)[\s_-]*(?:is\s+)?(?:exhausted|exceeded|depleted|ran\s+out|used\s+up)|balance[\s_-]*insufficient|usage exceeds this limit",
+    )
+    .unwrap();
+    re.is_match(&t)
+}
+
+/// What to do with a model whose own retries are finished, given its billing. A quota model
+/// that reports its quota exhausted hands the request to the next model; everything else keeps
+/// the classification of `switch_kind`.
+pub fn switch_for_model(spec: &Value, message: &str) -> Switch {
+    if billing_kind(spec) == BillingKind::Quota && quota_exhausted(message) {
+        return Switch::Next;
+    }
+    switch_kind(message)
+}
+
 /// Balance, a rejected key, and a missing model are `Skip`. A content refusal is `Next`.
 /// An invalid request or a context that does not fit is `Stop`. Anything else (network,
 /// 429, 5xx, an unclassified error) is `Next`.
@@ -321,6 +372,7 @@ pub fn text_only_notice(zh: bool) -> String {
 #[cfg(test)]
 mod switch_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn retries_default_to_three_and_config_may_raise_them_to_ten() {
@@ -396,5 +448,110 @@ mod switch_tests {
             "m/a: HTTP 400 context length exceeded"
         ));
         assert!(!text_only_input("m/a: HTTP 400 unsupported parameter"));
+    }
+
+    #[test]
+    fn billing_kind_reads_free_quota_metered_and_defaults_to_metered() {
+        assert_eq!(billing_kind(&json!({})), BillingKind::Metered);
+        assert_eq!(billing_kind(&json!({"billing": null})), BillingKind::Metered);
+        assert_eq!(billing_kind(&json!({"billing": "something"})), BillingKind::Metered);
+        assert_eq!(billing_kind(&json!({"billing": 3})), BillingKind::Metered);
+        assert_eq!(billing_kind(&json!({"billing": "free"})), BillingKind::Free);
+        assert_eq!(billing_kind(&json!({"billing": "quota"})), BillingKind::Quota);
+        assert_eq!(billing_kind(&json!({"billing": "metered"})), BillingKind::Metered);
+    }
+
+    #[test]
+    fn validate_billing_accepts_only_none_null_or_the_three_names() {
+        assert!(validate_billing(&json!({})).is_ok());
+        assert!(validate_billing(&json!({"billing": null})).is_ok());
+        for ok in ["free", "quota", "metered"] {
+            assert!(validate_billing(&json!({"billing": ok})).is_ok(), "{ok}");
+        }
+        for bad in [json!({"billing": "paid"}), json!({"billing": ""}), json!({"billing": 1}), json!({"billing": true}), json!({"billing": []}), json!({"billing": {}})] {
+            let err = validate_billing(&bad).expect_err(&format!("{bad} must fail"));
+            for word in ["free", "quota", "metered"] {
+                assert!(err.contains(word), "error {err:?} names {word}");
+            }
+        }
+    }
+
+    #[test]
+    fn quota_exhaustion_matches_explicit_exhaustion_only() {
+        // explicit exhaustion, including 402 and the variants providers use
+        for hit in [
+            "m/a: HTTP 402 insufficient balance",
+            "m/a: HTTP 429 {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota\"}}",
+            "m/a: HTTP 400 rate limit: your usage exceeds this limit (1000 requests/day)",
+            "quota exhausted; retry tomorrow",
+            "m/a: insufficient-quota",
+            "insufficient balance",
+            "insufficient_credits",
+            "insufficient credit",
+            "credit exhausted",
+            "balance exceeded",
+            "quota depleted",
+            "credits ran out",
+            "balance used up",
+            "balance insufficient",
+        ] {
+            assert!(quota_exhausted(hit), "{hit} is quota exhaustion");
+        }
+        // ordinary errors are not quota exhaustion
+        for miss in [
+            "m/a: HTTP 429 too many requests",
+            "m/a: HTTP 401 invalid api key",
+            "m/a: HTTP 503 upstream",
+            "m/a: HTTP 400 invalid request",
+            "m/a: HTTP 400 context length exceeded",
+        ] {
+            assert!(!quota_exhausted(miss), "{miss} is not quota exhaustion");
+        }
+    }
+
+    #[test]
+    fn a_quota_model_moves_to_the_next_model_when_its_quota_is_exhausted() {
+        let quota = json!({"billing": "quota"});
+        let charged = json!({"billing": "metered"});
+        let free = json!({"billing": "free"});
+        let exhausted = [
+            "m/a: HTTP 402 insufficient balance",
+            "m/a: HTTP 429 {\"error\":{\"code\":\"insufficient_quota\"}}",
+            "m/a: HTTP 400 rate limit: your usage exceeds this limit",
+            "quota exhausted; retry tomorrow",
+        ];
+        for msg in exhausted {
+            assert_eq!(switch_for_model(&quota, msg), Switch::Next, "{msg}");
+            // metered and free keep the existing classification (402 is Skip)
+            assert_eq!(switch_for_model(&charged, msg), switch_kind(msg), "{msg}");
+            assert_eq!(switch_for_model(&free, msg), switch_kind(msg), "{msg}");
+        }
+        assert_eq!(
+            switch_for_model(&charged, "m/a: HTTP 402 insufficient balance"),
+            Switch::Skip
+        );
+        assert_eq!(
+            switch_for_model(&free, "m/a: HTTP 402 insufficient balance"),
+            Switch::Skip
+        );
+        // an ordinary 429 on a quota model behaves like before
+        let plain_429 = "m/a: HTTP 429 too many requests";
+        assert_eq!(switch_for_model(&quota, plain_429), switch_kind(plain_429));
+        assert_eq!(switch_for_model(&quota, plain_429), Switch::Next);
+        // every non-quota failure on a quota model stays as switch_kind says
+        for msg in [
+            "m/a: HTTP 401 unauthorized",
+            "m/a: unknown model \"m/a\"",
+            "m/a: HTTP 503 upstream",
+            "m/a: HTTP 400 invalid request",
+            "m/a: content policy refusal (内容审查)",
+        ] {
+            assert_eq!(switch_for_model(&quota, msg), switch_kind(msg), "{msg}");
+        }
+        // a missing billing field is metered: 402 stays Skip
+        assert_eq!(
+            switch_for_model(&json!({}), "m/a: HTTP 402 insufficient balance"),
+            Switch::Skip
+        );
     }
 }
