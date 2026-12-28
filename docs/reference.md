@@ -2021,7 +2021,10 @@ Defaults to `--program tango --model swarm/runtime`. This selects the sandbox-on
 (`TANGO_SWARM_MODEL_STDIO=1`); the wrapper retains the session token and forwards only model
 frames to `model.request`. When `swarm.modelProxy` is configured the Runtime authorizes the
 request and returns the SSE body; if unset or refused the call fails closed with a generic child
-error and there is no network fallback. An explicit other model selects direct program invocation. Unix sandbox profiles
+error and there is no network fallback. Task audit keeps only a bounded safe reason code such as
+`model_proxy_not_configured`, `model_secret_unavailable`, or `model_request_rejected`; raw RPC
+messages, credential-shaped text and provider response bodies never enter the child reply or
+failure evidence. An explicit other model selects direct program invocation. Unix sandbox profiles
 also mask detected Runtime state and host Tango configuration files.
 `worker agent-loop` repeats under lease renewal and Runtime
 supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANGO_HOME`
@@ -2029,7 +2032,13 @@ supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANG
 `env`, `config.json`, gateway settings or model catalogs from the user's home. In particular,
 providers that depend on those files are not automatically available. The HTTP Secret Broker
 is a separate interface, not an automatic model adapter. A temporary home alone is not an OS
-filesystem sandbox.
+filesystem sandbox. Every task-worker invocation renews its assigned lease synchronously before
+spawning the child, then continues the normal five-second renewal/watch cycle. Starting a driver
+late in the lease lifetime therefore extends a still-valid lease instead of letting the first
+model request cross its old expiry; an already-expired, revoked, or paused lease still fails closed
+before the child starts. The startup response must name the same `leaseId` and a future
+`expiresAtMs`; an empty response, missing/mismatched identity, or non-extending expiry is rejected
+instead of being mistaken for a successful renewal.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),
@@ -2105,7 +2114,11 @@ private `~/.tango/env` file with 0600 ownership/permission checks, or `source: "
 reads the Runtime process environment). Values are never stored in SQLite, event payloads, audit
 rows, backups or Worker environments, and there is no protocol method returning plaintext values;
 `secret.list` reports reference metadata plus `available`, while `secret.revoke` removes the
-reference.
+reference. With `source: "environment"`, the value must be present in the **Runtime process**
+environment, not merely in the shell that creates the Swarm or registers the reference. A dummy
+non-secret value is sufficient for an open loopback provider. If it is absent, `secret.list` reports
+`available: false` and `model.request` fails before creating an Action Ledger intent or contacting
+the provider.
 
 `broker.request {secretName, swarmId, memberId, taskId?, url, method?, body?, idempotencyKey?}`
 performs an outbound HTTP or HTTPS request inside the Runtime process: it validates the member

@@ -6,7 +6,8 @@
 //! `TANGO_MODEL_V1 <json>` line on stdout, this wrapper forwards only the request body to the
 //! Runtime's `model.request` RPC with its fenced assignment, and writes one response line back
 //! to the child's stdin. Any error fails closed and is reported to the child with a generic
-//! message; RPC error details are never forwarded.
+//! message; RPC error details are never forwarded. Task audit retains only a bounded safe reason
+//! code from a fixed allowlist, never the raw RPC message.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -122,8 +123,9 @@ pub struct RelayResult {
     pub stderr: String,
     pub exit_code: i32,
     pub success: bool,
-    /// Generic relay failure description when any exchange failed or the protocol was
-    /// violated. When set, the caller must fail the task even if the child exited 0.
+    /// Generic relay failure description plus an optional safe reason code when any exchange
+    /// failed or the protocol was violated. When set, the caller must fail the task even if the
+    /// child exited 0. Raw RPC messages never appear here.
     pub relay_error: Option<String>,
 }
 
@@ -181,6 +183,24 @@ fn wait_for_model_approval(
 
 fn generic_error_line() -> String {
     format!("{}\n", json!({ "error": GENERIC_ERROR }))
+}
+
+/// Diagnostic retained on the operator/task-audit side. The child still receives only
+/// `GENERIC_ERROR`; raw RPC messages can contain server internals or credential-shaped text.
+fn relay_rpc_error(error: &RpcError) -> String {
+    let reason = match error.message.as_str() {
+        "model proxy is not configured" => "model_proxy_not_configured",
+        "secret value is not available" | "model secret unavailable" => {
+            "model_secret_unavailable"
+        }
+        "secret reference not found" => "model_secret_not_found",
+        "invalid or revoked member session token for this member/swarm" => {
+            "model_session_rejected"
+        }
+        "member session is expired or member stopped" => "model_session_expired",
+        _ => "model_request_rejected",
+    };
+    format!("{GENERIC_ERROR} ({reason})")
 }
 
 fn write_response(stdin: &mut impl Write, line: &str) -> std::io::Result<()> {
@@ -362,19 +382,26 @@ pub fn run_relay_child(
                     relay_error = Some(GENERIC_ERROR.to_string());
                     break;
                 }
-                let streamed = result.ok().and_then(|value| {
-                    let status = value.get("status").and_then(Value::as_i64);
-                    let sse = value
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    match (status, sse) {
-                        (Some(200), Some(sse)) => Some(sse),
-                        _ => None,
+                let streamed = match result {
+                    Ok(value) => {
+                        let status = value.get("status").and_then(Value::as_i64);
+                        let sse = value
+                            .get("body")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        match (status, sse) {
+                            (Some(200), Some(sse)) => Some(sse),
+                            _ => None,
+                        }
                     }
-                });
+                    Err(error) => {
+                        relay_error = Some(relay_rpc_error(&error));
+                        send_generic_error(&mut stdin);
+                        break;
+                    }
+                };
                 let Some(sse) = streamed else {
-                    // Never surface RPC error details to the child or evidence.
+                    // A non-200 or malformed success envelope has no extra safe detail to keep.
                     relay_error = Some(GENERIC_ERROR.to_string());
                     send_generic_error(&mut stdin);
                     break;
@@ -519,6 +546,27 @@ mod tests {
         if std::env::var_os("PATH").is_some() {
             assert!(envs.contains_key(&OsString::from("PATH")));
         }
+    }
+
+    #[test]
+    fn rpc_failures_have_bounded_safe_reason_codes() {
+        let missing = RpcError::new(ErrorCode::Conflict, "secret value is not available");
+        assert_eq!(
+            relay_rpc_error(&missing),
+            "swarm model relay failed (model_secret_unavailable)"
+        );
+        let no_proxy = RpcError::new(ErrorCode::Conflict, "model proxy is not configured");
+        assert_eq!(
+            relay_rpc_error(&no_proxy),
+            "swarm model relay failed (model_proxy_not_configured)"
+        );
+        let sensitive = RpcError::new(
+            ErrorCode::Internal,
+            "database failed near credential-shaped-private-text",
+        );
+        let rendered = relay_rpc_error(&sensitive);
+        assert_eq!(rendered, "swarm model relay failed (model_request_rejected)");
+        assert!(!rendered.contains("credential-shaped-private-text"));
     }
 
     #[test]
