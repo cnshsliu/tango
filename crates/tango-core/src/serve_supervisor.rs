@@ -86,7 +86,7 @@ impl Supervisor {
             self.deadline = None;
             self.attempts = 0;
             self.blocked_reason = None;
-            self.awaiting_user = None;
+            // A process exit cannot answer a question or authorize more spending.
         } else {
             self.deadline.get_or_insert(now);
         }
@@ -108,6 +108,7 @@ impl Supervisor {
                 self.deadline = None;
                 self.attempts = 0;
                 self.blocked_reason = None;
+                // Keep any user-choice / budget gate; only a user answer clears it.
             }
         }
     }
@@ -314,6 +315,18 @@ mod tests {
     }
 
     #[test]
+    fn successful_replacement_does_not_answer_the_users_question() {
+        let mut s = Supervisor::default();
+        s.start_owned("bad", "same".into(), 1);
+        s.finish("bad", false, 2);
+        s.start_owned("retry", "same".into(), 3);
+        s.wait_for_user("choice");
+        s.finish("retry", true, 4);
+        assert!(!s.has_failed());
+        assert_eq!(s.state(false), "waiting");
+    }
+
+    #[test]
     fn only_an_exact_fingerprinted_replacement_clears_a_failure() {
         let mut s = Supervisor::default();
         s.start_owned("bad", "fp-cargo-test:/repo".into(), 1);
@@ -513,7 +526,9 @@ impl super::Serve {
             )
         };
         let Some(text) = text else { return };
-        if paused || sup.interrupted || sup.awaiting_user.is_some() {
+        // A replacement may run longer than the retry interval. Neither re-dispatch
+        // nor exhaust its recovery budget while the outcome is still outstanding.
+        if paused || sup.interrupted || sup.awaiting_user.is_some() || sup.has_active() {
             return;
         }
         // Exhausted recovery parks the goal explicitly, once, and spends no more rounds.
@@ -525,8 +540,9 @@ impl super::Serve {
             let reason = "automatic recovery paused after 3 attempts";
             {
                 let mut g = self.goal.lock().unwrap_or_else(|p| p.into_inner());
-                if g.text.is_some()
-                    && !g.paused
+                if g.gen == gen && g.text.is_some()
+                    && !g.paused && !g.supervisor.has_active()
+                    && g.supervisor.awaiting_user.is_none()
                     && g.supervisor.has_failed()
                     && g.supervisor.exhausted()
                 {
@@ -632,10 +648,7 @@ impl super::Serve {
                     g.supervisor.clear_synthetic("goal:turn");
                     changed = true;
                 }
-                if g.supervisor.awaiting_user.is_some() {
-                    g.supervisor.awaiting_user = None;
-                    changed = true;
-                }
+                // Only prepare_goal_for_user_prompt or explicit resume can answer a gate.
             }
         }
         if changed {

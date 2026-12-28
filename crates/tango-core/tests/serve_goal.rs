@@ -696,6 +696,25 @@ fn wait_notice(s: &Serve, needle: &str, timeout_ms: u64) -> Vec<Value> {
     panic!("timed out waiting for notice containing {needle:?}: {out:?}");
 }
 
+#[test]
+fn a_failed_verdict_is_rechecked_without_blocking_itself() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_verdict("retry-check", hits.clone(), "YES", 0);
+    let mut s = start(&h, None);
+    let sid = s.session.clone();
+    s.cmd(json!({"cmd":"prompt", "text":"prepare session"}));
+    s.shutdown();
+    write_goal_file(&h, &sid, restored_goal_value("verify result", false,
+        json!({"active":[],"failed":["goal:check"],"deadline":1,"attempts":1})));
+    let mut s = start(&h, Some(&sid));
+    assert_eq!(s.goal()["supervisor"]["failed"], 1);
+    s.cmd(json!({"cmd":"prompt", "text":"continue verification"}));
+    wait_notice(&s, "Goal done", 5000);
+    assert!(s.goal()["goal"].is_null());
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(h);
+}
+
 /// A failed background job cannot be cleared by a model YES done-check. The first half is the
 /// control (no failure: YES completes the goal); the second restores a persisted failed job and
 /// proves YES never even gets a chance to approve it.

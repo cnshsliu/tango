@@ -453,7 +453,8 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   background `job`s with the `continue` policy are tracked by stable process uid (command+cwd is kept
   only as a hash, never raw; `service`/`watcher` resources are tracked separately and released on
   goal done/off/new; `notify` jobs and `persistent` resources are skipped). The done-check is
-  suppressed while supervised work is active or failed, and a YES can never clear an outstanding
+  suppressed while supervised jobs are active or failed. A failed verdict itself can be checked
+  again. While a replacement job runs, retries do not consume another attempt. A YES cannot clear an outstanding
   failure; only a later successful job with the exact same command+cwd fingerprint clears it. A
   failure schedules bounded recovery on the 2s idle slot through the serial queue (3 attempts,
   10s apart, counter persisted before dispatch, never before the first user prompt after a restart,

@@ -409,7 +409,8 @@ impl Serve {
         // Do not run the done-check while supervised background work is running or failed: a
         // model YES cannot clear an outstanding failure, and a failure is handled through the
         // bounded supervisor recovery path instead of spawning duplicate continuation turns.
-        if sup.has_active() || sup.has_failed() {
+        // A failed verdict is resolved by a new verdict, not by a shell job.
+        if sup.has_active() || sup.failed.iter().any(|uid| uid != "goal:check") {
             return;
         }
         // This clean turn is now responsible for the goal wake: clear a deferred resume flag so
@@ -583,6 +584,7 @@ impl Serve {
             g.rounds += 1;
             g.rounds
         };
+        self.persist_goal();
         self.notice(self.ui(
             &format!("● goal 自动继续（第 {r}/{max} 轮）：{text}"),
             &format!("● goal auto-continue (round {r}/{max}): {text}"),
