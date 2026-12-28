@@ -507,6 +507,24 @@ mod switch_tests {
         ] {
             assert!(!quota_exhausted(miss), "{miss} is not quota exhaustion");
         }
+        // rate-limit and unrelated errors that mention quota/credit words are not exhaustion,
+        // and must not trigger the quota model's dedicated recovery branch
+        let quota = json!({"billing": "quota"});
+        for miss in [
+            "429 Rate limit exceeded. Check your quota.",
+            "429 Request quota per minute exceeded.",
+            "429 Token rate limit exceeded; credits remaining: 100.",
+            "401 Invalid API key. Unable to retrieve balance.",
+            "503 Service unavailable. Credit service timeout.",
+            "400 Maximum context length exceeded. Reduce token usage.",
+        ] {
+            assert!(!quota_exhausted(miss), "{miss} is not quota exhaustion");
+            assert_eq!(
+                switch_for_model(&quota, miss),
+                switch_kind(miss),
+                "{miss} keeps the ordinary switch kind on a quota model"
+            );
+        }
     }
 
     #[test]
