@@ -201,7 +201,11 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
     // a key that cannot be an environment-variable name and is not a key either is a typo that
     // would otherwise go out as the credential: name the model and the field instead
     for m in &user {
-        let (id, k) = (m["id"].as_str().unwrap_or("?"), m["apiKey"].as_str().unwrap_or(""));
+        let id = m["id"].as_str().unwrap_or("?");
+        if let Err(e) = crate::modelutil::validate_billing(m) {
+            return Err(format!("{}: model {id}: {e}", path.to_string_lossy()));
+        }
+        let k = m["apiKey"].as_str().unwrap_or("");
         if k.is_empty()
             || key_env_name(&serde_json::json!({"apiKey": k})).is_some()
             || !reads_like_a_label(k)
@@ -266,7 +270,8 @@ pub fn local_models_from(path: &std::path::Path) -> Vec<Value> {
 
 /// A gateway source that has a cached `/models` list is listed from that cache alone.
 /// Every fetched row replaces a `models.json` row with the same id **whole**: the key's own
-/// answer wins, and the user's fields neither win nor backfill it. An offline preset with the
+/// answer wins, and the user's fields neither win nor backfill it — except the user's `billing`
+/// policy, which no gateway catalog supplies and which is preserved by id. An offline preset with the
 /// same id only adds the fields `/models` does not send — price, context and reasoning. A
 /// `models.json` row whose id the fetched list does not name stays untouched, as do entries
 /// for providers with no live catalog; with no cache, the presets stay so a start still has
@@ -274,7 +279,8 @@ pub fn local_models_from(path: &std::path::Path) -> Vec<Value> {
 ///
 /// Fetched rows are backfilled from the built-in presets only (`presets` is the stamped
 /// built-in table): those carry the price-checked numbers `/models` does not send. A
-/// `models.json` row never backfills a fetched row. The fields a preset can supply:
+/// `models.json` row never backfills a fetched row except for that explicit `billing` policy.
+/// The fields a preset can supply:
 /// a `contextWindow` without one falls back to 128K and auto-compacts too early, a missing
 /// `cost` hides every amount, and a missing `maxTokens` truncates long replies.
 pub const BACKFILL_KEYS: &[&str] = &[
@@ -313,6 +319,16 @@ pub fn fold_live_catalog(
         .iter()
         .filter_map(|m| m["id"].as_str().map(|id| (id.to_string(), m.clone())))
         .collect();
+    // The sole user-policy exception to whole-row replacement: a gateway catalog does not
+    // describe how the account is billed, so keep an explicitly annotated billing kind by id.
+    let user_billing: std::collections::HashMap<String, Value> = base
+        .iter()
+        .filter(|m| user_ids.contains(m["id"].as_str().unwrap_or("")))
+        .filter_map(|m| {
+            let id = m["id"].as_str()?.to_string();
+            m.get("billing").map(|billing| (id, billing.clone()))
+        })
+        .collect();
     let live_ids: std::collections::HashSet<&str> =
         catalog.iter().filter_map(|s| s["id"].as_str()).collect();
     let mut emitted = std::collections::HashSet::new();
@@ -330,6 +346,9 @@ pub fn fold_live_catalog(
                         row[key] = prev[key].clone();
                     }
                 }
+            }
+            if let Some(billing) = user_billing.get(id) {
+                row["billing"] = billing.clone();
             }
             out.push(row);
         }
@@ -754,7 +773,7 @@ mod tests {
         let base = vec![json!({
             "id":"tkhub/claude-opus-5-5","provider":"tkhub",
             "baseUrl":"https://other.example/v1","apiKey":"OTHER_KEY",
-            "contextWindow":200000,"cost":{"input":3.46,"output":17.3}
+            "contextWindow":200000,"cost":{"input":3.46,"output":17.3},"billing":"quota"
         })];
         let catalog = vec![json!({
             "id":"tkhub/claude-opus-5-5","provider":"tkhub",
@@ -771,6 +790,44 @@ mod tests {
         assert_eq!(row["contextWindow"], 1000000);
         assert_eq!(row["cost"]["input"], 9.0);
         assert_eq!(row["maxTokens"], 128000);
+        assert_eq!(row["billing"], "quota", "the user's billing policy alone survives live replacement");
+    }
+
+    #[test]
+    fn models_json_billing_is_loaded_and_invalid_values_are_named() {
+        let _guard = crate::env_guard();
+        let dir = std::env::temp_dir().join(format!("tango-billing-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        let rows = json!([
+            {"id":"test/free","provider":"test","apiKey":"k","billing":"free"},
+            {"id":"test/quota","provider":"test","apiKey":"k","billing":"quota"},
+            {"id":"test/paid","provider":"test","apiKey":"k","billing":"metered"},
+            {"id":"test/default","provider":"test","apiKey":"k"}
+        ]);
+        std::fs::write(dir.join("models.json"), rows.to_string()).unwrap();
+        let loaded = try_load_models().unwrap();
+        let kind = |id: &str| {
+            crate::modelutil::billing_kind(loaded.iter().find(|m| m["id"] == id).unwrap())
+        };
+        assert_eq!(kind("test/free"), crate::modelutil::BillingKind::Free);
+        assert_eq!(kind("test/quota"), crate::modelutil::BillingKind::Quota);
+        assert_eq!(kind("test/paid"), crate::modelutil::BillingKind::Metered);
+        assert_eq!(kind("test/default"), crate::modelutil::BillingKind::Metered);
+        std::fs::write(
+            dir.join("models.json"),
+            json!([{"id":"test/bad","billing":"unlimited"}]).to_string(),
+        )
+        .unwrap();
+        let err = try_load_models().unwrap_err();
+        assert!(err.contains("test/bad") && err.contains("billing") && err.contains("models.json"), "{err}");
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A `models.json` row is only shadowed when the fetched list names its id.
