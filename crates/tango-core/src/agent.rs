@@ -409,6 +409,9 @@ pub enum ModelError {
     Blocked { spec_id: String, detail: String },
     /// Tokens were already shown. Do not send the request to another model.
     Started(String),
+    /// A metered fallback must stop before it spends. The note is already persisted/emitted by
+    /// `wait_stopped`, so the main prompt loop returns it without treating it as a model answer.
+    BudgetPause(Value),
     Other(String),
 }
 
@@ -420,6 +423,7 @@ impl ModelError {
                 format!("{spec_id}: content policy refusal ({detail})")
             }
             ModelError::Started(m) | ModelError::Other(m) => m.clone(),
+            ModelError::BudgetPause(m) => m.to_string(),
         }
     }
 }
@@ -1076,7 +1080,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, true, None, None)
+        self.stream_model_with(req, on_event, true, None, None, false)
     }
 
     /// The same, for a request the user did not ask for (session warming): its retries are not
@@ -1086,7 +1090,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, false, Some(self.model()), None)
+        self.stream_model_with(req, on_event, false, Some(self.model()), None, false)
     }
 
     fn skip_list(&self) -> Shared<Vec<String>> {
@@ -1178,6 +1182,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             },
             ModelError::Started(m) => ModelError::Started(format!("{m}{tail}")),
             ModelError::Aborted => ModelError::Aborted,
+            ModelError::BudgetPause(_) => e,
             ModelError::Other(m) => ModelError::Other(format!("{m}{tail}")),
         }
     }
@@ -1189,6 +1194,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         announce: bool,
         quiet_model: Option<Value>,
         mut gear: Option<&mut RoundEffort>,
+        fallback_gate: bool,
     ) -> Result<Value, ModelError> {
         // A quiet call borrows a spec, not Live.model: a concurrent /model must survive it.
         let failover = quiet_model.is_none();
@@ -1221,9 +1227,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
             // A free/quota primary can hand the turn to a metered fallback within this same
             // request. Gate that first fallback attempt too, not only the next tool round.
-            if failover && self.chain_over.is_none() && tried.len() > 1 {
+            if fallback_gate && failover && self.chain_over.is_none() && tried.len() > 1 {
                 if let Some(note) = self.check_budget(on_event) {
-                    return Ok(note);
+                    return Err(ModelError::BudgetPause(note));
                 }
             }
             let mut one = req.clone();
@@ -1951,8 +1957,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             self.check_per_call(&model, on_event);
             self.emit("before_request", json!({"req": req, "model": model}));
             self.request_sample = None;
-            let message = match self.stream_model_with(&req, on_event, true, None, gear.as_mut()) {
+            let message = match self.stream_model_with(&req, on_event, true, None, gear.as_mut(), true) {
                 Ok(m) => m,
+                Err(ModelError::BudgetPause(note)) => return Ok(note),
                 Err(e) if crate::modelutil::context_overflow(&e.message()) && !self.aborted() => {
                     self.recover_overflow(e, on_event, gear.as_mut())?
                 }
@@ -2492,7 +2499,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let mut judge_req = req.clone();
         judge_req["flowJudge"] = json!(true);
         for (spec, route) in self.judge_routes() {
-            let outcome = self.stream_model_with(&judge_req, &mut |_| {}, false, Some(spec.clone()), None);
+            let outcome = self.stream_model_with(&judge_req, &mut |_| {}, false, Some(spec.clone()), None, false);
             let status = match &outcome {
                 _ if self.aborted() => "aborted",
                 Err(ModelError::Aborted) => "aborted",
@@ -3074,7 +3081,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 let req = self.request();
                 let model = self.model();
                 self.emit("before_request", json!({"req": req, "model": model}));
-                self.stream_model_with(&req, on_event, true, None, gear)
+                self.stream_model_with(&req, on_event, true, None, gear, true)
             }
             Ok(false) => Err(err),
             Err(ce) => Err(ModelError::Other(format!(
@@ -4401,6 +4408,32 @@ mod tests {
         assert!(text.contains("?choice"), "the fallback must pause before spending: {text}");
         assert!(text.contains("m/b"), "the pause names the metered fallback: {text}");
         assert_eq!(a.model_stream.ids, ["m/a"], "the metered fallback was never sent");
+        assert_eq!(
+            a.store.lock().unwrap().messages().iter()
+                .filter(|m| m["role"] == "assistant").count(),
+            1,
+            "the fallback pause is persisted and emitted exactly once"
+        );
+    }
+
+    #[test]
+    fn a_generic_model_call_never_consumes_a_budget_pause_as_an_answer() {
+        let mut a = rec_agent(
+            vec![
+                Err(ModelError::Other("m/a: HTTP 503 upstream".into())),
+                Ok(done(json!([{"type":"text","text":"actual answer"}]), "stop")),
+            ],
+            vec![
+                json!({"id":"m/a","billing":"quota"}),
+                json!({"id":"m/b","cost":{"input":10.0,"output":50.0}}),
+            ],
+        );
+        a.lv().total_cost_usd = 999.0;
+        a.lv().budget = crate::budget::Budget::default();
+        let req = a.request();
+        let m = a.stream_model(&req, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "actual answer", "summarize/solo paths never receive a pause as an answer");
+        assert_eq!(a.model_stream.ids, ["m/a", "m/b"]);
     }
 
     const TEXT_ONLY_ZH: &str = "ruaara/qwen4-35b-a3b: HTTP 400 {\"error\":{\"message\":\"这个服务只开放文本输入，messages 里只能有 text 内容\",\"type\":\"invalid_request_error\",\"code\":400}}";
