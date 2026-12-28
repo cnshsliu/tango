@@ -137,6 +137,22 @@ pub fn verdict(spent_cny: f64, b: &Budget) -> Verdict {
     Verdict::Ok
 }
 
+/// Compare a session's historical metered spend (USD) with the lines for the currently selected
+/// model. Free and quota plans never warn or pause on that history; ignored means Ok as before.
+pub fn verdict_for_model(
+    spec: &Value,
+    total_usd: f64,
+    cny_rate: f64,
+    budget: &Budget,
+    ignored: bool,
+) -> Verdict {
+    if ignored || crate::modelutil::billing_kind(spec) != crate::modelutil::BillingKind::Metered {
+        Verdict::Ok
+    } else {
+        verdict(crate::cost::usd_to_cny(total_usd, cny_rate), budget)
+    }
+}
+
 /// The four answers the pause offers, as the `?choice` block the TUI renders. `compact` and
 /// `model` are the two that actually make the next request cheaper; `stop` ends the turn with the
 /// work where it stands.
@@ -310,6 +326,21 @@ mod tests {
         // pause off, warn on: still just a warning
         let warn_only = Budget { warn_cny: 10.0, pause_cny: 0.0, per_call_cny: 2.0, hard: false };
         assert_eq!(verdict(1e6, &warn_only), Verdict::Warn);
+    }
+
+    #[test]
+    fn the_model_verdict_bypasses_free_and_quota_but_not_metered_or_ignore_rules() {
+        let b = Budget::default();
+        let rate = 6.66;
+        for kind in ["free", "quota"] {
+            assert_eq!(verdict_for_model(&json!({"billing":kind}), 999.0, rate, &b, false), Verdict::Ok);
+        }
+        let metered = json!({"billing":"metered"});
+        assert_eq!(verdict_for_model(&metered, 999.0, rate, &b, false), Verdict::Pause);
+        assert_eq!(verdict_for_model(&metered, 1.0, rate, &b, false), Verdict::Ok);
+        assert_eq!(verdict_for_model(&metered, 999.0, rate, &b, true), Verdict::Ok);
+        let unpriced = json!({});
+        assert_eq!(verdict_for_model(&unpriced, 999.0, rate, &b, false), Verdict::Pause);
     }
 
     #[test]

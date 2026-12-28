@@ -199,7 +199,10 @@ fn fake_model_verdict(
             } else {
                 "ok"
             };
-            let chunk = json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]});
+            let mut chunk = json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]});
+            if last_user.contains("paid-spend") {
+                chunk["usage"] = json!({"input": 1000, "output": 1});
+            }
             let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             });
@@ -858,6 +861,38 @@ fn restored_failed_work_is_bounded_and_does_not_duplicate_a_turn() {
     assert_eq!(hits.load(Ordering::SeqCst), before, "exhausted recovery spends no more turns: {quiet:?}");
     assert!(!quiet.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("goal recovery")));
     s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn free_model_goal_recovery_ignores_historical_metered_spend() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = std::env::temp_dir().join(format!("tango-goal-free-budget-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&h);
+    std::fs::create_dir_all(&h).unwrap();
+    let url = fake_model_verdict(hits.clone(), "NO", 0);
+    let models = json!([
+        {"id":"mock/mock","provider":"mock","model":"mock","api":"openai-completions","baseUrl":url,"apiKey":"k","contextWindow":128000,"retries":0,"cost":{"input":1000000.0,"output":0.0}},
+        {"id":"mock/free","provider":"mock","model":"free","api":"openai-completions","baseUrl":url,"apiKey":"k","contextWindow":128000,"retries":0,"billing":"free"}
+    ]);
+    std::fs::write(h.join("models.json"), models.to_string()).unwrap();
+    std::fs::write(
+        h.join("config.json"),
+        json!({"model":"mock/mock","predictNext":false,"warming":false,"snapshotAsk":false,"language":"en","mcpServers":{},"hooks":{}}).to_string(),
+    )
+    .unwrap();
+    let mut s = start(&h, None);
+    assert_eq!(s.cmd(json!({"cmd":"prompt","text":"paid-spend"}))["ok"], true);
+    assert_eq!(s.cmd(json!({"cmd":"set_model","modelId":"mock/free"}))["ok"], true);
+    s.cmd(json!({"cmd":"goal","text":"finish the free turn"}));
+    assert_eq!(s.cmd(json!({"cmd":"prompt","text":"free-run"}))["ok"], true);
+    let continued = drain(&s, 2000);
+    assert!(
+        continued.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")),
+        "free recovery must not be blocked by historical spend: {continued:?}"
+    );
+    assert_ne!(s.goal()["state"], "waiting", "no budget wait on a free model");
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }

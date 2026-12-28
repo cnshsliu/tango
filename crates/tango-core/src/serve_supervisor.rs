@@ -470,9 +470,13 @@ impl super::Serve {
             if lv.discuss {
                 return false;
             }
-            let spent = crate::cost::usd_to_cny(lv.total_cost_usd, crate::cost::cny_rate());
-            if !lv.budget_ignored
-                && crate::budget::verdict(spent, &lv.budget) == crate::budget::Verdict::Pause
+            if crate::budget::verdict_for_model(
+                &lv.model,
+                lv.total_cost_usd,
+                crate::cost::cny_rate(),
+                &lv.budget,
+                lv.budget_ignored,
+            ) == crate::budget::Verdict::Pause
             {
                 return false;
             }

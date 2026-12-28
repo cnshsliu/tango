@@ -3149,9 +3149,13 @@ fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
             && crate::markers::strip_choice_blocks(&result_text) != result_text;
         let budget_paused = {
             let lv = self.live.lock().unwrap();
-            let spent = crate::cost::usd_to_cny(lv.total_cost_usd, crate::cost::cny_rate());
-            !lv.budget_ignored
-                && crate::budget::verdict(spent, &lv.budget) == crate::budget::Verdict::Pause
+            crate::budget::verdict_for_model(
+                &lv.model,
+                lv.total_cost_usd,
+                crate::cost::cny_rate(),
+                &lv.budget,
+                lv.budget_ignored,
+            ) == crate::budget::Verdict::Pause
         };
         let turn_failed = r.is_err()
             || matches!(

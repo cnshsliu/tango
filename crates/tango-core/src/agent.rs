@@ -1560,15 +1560,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let lv = self.lv();
             (lv.budget.clone(), lv.total_cost_usd, lv.budget_ignored)
         };
-        if ignored
-            || crate::modelutil::billing_kind(&billing_model)
-                != crate::modelutil::BillingKind::Metered
-        {
-            return None;
-        }
         let rate = crate::cost::cny_rate();
         let spent = crate::cost::usd_to_cny(spent_usd, rate);
-        match crate::budget::verdict(spent, &budget) {
+        match crate::budget::verdict_for_model(&billing_model, spent_usd, rate, &budget, ignored) {
             crate::budget::Verdict::Ok => None,
             crate::budget::Verdict::Warn => {
                 let first = {
