@@ -1538,13 +1538,19 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// to block there too.
     ///
     /// Costs are compared in CNY (the currency of the bill); the session total is kept in USD, so
-    /// the rate converts at the comparison. `None` when the turn continues.
+    /// the rate converts at the comparison. Free/quota models bypass this monetary gate while
+    /// selected; historical metered spend is retained and applies again after switching back.
+    /// `None` when the turn continues.
     fn check_budget(&mut self, on_event: &mut dyn FnMut(&Value)) -> Option<Value> {
+        let billing_model = self.model();
         let (budget, spent_usd, ignored) = {
             let lv = self.lv();
             (lv.budget.clone(), lv.total_cost_usd, lv.budget_ignored)
         };
-        if ignored {
+        if ignored
+            || crate::modelutil::billing_kind(&billing_model)
+                != crate::modelutil::BillingKind::Metered
+        {
             return None;
         }
         let rate = crate::cost::cny_rate();
@@ -5031,6 +5037,23 @@ mod budget_gate_tests {
         // the total is nonzero (some other model charged it), so the gate still fires — this test
         // pins that a *priced-at-zero* model is not what protects the user here
         assert!(m["content"][0]["text"].as_str().unwrap().contains("?choice"));
+    }
+
+    #[test]
+    fn free_and_quota_bypass_historical_spend_until_metered_returns() {
+        for kind in ["free", "quota"] {
+            let mut a = agent_with(
+                json!({"id":format!("m/{kind}"),"billing":kind}),
+                vec![done(json!([{"type":"text","text":"ok"}]), "stop")],
+            );
+            a.lv().total_cost_usd = 999.0;
+            a.lv().budget = crate::budget::Budget::default();
+            let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+            assert_eq!(m["content"][0]["text"], "ok", "{kind} must not pause on old spend");
+            a.set_model(priced_model());
+            let paused = a.prompt("paid", vec![], None, &mut |_| {}).unwrap();
+            assert!(paused["content"][0]["text"].as_str().unwrap().contains("?choice"));
+        }
     }
 
     /// The pause reports what THIS turn cost, apart from the session total. A round that has not
