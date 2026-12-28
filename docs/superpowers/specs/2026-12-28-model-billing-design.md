@@ -1,7 +1,7 @@
 # Model billing kinds design
 
 Date: 2026-12-28
-Status: approved design, awaiting written-spec review
+Status: approved for implementation
 
 ## Goal
 
