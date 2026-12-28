@@ -79,6 +79,8 @@ mod tests {
     fn grouping() {
         let ms = json!([
             {"provider":"a","cost":{"input":0,"output":0}},
+            {"provider":"a","billing":"free"},
+            {"provider":"a","billing":"quota"},
             {"provider":"b","platform":"B","cost":{"input":1,"output":1}},
             {"provider":"a","cost":{"input":1,"output":1}},
             {"provider":"c"}
@@ -90,7 +92,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["free", "B", "a", "c"]
         );
-        assert_eq!(g[0].1.len(), 1);
+        assert_eq!(g[0].1.len(), 3);
     }
     #[test]
     fn free_needs_both_zero() {
@@ -100,6 +102,7 @@ mod tests {
         assert!(is_free_model(&json!({"billing":"free"})));
         assert!(is_free_model(&json!({"billing":"quota","cost":{"input":1,"output":1}})));
         assert!(!is_free_model(&json!({"billing":"metered","cost":{"input":0,"output":1}})));
+        assert!(!is_free_model(&json!({"billing":"freee"})));
     }
     #[test]
     fn api_kinds() {

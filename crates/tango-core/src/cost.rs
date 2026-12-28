@@ -17,8 +17,9 @@ use serde_json::Value;
 pub const DEFAULT_CNY_RATE: f64 = 6.66;
 
 /// Whether a model's price is *known*. `Some` rates means known — including all-zero, which is a
-/// priced-at-zero plan. A missing or null `cost` means the cost is unknown, and the UI must say
-/// 「未定价」/ "unpriced" rather than show a confident `0.00`.
+/// priced-at-zero plan. Explicit free/quota models are also known to have zero marginal cost with
+/// or without a table. For a metered model, a missing or null `cost` means the cost is unknown,
+/// and the UI must say 「未定价」/ "unpriced" rather than show a confident `0.00`.
 pub fn priced(spec: &Value) -> bool {
     if crate::modelutil::billing_kind(spec) != crate::modelutil::BillingKind::Metered {
         // Free and quota plans have a known zero marginal cost even without a rate table.
@@ -71,6 +72,8 @@ pub fn label(usd_amount: f64, rate: f64, known: bool, zh: bool) -> String {
     format!("{} ({})", cny(usd_to_cny(usd_amount, rate)), usd(usd_amount))
 }
 
+/// Cost for one usage record. Explicit free/quota plans ignore any stale rate table and always
+/// return zero; metered models use their table, tiers and cache rates.
 pub fn cost_usd(spec: &Value, u: &Value) -> f64 {
     if crate::modelutil::billing_kind(spec) != crate::modelutil::BillingKind::Metered {
         return 0.0;
@@ -155,11 +158,16 @@ mod tests {
             let stale = json!({"billing":kind,"cost":{"input":100.0,"output":500.0}});
             assert!(priced(&bare), "{kind}");
             assert!(priced(&stale), "{kind}");
-            assert_eq!(cost_usd(&bare, &json!({"input":9000,"output":1000})), 0.0);
-            assert_eq!(cost_usd(&stale, &json!({"input":9000,"output":1000})), 0.0);
+            assert_eq!(cost_usd(&bare, &json!({"input":9000,"output":1000,"cacheRead":9000,"cacheWrite":9000})), 0.0);
+            assert_eq!(cost_usd(&stale, &json!({"input":9000,"output":1000,"cacheRead":9000,"cacheWrite":9000})), 0.0);
+            assert_eq!(estimate(&bare, 600_000, 8_192), 0.0);
             assert_eq!(estimate(&stale, 600_000, 8_192), 0.0);
         }
         assert!(!priced(&json!({"billing":"metered"})));
+        assert!(!priced(&json!({"billing":"freee"})));
+        let unknown = json!({"billing":"freee","cost":{"input":100.0}});
+        assert!(priced(&unknown));
+        assert!(cost_usd(&unknown, &json!({"input":1_000_000})) > 0.0);
     }
 
     #[test]

@@ -812,10 +812,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         SessionBill { calls, usage, total_usd, priciest: turns }
     }
 
-    /// The chain to look a recorded request's model up in (a session can switch models mid-way).
+    /// The catalog plus the current chain to look a recorded request's model up in. A later
+    /// /model can replace the chain, but it must never reprice an older request as the new model.
     fn model_chain_for_bill(&self) -> Vec<Value> {
+        let mut v = crate::config::load_models();
         let lv = self.lv();
-        let mut v = vec![lv.model.clone()];
+        v.push(lv.model.clone());
         v.extend(lv.chain.iter().cloned());
         v
     }
@@ -5310,6 +5312,43 @@ mod budget_gate_tests {
         assert_eq!(bill.priciest[0].0, 2, "the second call was the expensive one");
         assert!(bill.priciest[0].1 > bill.priciest[1].1, "priciest first");
         assert_eq!(bill.priciest[0].2, "m/pricey");
+    }
+
+    #[test]
+    fn the_bill_keeps_metered_history_after_switching_to_free() {
+        let _guard = crate::env_guard();
+        let dir = std::env::temp_dir().join(format!("tango-bill-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        std::fs::write(
+            dir.join("models.json"),
+            json!([
+                {"id":"m/pricey","provider":"test","apiKey":"k","cost":{"input":10.0,"output":50.0}},
+                {"id":"m/free","provider":"test","apiKey":"k","billing":"free"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let mut a = agent_with(priced_model(), vec![]);
+        let usage = json!({"input":10_000,"output":100,"cacheRead":0,"cacheWrite":0});
+        let _ = a.store.lock().unwrap().append_message(
+            json!({"role":"assistant","content":[{"type":"text","text":"x"}],
+                   "model":"m/pricey","usage":usage}),
+            None,
+        );
+        a.lv().model = json!({"id":"m/free","billing":"free"});
+        a.lv().chain = vec![json!({"id":"m/free","billing":"free"})];
+        let bill = a.bill();
+        let expected = crate::cost::cost_usd(&priced_model(), &usage);
+        assert!(expected > 0.0);
+        assert_eq!(bill.total_usd, expected, "the old metered request must not be repriced as free");
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A session with nothing recorded bills nothing — and a message without usage is not a call.
