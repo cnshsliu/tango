@@ -445,11 +445,24 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
   the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
   ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
-  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
+  (`{text,maxRounds,paused,rounds,supervisor}`): text, cap, round state, supervisor state and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail). A queued
   auto-continuation is retired by `/goal off`, `pause`, a new goal or an external adopt: it carries the
   goal's generation, and one whose generation is stale is dropped at the head of the queue without a
-  model call, so `off` really ends the goal.
+  model call, so `off` really ends the goal. Goal supervision: while an explicit goal is active,
+  background `job`s with the `continue` policy are tracked by stable process uid (command+cwd is kept
+  only as a hash, never raw; `service`/`watcher` resources are tracked separately and released on
+  goal done/off/new; `notify` jobs and `persistent` resources are skipped). The done-check is
+  suppressed while supervised work is active or failed, and a YES can never clear an outstanding
+  failure; only a later successful job with the exact same command+cwd fingerprint clears it. A
+  failure schedules bounded recovery on the 2s idle slot through the serial queue (3 attempts,
+  10s apart, counter persisted before dispatch, never before the first user prompt after a restart,
+  no duplicate in-flight turn), and exhaustion pauses the goal with `state: "blocked"` and a
+  `blockedReason`. `?choice` questions, budget pauses, `/goal pause`, interrupt, pending permission
+  or secret gates and `/discuss` all hold recovery. Restored active work is marked unknown/failed
+  pending verification and commands are never blindly re-run. Limitations: verification only sees
+  background `job` processes registered by this serve instance; a foreground re-run does not clear
+  a failure, and services/watchers are not counted as goal work or blockers.
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
   are the API's own and differ per model, so tango offers what the current one takes — `low | medium |
@@ -1062,7 +1075,15 @@ prints shows up in `process_logs` and in `tango bg`. A backgrounded call may car
 (the bash tool's parameter): `"continue"` (default) offers the result to the model at a safe
 boundary; `"notify"` only updates the Background Center (and its ✓/✗ notice), with
 `pendingReconcile: false` on its `background` frame. Anything else is refused before any process
-starts (`bash: onComplete must be notify or continue`); a foreground call ignores it. When tango
+starts (`bash: onComplete must be notify or continue`); a foreground call ignores it. A
+backgrounded call may also pass `resourceKind` — `"job"` (default), `"service"`, `"watcher"`
+or `"persistent"` — and `dependsOn` (process ids such as `p1`); invalid values are refused before
+any spawn. On Unix backgrounded commands run under `set -o pipefail`, so `cargo test | tail` keeps
+the failing exit status. The serve owns these resources: temporary `service`/`watcher` instances
+it started are reclaimed after every dependency/consumer exits plus a 5-minute idle grace, and
+only through the process table identity (never PID/command matching); `job` and `persistent` are
+never auto-reaped. Services and watchers are shown in the Background Center but excluded from the
+`running` work count (reported separately as `resources`). When tango
 exits (serve shutdown, a one-shot or a task run ending) it stops every background process it
 started: SIGTERM to the whole tree, SIGKILL after 2 s for whatever is still running.
 

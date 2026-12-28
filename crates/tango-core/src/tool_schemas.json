@@ -88,6 +88,16 @@
           "type": "string",
           "enum": ["notify", "continue"],
           "description": "What happens when a background command finishes: notify updates the Background Center only; continue also offers the result to the model at a safe boundary. Default: continue."
+        },
+        "resourceKind": {
+          "type": "string",
+          "enum": ["job", "service", "watcher", "persistent"],
+          "description": "What this background process is, when background: true. job (default): ordinary background work, never reclaimed. service: a long-running server (dev server, API) — temporary, reclaimed 5 minutes after its dependencies and every process depending on it have exited. watcher: a file watcher or poll loop — same temporary treatment. persistent: a process that must survive (database, queue) — never reclaimed automatically. Only affects background: true calls."
+        },
+        "dependsOn": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Process ids (p1, p2, …) of other background processes this one depends on. For a temporary resource (service/watcher), a listed dependency still running holds reclamation until it exits. Any live process (including a job) that lists a service/watcher in dependsOn keeps that service/watcher alive (reverse keep-alive); its idle window starts only after the last dependent exits."
         }
       },
       "required": [

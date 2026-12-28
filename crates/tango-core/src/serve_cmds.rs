@@ -134,14 +134,29 @@ impl Serve {
     }
 
     pub(super) fn persist_goal(&self) {
-        let g = self.goal.lock().unwrap();
+        let (text, max_rounds, paused, rounds, supervisor) = {
+            let g = self.goal.lock().unwrap();
+            (
+                g.text.clone(),
+                g.max_rounds,
+                g.paused,
+                g.rounds,
+                g.supervisor.clone(),
+            )
+        };
         let f = goal_file(&self.st().id);
-        let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let _ = std::fs::write(
-            f,
-            json!({"text": g.text, "maxRounds": g.max_rounds, "paused": g.paused}).to_string()
-                + "\n",
-        );
+        let Some(root) = f.parent() else { return };
+        let _ = std::fs::create_dir_all(root);
+        let payload = json!({
+            "text": text,
+            "maxRounds": max_rounds,
+            "paused": paused,
+            "rounds": rounds,
+            "supervisor": supervisor,
+        });
+        let bytes = (payload.to_string() + "\n").into_bytes();
+        // Private atomic write outside every lock: no raw commands or secrets are stored.
+        let _ = crate::background::write_atomic_private(root, &f, &bytes);
     }
 
     /// An external writer may set the goal file while we idle: adopt it (announce on the poll).
@@ -160,24 +175,86 @@ impl Serve {
             .map(crate::jsstr::trim)
             .filter(|t| !t.is_empty())
             .map(String::from);
-        let mut g = self.goal.lock().unwrap();
-        let max = raw["maxRounds"]
-            .as_f64()
-            .filter(|n| (0.0..=50.0).contains(n))
-            .map(|n| n.floor() as u32)
-            .unwrap_or(g.max_rounds);
-        let paused = raw["paused"] == json!(true);
-        if text == g.text && max == g.max_rounds && paused == g.paused {
-            return;
+        let mut release: Vec<String> = Vec::new();
+        let mut restored_lost = false;
+        let mut persist_clean = false;
+        {
+            let mut g = self.goal.lock().unwrap();
+            let max = raw["maxRounds"]
+                .as_f64()
+                .filter(|n| (0.0..=50.0).contains(n))
+                .map(|n| n.floor() as u32)
+                .unwrap_or(g.max_rounds);
+            let paused = raw["paused"] == json!(true);
+            let rounds = raw["rounds"]
+                .as_u64()
+                .filter(|n| *n <= 100_000)
+                .map(|n| n as u32)
+                .unwrap_or(g.rounds);
+            let has_sup = raw.get("supervisor").is_some();
+            let loaded_sup = if has_sup {
+                raw.get("supervisor")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<supervisor::Supervisor>(v).ok())
+                    .unwrap_or_default()
+            } else {
+                g.supervisor.clone()
+            };
+            let text_changed = text != g.text;
+            let sup = if text_changed || text.is_none() {
+                if has_sup {
+                    loaded_sup
+                } else {
+                    supervisor::Supervisor::default()
+                }
+            } else if has_sup {
+                loaded_sup
+            } else {
+                g.supervisor.clone()
+            };
+            if text == g.text
+                && max == g.max_rounds
+                && paused == g.paused
+                && rounds == g.rounds
+                && sup == g.supervisor
+            {
+                return;
+            }
+            if text_changed || text.is_none() {
+                release = g.supervisor.reset();
+            }
+            g.text = text.clone();
+            g.max_rounds = max;
+            g.paused = paused;
+            g.rounds = rounds;
+            g.supervisor = sup;
+            // A restart loses the previous process table: supervised work is marked unknown and
+            // must be verified; commands are never replayed automatically.
+            if !announce && (g.supervisor.has_active() || !g.supervisor.unknown.is_empty()) && text.is_some() {
+                g.supervisor.restart(now_ms());
+                restored_lost = true;
+                persist_clean = true;
+            }
+            // the adopted goal replaced whatever the queue was carrying: retire it
+            g.gen += 1;
         }
-        g.text = text.clone();
-        g.max_rounds = max;
-        g.paused = paused;
-        g.rounds = 0;
-        // the adopted goal replaced whatever the queue was carrying: retire it
-        g.gen += 1;
-        drop(g);
+        if !release.is_empty() {
+            self.release_goal_temporary_resources(&release);
+        }
+        if persist_clean {
+            self.persist_goal();
+        }
+        if restored_lost {
+            self.notice(self.ui(
+                "⚠ 重启前仍有后台工作未确认：已标记为未知/失败，需验证后恢复（不会自动重跑命令）",
+                "⚠ Background work from before the restart is unverified: marked unknown/failed pending verification (commands are not re-run automatically)",
+            ));
+        }
         if announce {
+            let (text, max) = {
+                let g = self.goal.lock().unwrap();
+                (g.text.clone(), g.max_rounds)
+            };
             let t = match &text {
                 Some(t) => {
                     let (zc, ec) = if max == 0 {
@@ -203,14 +280,21 @@ impl Serve {
             arg(cmd, "op")
         };
         if ["off", "pause", "resume"].contains(&sub.as_str()) {
+            let mut release: Vec<String> = Vec::new();
             {
                 let mut g = self.goal.lock().unwrap();
                 match sub.as_str() {
-                    "off" => g.text = None,
+                    "off" => {
+                        release = g.supervisor.reset();
+                        g.text = None;
+                        g.paused = false;
+                        g.rounds = 0;
+                    }
                     "pause" => g.paused = true,
                     _ => {
                         g.paused = false;
                         g.rounds = 0;
+                        g.supervisor.resume(now_ms());
                     }
                 }
                 // whatever generation the queue holds, it is now stale: a queued
@@ -219,10 +303,15 @@ impl Serve {
             }
             // written after the change: a pause must survive /restart and resume
             self.persist_goal();
+            if !release.is_empty() {
+                self.release_goal_temporary_resources(&release);
+            }
             let g = self.goal.lock().unwrap();
+            let (state, reason, info) = supervisor::goal_supervisor_status(&g);
             return self.ok(
                 cmd,
-                json!({"goal": g.text, "paused": g.paused, "maxRounds": g.max_rounds}),
+                json!({"goal": g.text, "paused": g.paused, "maxRounds": g.max_rounds,
+                       "state": state, "blockedReason": reason, "supervisor": info}),
             );
         }
         if let Some(n) = sub
@@ -238,28 +327,41 @@ impl Serve {
                 g.max_rounds = n as u32;
                 g.rounds = 0;
                 g.paused = false;
+                g.supervisor.resume(now_ms());
                 g.gen += 1;
             }
             self.persist_goal();
+            let g = self.goal.lock().unwrap();
+            let (state, reason, info) = supervisor::goal_supervisor_status(&g);
             return self.ok(
                 cmd,
-                json!({"goal": self.goal.lock().unwrap().text, "maxRounds": n as u32}),
+                json!({"goal": g.text, "maxRounds": n as u32,
+                       "state": state, "blockedReason": reason, "supervisor": info}),
             );
         }
         if crate::jsstr::trim(&sub).is_empty() {
             let g = self.goal.lock().unwrap();
-            return self.ok(cmd, json!({"goal": g.text, "paused": g.paused, "rounds": g.rounds, "maxRounds": g.max_rounds}));
+            let (state, reason, info) = supervisor::goal_supervisor_status(&g);
+            return self.ok(cmd, json!({"goal": g.text, "paused": g.paused, "rounds": g.rounds,
+                                       "maxRounds": g.max_rounds, "state": state,
+                                       "blockedReason": reason, "supervisor": info}));
         }
-        {
+        let (state, reason, info, release) = {
             let mut g = self.goal.lock().unwrap();
+            let release = g.supervisor.reset();
             g.text = Some(crate::jsstr::trim(&sub).to_string());
             g.rounds = 0;
             g.paused = false;
             g.gen += 1;
-        }
+            let (state, reason, info) = supervisor::goal_supervisor_status(&g);
+            (state, reason, info, release)
+        };
         self.persist_goal();
+        if !release.is_empty() {
+            self.release_goal_temporary_resources(&release);
+        }
         let g = self.goal.lock().unwrap();
-        self.ok(cmd, json!({"goal": g.text, "maxRounds": g.max_rounds}));
+        self.ok(cmd, json!({"goal": g.text, "state": state, "blockedReason": reason, "supervisor": info}));
     }
 }
 

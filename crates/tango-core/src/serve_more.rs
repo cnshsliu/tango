@@ -381,7 +381,7 @@ impl Serve {
     /// /goal auto-continuation: ask (no tools) whether the goal is done, blocked or stalled;
     /// continue, pause or clear.
     pub(super) fn maybe_continue_goal(&self, agent: &mut A) {
-        let (text, paused, rounds, max, gen) = {
+        let (text, paused, rounds, max, gen, sup) = {
             let g = self.goal.lock().unwrap();
             (
                 g.text.clone(),
@@ -389,6 +389,7 @@ impl Serve {
                 g.rounds,
                 g.max_rounds,
                 g.gen,
+                g.supervisor.clone(),
             )
         };
         let Some(text) = text.filter(|_| !paused) else {
@@ -400,8 +401,38 @@ impl Serve {
         if self.abort.load(Ordering::SeqCst) {
             return;
         }
+        // pause / interrupt / an unanswered `?choice` or budget decision / exhausted blocked
+        // state all stop automatic progress until the user acts.
+        if sup.interrupted || sup.awaiting_user.is_some() || sup.blocked_reason.is_some() {
+            return;
+        }
+        // Do not run the done-check while supervised background work is running or failed: a
+        // model YES cannot clear an outstanding failure, and a failure is handled through the
+        // bounded supervisor recovery path instead of spawning duplicate continuation turns.
+        if sup.has_active() || sup.has_failed() {
+            return;
+        }
+        // This clean turn is now responsible for the goal wake: clear a deferred resume flag so
+        // the idle tick does not enqueue a second check afterward.
+        {
+            let mut g = self.goal.lock().unwrap();
+            if g.gen == gen && g.text.as_deref() == Some(text.as_str()) && !g.paused
+                && !g.supervisor.has_active() && !g.supervisor.has_failed()
+                && g.supervisor.needs_resume
+            {
+                g.supervisor.clear_needs_resume();
+                drop(g);
+                self.persist_goal();
+            }
+        }
         if max > 0 && rounds >= max {
-            self.goal.lock().unwrap().paused = true;
+            {
+                let mut g = self.goal.lock().unwrap();
+                if g.gen != gen || g.text.as_deref() != Some(text.as_str()) || g.paused {
+                    return;
+                }
+                g.paused = true;
+            }
             self.persist_goal();
             self.notice(self.ui(&format!("目标连续 {max} 轮未达成，自动继续已暂停（/goal resume 继续，/goal max N 调整上限，0 为不限）"), &format!("Goal not met after {max} rounds; auto-continue paused (/goal resume to carry on, /goal max N to adjust, 0 = unlimited)")));
             return;
@@ -413,10 +444,32 @@ impl Serve {
         // four-way: the model has seen the whole history, so it can also say the goal is blocked
         // on something external or that the last rounds only repeated themselves — both pause
         // instead of spending another round on it.
-        let Ok(check) = agent.ask_quiet(&format!(
+        let check = match agent.ask_quiet(&format!(
             "目标是否已达成？目标：{text}\n选一个词回答（只回答该词）：YES＝已达成；BLOCKED＝剩余项全部被外部条件阻塞（授权、凭证、缺真实数据或等人工输入），没有任何可执行的工具步骤能推进它们；STALLED＝还有剩余项，但最近几轮只在重复同样的只读检查、或换措辞重述同一个结论，没有实际新进展；NO＝还有可推进的步骤。"
-        )) else {
-            return;
+        )) {
+            Ok(c) => c,
+            Err(_) => {
+                // a failed done-check uses the same bounded recovery instead of silently
+                // returning and stalling the goal
+                let applied = {
+                    let mut g = self.goal.lock().unwrap();
+                    if g.gen == gen
+                        && g.text.as_deref() == Some(text.as_str())
+                        && !g.paused
+                        && !g.supervisor.interrupted
+                        && g.supervisor.awaiting_user.is_none()
+                    {
+                        g.supervisor.note_synthetic_failure("goal:check", now_ms());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if applied {
+                    self.persist_goal();
+                }
+                return;
+            }
         };
         let ans: String = check["content"]
             .as_array()
@@ -427,12 +480,55 @@ impl Serve {
                     .collect()
             })
             .unwrap_or_default();
+        // Recheck the generation and goal state after the awaited check: /goal off, pause, new
+        // goal, interrupt, or an awaiting-user gate landed while it was in flight.
         {
             let g = self.goal.lock().unwrap();
-            if g.text.is_none()
+            if g.gen != gen
+                || g.text.as_deref() != Some(text.as_str())
                 || g.paused
+                || g.supervisor.interrupted
+                || g.supervisor.awaiting_user.is_some()
                 || check["stopReason"] == "aborted"
-                || crate::jsstr::trim(&ans).is_empty()
+            {
+                return;
+            }
+        }
+        if crate::jsstr::trim(&ans).is_empty() {
+            let applied = {
+                let mut g = self.goal.lock().unwrap();
+                if g.gen == gen && g.text.as_deref() == Some(text.as_str()) && !g.paused {
+                    g.supervisor.note_synthetic_failure("goal:check", now_ms());
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                self.persist_goal();
+            }
+            return;
+        }
+        // A valid done-check response recovers a previous harness check failure; real
+        // background failures are never cleared here.
+        {
+            let mut g = self.goal.lock().unwrap();
+            if g.gen == gen
+                && g.text.as_deref() == Some(text.as_str())
+                && g.supervisor.failed.contains("goal:check")
+            {
+                g.supervisor.clear_synthetic("goal:check");
+                drop(g);
+                self.persist_goal();
+            }
+        }
+        {
+            let g = self.goal.lock().unwrap();
+            if g.gen != gen
+                || g.text.as_deref() != Some(text.as_str())
+                || g.paused
+                || g.supervisor.has_active()
+                || g.supervisor.has_failed()
             {
                 return;
             }
@@ -446,6 +542,9 @@ impl Serve {
         if blocked || stalled {
             {
                 let mut g = self.goal.lock().unwrap();
+                if g.gen != gen || g.text.as_deref() != Some(text.as_str()) || g.paused {
+                    return;
+                }
                 g.paused = true;
             }
             self.persist_goal();
@@ -464,20 +563,23 @@ impl Serve {
             return;
         }
         if crate::misc::goal_achieved(&ans) {
+            // Completion requires both the model verdict and supervisor evidence that no
+            // active/failed work remains and the goal generation did not move on.
+            let Some(resources) = self.finish_goal_completed(gen) else {
+                return;
+            };
             self.notice(self.ui(
                 &format!("✓ 目标完成：{text}"),
                 &format!("✓ Goal done: {text}"),
             ));
-            {
-                let mut g = self.goal.lock().unwrap();
-                g.text = None;
-                g.rounds = 0;
-            }
-            self.persist_goal();
+            self.release_goal_temporary_resources(&resources);
             return;
         }
         let r = {
             let mut g = self.goal.lock().unwrap();
+            if g.gen != gen || g.text.as_deref() != Some(text.as_str()) || g.paused {
+                return;
+            }
             g.rounds += 1;
             g.rounds
         };

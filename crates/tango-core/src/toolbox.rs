@@ -30,8 +30,53 @@ pub fn writes_workspace(
     }
 }
 
-fn bash_background(cwd: &str, command: &str, on_complete: &str) -> Value {
-    let id = match crate::processes::start_process_with_policy(command, cwd, on_complete) {
+/// The `resourceKind` / `dependsOn` pair a background bash call carries. Absent (or JSON null)
+/// means the defaults (`job`, no dependencies); a non-string `resourceKind` or a non-array
+/// `dependsOn` is refused here, before any spawn — a wrong value must never start a process.
+fn bash_resource_args(i: &Value) -> Result<(String, Vec<String>), String> {
+    let kind = match i["resourceKind"].as_str() {
+        Some(k) => k.to_string(),
+        None => {
+            if i["resourceKind"].is_null() {
+                "job".to_string()
+            } else {
+                return Err(
+                    "bash: resourceKind must be one of job, service, watcher, persistent".into(),
+                );
+            }
+        }
+    };
+    let deps = match i["dependsOn"].as_array() {
+        Some(a) => a
+            .iter()
+            .map(|d| d.as_str().unwrap_or_default().to_string())
+            .collect::<Vec<String>>(),
+        None => {
+            if i["dependsOn"].is_null() {
+                Vec::new()
+            } else {
+                return Err("bash: dependsOn must be an array of process ids".into());
+            }
+        }
+    };
+    Ok((kind, deps))
+}
+
+/// `bash` with `background: true`: the resource-aware start path. `resourceKind` and
+/// `dependsOn` ride on the same call (the model never needs a separate tool to say what a
+/// background process is); the validation of both happens before the spawn.
+fn bash_background_resource(cwd: &str, command: &str, on_complete: &str, i: &Value) -> Value {
+    let (kind, deps) = match bash_resource_args(i) {
+        Ok(v) => v,
+        Err(e) => return tools::error(e),
+    };
+    let id = match crate::processes::start_process_with_resource(
+        command,
+        cwd,
+        &kind,
+        on_complete,
+        &deps,
+    ) {
         Ok(id) => id,
         Err(e) => return tools::error(e),
     };
@@ -88,7 +133,7 @@ pub fn execute(
         "read" => tools::read_tool(cwd, &s("path"), n("offset", 1), n("limit", 2000)),
         "write" => tools::write_tool(cwd, &s("path"), &s("content")),
         "edit" => tools::edit_tool(cwd, &s("path"), &s("old"), &s("new")),
-        "bash" if i["background"] == json!(true) => bash_background(
+        "bash" if i["background"] == json!(true) => bash_background_resource(
             cwd,
             &s("command"),
             // absent (or JSON null) means the default; anything else goes through as given so
@@ -98,6 +143,7 @@ pub fn execute(
             } else {
                 ""
             }),
+            i,
         ),
         "bash" => tools::bash_tool_until(
             cwd,
@@ -264,6 +310,94 @@ mod tests {
             crate::processes::list_processes().len(),
             before,
             "an invalid policy starts no process"
+        );
+        crate::processes::reset();
+    }
+
+    /// The schema the model sees names `resourceKind` and `dependsOn` on the bash tool.
+    #[test]
+    fn the_bash_schema_lists_resource_kind_and_depends_on() {
+        let schemas = builtin_schemas();
+        let bash = schemas
+            .iter()
+            .find(|t| t["name"] == "bash")
+            .expect("bash schema");
+        let rk = &bash["input"]["properties"]["resourceKind"];
+        assert_eq!(rk["type"], "string");
+        assert_eq!(
+            rk["enum"],
+            json!(["job", "service", "watcher", "persistent"]),
+            "the schema lists the four classes"
+        );
+        let deps = &bash["input"]["properties"]["dependsOn"];
+        assert_eq!(deps["type"], "array");
+        assert_eq!(deps["items"]["type"], "string");
+    }
+
+    /// `resourceKind` / `dependsOn` through the real dispatch: the values land on the process
+    /// row, an absent pair is the default (`job`, no dependencies), and an invalid value is a
+    /// tool error that starts nothing.
+    #[test]
+    fn background_bash_resource_kind_through_the_tool() {
+        let _table = crate::processes::TEST_TABLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::processes::reset();
+        let call = |args: Value| {
+            execute("bash", &args, ".", "s", None, None).expect("bash is a built-in")
+        };
+        let started_id = |r: &Value| -> String {
+            let text = r["content"][0]["text"].as_str().expect("text");
+            format!(
+                "p{}",
+                text.strip_prefix("started p")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .unwrap_or_else(|| panic!("started line names the process: {text}"))
+            )
+        };
+
+        // a service with a dependency: the row and the ownership record carry both
+        let dep = call(json!({"command": "exit 0", "background": true}));
+        assert_ne!(dep["isError"], json!(true), "{dep}");
+        let dep_id = started_id(&dep);
+        let r = call(json!({
+            "command": "sleep 5",
+            "background": true,
+            "resourceKind": "service",
+            "dependsOn": [dep_id]
+        }));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let id = started_id(&r);
+        let row = crate::processes::get_process(&id).expect("row");
+        assert_eq!(row.resource_kind, "service");
+        assert_eq!(row.depends_on, vec![dep_id.clone()]);
+        assert_eq!(crate::processes::resource_kind(&id), "service");
+        assert!(crate::processes::is_owned_resource(&id));
+
+        // absent pair: the default job, no dependencies
+        let r = call(json!({"command": "sleep 5", "background": true}));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let id2 = started_id(&r);
+        let row = crate::processes::get_process(&id2).expect("row");
+        assert_eq!(row.resource_kind, "job");
+        assert!(row.depends_on.is_empty());
+        assert_eq!(crate::processes::resource_kind(&id2), "job");
+
+        // invalid kind / dependsOn: a tool error that starts nothing
+        let before = crate::processes::list_processes().len();
+        let r = call(json!({"command": "sleep 5", "background": true, "resourceKind": "daemon"}));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert_eq!(
+            r["content"][0]["text"],
+            "bash: resourceKind must be one of job, service, watcher, persistent"
+        );
+        let r = call(json!({"command": "sleep 5", "background": true, "resourceKind": 5}));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        let r = call(json!({"command": "sleep 5", "background": true, "dependsOn": "p1"}));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert_eq!(r["content"][0]["text"], "bash: dependsOn must be an array of process ids");
+        assert_eq!(
+            crate::processes::list_processes().len(),
+            before,
+            "an invalid resourceKind or dependsOn starts no process"
         );
         crate::processes::reset();
     }

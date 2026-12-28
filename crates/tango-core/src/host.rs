@@ -1604,6 +1604,7 @@ fn run_sub(
         emit: ctx.emit.clone(),
     };
     let worker_item = crate::background::BgWorkItem {
+        resource_kind: "job".into(),
         uid: worker_uid,
         id: sid.clone(),
         kind: crate::background::BgKind::Task,
