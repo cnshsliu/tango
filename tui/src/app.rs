@@ -39809,6 +39809,7 @@ mod tests {
         );
         let mut finished = bg_item("task:s2", "s2", "bg", "把发布说明补完", "/w", "done");
         finished["sessionId"] = json!("a1b2c3d4e5f67890");
+        finished["unread"] = json!(true); // serve marks unhandled notify completions unread
         finished["endedAt"] = json!("2026-12-19T00:05:00Z");
         app.frame(
             json!({"type": "background", "event": "finished", "item": finished,
