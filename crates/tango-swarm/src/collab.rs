@@ -16,6 +16,90 @@ use crate::util::uuid_v4;
 const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
 const MAX_RECURSION_DEPTH: i64 = 3;
 
+/// Runtime quota ceilings for the 039 local resource ledger. Kept in
+/// `runtime_meta` like `global_max_concurrency` so every scheduling
+/// transaction reads the same live values; 0 means unlimited.
+pub const LOCAL_RESOURCE_KEYS: [(&str, &str); 3] = [
+    ("local_cpu_quota", "cpuCores"),
+    ("local_memory_mb_quota", "memoryMb"),
+    ("local_gpu_quota", "gpuCount"),
+];
+
+/// One local resource dimension of the 039 unified resource ledger: a
+/// runtime-wide quota ceiling plus the amount reserved by currently active
+/// leases. `quota == 0` means unlimited; a task demand of 0 never consumes
+/// quota, and a quota of 0 never blocks a dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceDimension {
+    pub meta_key: &'static str,
+    pub quota: i64,
+    pub reserved: i64,
+}
+
+impl ResourceDimension {
+    /// True when holding `held` reserved units (including a new demand of
+    /// `requested`) stays within the quota ceiling.
+    pub fn fits(&self, requested: i64) -> bool {
+        self.quota <= 0 || self.reserved.saturating_add(requested) <= self.quota
+    }
+
+    /// Free units under the ceiling; unlimited quotas report `i64::MAX`.
+    pub fn available(&self) -> i64 {
+        if self.quota <= 0 {
+            return i64::MAX;
+        }
+        (self.quota - self.reserved).max(0)
+    }
+}
+
+fn meta_i64(conn: &Connection, key: &str) -> Result<i64, RpcError> {
+    let row: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key=?1",
+            params![key],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(row.unwrap_or(0))
+}
+
+/// Reads every local resource quota and what the currently active local
+/// leases reserve (active leases only: expired/released leases do not hold
+/// quota, so recovery is automatic as leases end).
+fn local_resource_dimensions(
+    conn: &Connection,
+) -> Result<Vec<(&'static str, ResourceDimension)>, RpcError> {
+    let reserved: (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COALESCE(SUM(t.cpu),0),COALESCE(SUM(t.memory_mb),0),COALESCE(SUM(t.gpu),0) \
+             FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.status='active' \
+             AND NOT EXISTS (SELECT 1 FROM remote_reservations r WHERE r.lease_id=l.lease_id)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(internal)?;
+    let reserved = [reserved.0, reserved.1, reserved.2];
+    let mut out = Vec::new();
+    for (key, _) in LOCAL_RESOURCE_KEYS {
+        let quota = meta_i64(conn, key)?;
+        let index = match key {
+            "local_cpu_quota" => 0,
+            "local_memory_mb_quota" => 1,
+            _ => 2,
+        };
+        out.push((
+            key,
+            ResourceDimension {
+                meta_key: key,
+                quota,
+                reserved: reserved[index],
+            },
+        ));
+    }
+    Ok(out)
+}
+
 pub fn is_read_method(method: &str) -> bool {
     matches!(
         method,
@@ -24,6 +108,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "swarm.goalHistory"
             | "swarm.define"
             | "resource.status"
+            | "resource.quotas"
             | "task.list"
             | "task.get"
             | "message.list"
@@ -74,6 +159,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.setConcurrency"
             | "swarm.setMaxAttempts"
             | "resource.setConcurrency"
+            | "resource.setQuota"
             | "swarm.setGoal"
             | "delegation.decide"
             | "archive.prune"
@@ -544,7 +630,7 @@ pub fn handle(
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     match method {
         "swarm.create" => create_swarm(tx, root, params, now_ms),
-        "swarm.plan" => plan_swarm(tx, params, now_ms),
+        "swarm.plan" => plan_swarm(tx, root, params, now_ms),
         "swarm.setGoal" => set_goal(tx, params, now_ms),
         "delegation.decide" => decide_delegation(tx, params, now_ms),
         "archive.prune" => prune_archive(tx, root, params, now_ms),
@@ -571,6 +657,7 @@ pub fn handle(
         "swarm.setConcurrency" => set_swarm_concurrency(tx, params, now_ms),
         "swarm.setMaxAttempts" => set_swarm_max_attempts(tx, params, now_ms),
         "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
+        "resource.setQuota" => set_local_quota(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
         "member.attach" => attach_member(tx, params, now_ms),
         "member.session.create" => create_member_session(tx, params, now_ms),
@@ -635,6 +722,7 @@ pub fn query(
         "delegation.list" => list_delegations(conn, params),
         "delegation.lineage" => delegation_lineage(conn, params),
         "resource.status" => resource_status(conn, params),
+        "resource.quotas" => resource_quotas(conn),
         "archive.list" => {
             let archives = crate::archive::list_archives(root)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, format!("archive list: {e}")))?;
@@ -712,8 +800,7 @@ pub fn query(
             let version = object.get("version").and_then(Value::as_i64);
             let project = opt_str(object, "projectRoot");
             let catalog = crate::templates::load_catalog(root, project).map_err(invalid)?;
-            crate::templates::export_template(&catalog, id, version)
-                .map_err(|e| not_found(e))
+            crate::templates::export_template(&catalog, id, version).map_err(|e| not_found(e))
         }
         "template.get" => {
             let object = obj(params)?;
@@ -741,7 +828,7 @@ pub fn query(
         "audit.query" => audit_query(conn, params),
         "audit.export" => audit_export(conn, params),
         "deliverable.list" => list_deliverables(conn, params),
-        "worker.assignment" => worker_assignment(conn, params),
+        "worker.assignment" => worker_assignment(conn, root, params),
         "worker.reviewAssignment" => worker_review_assignment(conn, params),
         "worker.list" => list_workers(conn, params),
         "sandbox.status" => Ok(crate::sandbox::status_json()),
@@ -762,6 +849,66 @@ fn planned_task_json(task: &PlannedTask) -> Value {
         "dependsOn": task.depends_on,
         "maxAttempts": task.max_attempts,
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanMode {
+    Software,
+    Research,
+    Documentation,
+    Localization,
+    ProductPlanning,
+    Operations,
+}
+
+impl PlanMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Software => "software",
+            _ => "research",
+        }
+    }
+
+    fn scenario_id(self) -> &'static str {
+        match self {
+            Self::Documentation => "documentation",
+            Self::Localization => "localization",
+            Self::ProductPlanning => "product-planning",
+            Self::Operations => "operations",
+            _ => "research-analysis",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self, RpcError> {
+        match value {
+            "software" => Ok(Self::Software),
+            "research" => Ok(Self::Research),
+            other => Err(invalid(format!("unknown plan mode {other:?}"))),
+        }
+    }
+
+    fn from_template(template: Option<&crate::templates::TeamTemplate>) -> Self {
+        match template.map(|t| t.plan_strategy.as_str()) {
+            Some("research") => match template.map(|t| t.id.as_str()) {
+                Some("documentation") => Self::Documentation,
+                Some("localization") => Self::Localization,
+                Some("product-planning") => Self::ProductPlanning,
+                Some("operations") => Self::Operations,
+                _ => Self::Research,
+            },
+            _ => Self::Software,
+        }
+    }
+}
+
+fn resolve_plan_mode(
+    object: &serde_json::Map<String, Value>,
+    template: Option<&crate::templates::TeamTemplate>,
+) -> Result<(PlanMode, bool), RpcError> {
+    match opt_str(object, "mode") {
+        Some(mode) => Ok((PlanMode::parse(mode)?, true)),
+        None => Ok((PlanMode::from_template(template), false)),
+    }
 }
 
 /// Unified creation preview shared by natural-language, wizard and declarative-file entry points.
@@ -855,17 +1002,18 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
     if max_members <= 0 || max_concurrency <= 0 || max_attempts <= 0 {
         return Err(invalid("limits must be positive integers"));
     }
+    let (plan_mode, explicit_mode) = resolve_plan_mode(object, template.as_ref())?;
     let auto_plan = object
         .get("autoPlan")
         .and_then(Value::as_bool)
         .or_else(|| template.as_ref().map(|t| t.auto_plan))
-        .unwrap_or(false);
-    let mode = opt_str(object, "mode");
+        .unwrap_or(false)
+        || explicit_mode;
     let planned: Vec<PlannedTask> = if object.get("tasks").is_some() {
-        let (specs, _) = parse_plan_tasks(object.get("tasks"), goal, &acceptance)?;
+        let (specs, _) = parse_plan_tasks(object.get("tasks"), goal, &acceptance, plan_mode)?;
         specs
-    } else if auto_plan || mode == Some("software") {
-        plan_mode_software(goal, &acceptance)
+    } else if auto_plan {
+        plan_for_mode(plan_mode, goal, &acceptance)
     } else {
         Vec::new()
     };
@@ -901,6 +1049,9 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
     if let Some(template) = &template {
         definition.insert("templateId".into(), json!(template.id));
         definition.insert("templateVersion".into(), json!(template.version));
+    }
+    if explicit_mode {
+        definition.insert("mode".into(), json!(plan_mode.as_str()));
     }
     if let Some(project) = project_root {
         definition.insert("projectRoot".into(), json!(project));
@@ -956,6 +1107,7 @@ fn create_swarm(
         "supervised" => "supervised",
         other => return Err(invalid(format!("unknown autonomy {other:?}"))),
     };
+    let requested_plan_mode = opt_str(object, "mode").map(PlanMode::parse).transpose()?;
     let requested_template = opt_str(object, "templateId");
     let auto_template = object
         .get("autoTemplate")
@@ -1010,7 +1162,9 @@ fn create_swarm(
             let explicit_auto_plan = object
                 .get("autoPlan")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || requested_plan_mode.is_some();
+            let plan_mode = requested_plan_mode.unwrap_or(PlanMode::Software);
             return finish_create_swarm(
                 tx,
                 object,
@@ -1023,6 +1177,7 @@ fn create_swarm(
                 max_attempts,
                 None,
                 explicit_auto_plan,
+                plan_mode,
                 now_ms,
             );
         }
@@ -1063,7 +1218,9 @@ fn create_swarm(
     let auto_plan = object
         .get("autoPlan")
         .and_then(Value::as_bool)
-        .unwrap_or(template.auto_plan);
+        .unwrap_or(template.auto_plan)
+        || requested_plan_mode.is_some();
+    let plan_mode = requested_plan_mode.unwrap_or_else(|| PlanMode::from_template(Some(&template)));
     finish_create_swarm(
         tx,
         object,
@@ -1076,6 +1233,7 @@ fn create_swarm(
         max_attempts,
         Some(&template),
         auto_plan,
+        plan_mode,
         now_ms,
     )
 }
@@ -1093,6 +1251,7 @@ fn finish_create_swarm(
     max_attempts: i64,
     template: Option<&crate::templates::TeamTemplate>,
     auto_plan: bool,
+    plan_mode: PlanMode,
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let parent_id = opt_str(object, "parentSwarmId").map(str::to_string);
@@ -1289,7 +1448,11 @@ fn finish_create_swarm(
     let stored_template_version = template
         .map(|t| t.version)
         .or_else(|| object.get("templateVersion").and_then(Value::as_i64));
-    let integration_branch = format!("swarm/{id}/integration");
+    let integration_branch = if plan_mode != PlanMode::Software {
+        None
+    } else {
+        Some(format!("swarm/{id}/integration"))
+    };
     tx.execute(
         "INSERT INTO swarms(id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
          state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,\
@@ -1469,8 +1632,15 @@ fn finish_create_swarm(
         ));
     }
     let plan_tasks = if auto_plan || object.get("tasks").is_some() {
-        let (planned, plan_events) =
-            plan_and_insert_tasks(tx, &id, goal, &normalized, object.get("tasks"), now_ms)?;
+        let (planned, plan_events, _) = plan_and_insert_tasks(
+            tx,
+            &id,
+            goal,
+            &normalized,
+            object.get("tasks"),
+            plan_mode,
+            now_ms,
+        )?;
         events.extend(plan_events);
         Some(planned)
     } else {
@@ -1568,11 +1738,26 @@ fn add_member(
         ],
     )
     .map_err(tx_err)?;
+    let node_id = opt_str(object, "nodeId");
+    if let Some(node) = node_id {
+        if kind == "attached" {
+            return Err(invalid("attached sessions cannot bind a remote worker"));
+        }
+        let bound = tx.execute(
+            "UPDATE swarm_members SET node_id=?1 WHERE id=?2 AND EXISTS
+             (SELECT 1 FROM remote_nodes WHERE node_id=?1 AND status NOT IN ('revoked','suspended'))",
+            params![node,id],
+        ).map_err(tx_err)?;
+        if bound != 1 {
+            return Err(conflict("remote node not registered or unavailable"));
+        }
+    }
     let mut events = vec![NewEvent::new(
         "member.added",
         json!({
             "swarmId": swarm_id,
             "memberId": id,
+            "nodeId": node_id,
             "role": role,
             "name": name,
             "kind": kind,
@@ -1610,7 +1795,13 @@ fn attach_member(
     });
     // Attached sessions never inherit the host session's permissions; only
     // explicitly listed capabilities/dirs/tools/budget are delegated.
-    for field in ["capabilities", "allowedDirs", "allowedTools", "budgetCny", "model"] {
+    for field in [
+        "capabilities",
+        "allowedDirs",
+        "allowedTools",
+        "budgetCny",
+        "model",
+    ] {
         if let Some(value) = object_map.and_then(|map| map.get(field)) {
             added[field] = value.clone();
         }
@@ -1999,6 +2190,104 @@ struct PlannedTask {
     depends_on: Vec<String>,
 }
 
+fn plan_for_mode(mode: PlanMode, goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
+    match mode {
+        PlanMode::Software => plan_mode_software(goal, acceptance),
+        scenario => {
+            let mut tasks = plan_mode_research(goal, acceptance);
+            if let Some(steps) = crate::templates::scenario_steps(scenario.scenario_id()) {
+                for (index, (task, step)) in tasks.iter_mut().zip(steps).enumerate() {
+                    let suffix = if index == 2 { ": " } else { " for the goal: " };
+                    task.description =
+                        research_description(&format!("{step}{suffix}{goal}"), acceptance);
+                }
+            }
+            tasks
+        }
+    }
+}
+
+fn research_description(base: &str, acceptance: &[Value]) -> String {
+    let mut description = base.to_string();
+    if !acceptance.is_empty() {
+        description.push_str("\n\nAcceptance criteria:");
+        for criterion in acceptance {
+            if let Some(text) = criterion.get("text").and_then(Value::as_str) {
+                description.push_str(&format!("\n- {text}"));
+            }
+        }
+    }
+    description
+}
+
+fn plan_mode_research(goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
+    let task = |ref_id: &str,
+                title: String,
+                base: String,
+                risk: &str,
+                priority: i64,
+                capability: &str,
+                depends_on: Vec<String>| PlannedTask {
+        ref_id: ref_id.into(),
+        title,
+        description: research_description(&base, acceptance),
+        risk: risk.into(),
+        priority,
+        max_attempts: None,
+        required_capabilities: vec![capability.into()],
+        required_dirs: Vec::new(),
+        required_tools: Vec::new(),
+        acceptance: Vec::new(),
+        depends_on,
+    };
+    vec![
+        task(
+            "research",
+            format!("Research: {goal}"),
+            format!(
+                "Collect source-backed facts with citations, dates, amounts and currencies for the goal: {goal}"
+            ),
+            "medium",
+            10,
+            "research",
+            Vec::new(),
+        ),
+        task(
+            "analyze",
+            format!("Analyze: {goal}"),
+            format!(
+                "Analyze the collected research, separate facts from assumptions and produce the report for the goal: {goal}"
+            ),
+            "medium",
+            8,
+            "analysis",
+            vec!["research".into()],
+        ),
+        task(
+            "review",
+            format!("Review: {goal}"),
+            format!(
+                "Independently review the research and analysis deliverables against the goal and acceptance criteria, recording discrepancies and gaps: {goal}"
+            ),
+            "low",
+            6,
+            "review",
+            vec!["analyze".into()],
+        ),
+        task(
+            "verify",
+            format!("Verify final report: {goal}"),
+            format!(
+                "Verify the final report against every acceptance criterion, confirm sources and calculations are traceable and attach objective verification evidence: {goal}"
+            ),
+            "low",
+            5,
+            "review",
+            vec!["review".into()],
+        ),
+    ]
+}
+
 fn plan_mode_software(goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
     let mut description = format!("Implement the goal: {goal}");
     if !acceptance.is_empty() {
@@ -2045,9 +2334,13 @@ fn parse_plan_tasks(
     tasks: Option<&Value>,
     goal: &str,
     acceptance: &[Value],
+    default_mode: PlanMode,
 ) -> Result<(Vec<PlannedTask>, &'static str), RpcError> {
     let Some(tasks) = tasks else {
-        return Ok((plan_mode_software(goal, acceptance), "software"));
+        return Ok((
+            plan_for_mode(default_mode, goal, acceptance),
+            default_mode.as_str(),
+        ));
     };
     let items = tasks
         .as_array()
@@ -2128,11 +2421,12 @@ fn plan_and_insert_tasks(
     goal: &str,
     acceptance: &[Value],
     tasks: Option<&Value>,
+    default_mode: PlanMode,
     now_ms: i64,
-) -> Result<(Vec<Value>, Vec<NewEvent>), RpcError> {
+) -> Result<(Vec<Value>, Vec<NewEvent>, &'static str), RpcError> {
     let (_state, _budget, _spent, _max_members, _max_conc, swarm_max_attempts) =
         swarm_state(tx, swarm_id)?;
-    let (specs, mode) = parse_plan_tasks(tasks, goal, acceptance)?;
+    let (specs, mode) = parse_plan_tasks(tasks, goal, acceptance, default_mode)?;
     let mut ref_to_id: HashMap<String, String> = HashMap::new();
     let mut created: Vec<(String, PlannedTask)> = Vec::new();
     for spec in specs {
@@ -2164,6 +2458,13 @@ fn plan_and_insert_tasks(
             ],
         )
         .map_err(tx_err)?;
+        if default_mode != PlanMode::Software {
+            tx.execute(
+                "UPDATE tasks SET workspace_kind='general' WHERE id=?1",
+                [&id],
+            )
+            .map_err(tx_err)?;
+        }
         created.push((id, spec));
     }
     let mut events = Vec::new();
@@ -2240,51 +2541,74 @@ fn plan_and_insert_tasks(
             "goal": goal,
         }),
     ));
-    Ok((summary, events))
+    Ok((summary, events, mode))
 }
 
 fn plan_swarm(
     tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
     params: &Value,
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
-    let row: Option<(String, String, String)> = tx
+    let row: Option<(
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+    )> = tx
         .query_row(
-            "SELECT state,goal,acceptance_json FROM swarms WHERE id=?1",
+            "SELECT state,goal,acceptance_json,template_id,template_version,project_root \
+             FROM swarms WHERE id=?1",
             params![swarm_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(internal)?;
-    let Some((state, goal, acceptance_json)) = row else {
+    let Some((state, goal, acceptance_json, template_id, template_version, project_root)) = row
+    else {
         return Err(not_found("swarm not found"));
     };
     if !matches!(state.as_str(), "running" | "created") {
         return Err(conflict(format!("swarm is {state}")));
     }
-    if let Some(mode) = object.get("mode").and_then(Value::as_str) {
-        if mode != "software" || object.get("tasks").is_some() {
-            return Err(invalid(
-                "swarm.plan mode only supports \"software\" when tasks are omitted",
-            ));
-        }
+    let requested_mode = opt_str(object, "mode").map(PlanMode::parse).transpose()?;
+    if requested_mode.is_some() && object.get("tasks").is_some() {
+        return Err(invalid(
+            "swarm.plan mode cannot be combined with explicit tasks",
+        ));
     }
+    let template = match template_id.as_deref() {
+        Some(id) => {
+            let catalog =
+                crate::templates::load_catalog(root, project_root.as_deref()).map_err(invalid)?;
+            crate::templates::get_template_from(&catalog, id, template_version)
+        }
+        None => None,
+    };
+    let default_mode = requested_mode.unwrap_or_else(|| PlanMode::from_template(template.as_ref()));
     let acceptance: Vec<Value> = serde_json::from_str(&acceptance_json).unwrap_or_default();
-    let (tasks, events) = plan_and_insert_tasks(
+    let (tasks, events, mode) = plan_and_insert_tasks(
         tx,
         swarm_id,
         &goal,
         &acceptance,
         object.get("tasks"),
+        default_mode,
         now_ms,
     )?;
-    let mode = if object.get("tasks").is_some() {
-        "explicit"
-    } else {
-        "software"
-    };
     Ok((
         json!({ "swarmId": swarm_id, "mode": mode, "tasks": tasks }),
         events,
@@ -2334,8 +2658,26 @@ fn create_task(
     let required_caps = string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
     let required_dirs = string_list(object.get("requiredDirs"), "requiredDirs")?;
     let required_tools = string_list(object.get("requiredTools"), "requiredTools")?;
-    let interactive = object.get("interactive").and_then(Value::as_bool).unwrap_or(false);
+    let interactive = object
+        .get("interactive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let task_budget_cny = opt_f64(object, "budgetCny", 0.0)?;
+    // 039 local resource demand for this task (CPU cores, RAM MB, GPU count).
+    // Defaults keep every existing caller compatible: 1 core, no memory/GPU
+    // quota consumed unless requested.
+    let task_cpu = opt_i64(object, "cpu", 1)?;
+    let task_memory_mb = opt_i64(object, "memoryMb", 0)?;
+    let task_gpu = opt_i64(object, "gpu", 0)?;
+    if task_cpu < 1
+        || [task_cpu, task_memory_mb, task_gpu]
+            .iter()
+            .any(|n| !(0..=i32::MAX as i64).contains(n))
+    {
+        return Err(invalid(
+            "cpu must be positive; cpu, memoryMb and gpu must fit nonnegative i32",
+        ));
+    }
     let task_acceptance = match object.get("acceptance") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.clone(),
@@ -2346,8 +2688,8 @@ fn create_task(
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
     tx.execute(
         "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
-         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms,interactive) \
-         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?13,?14)",
+         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms,interactive) \
+         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?14,?15,?16,?16,?17)",
         params![
             id,
             swarm_id,
@@ -2361,6 +2703,9 @@ fn create_task(
             json_array(&required_dirs),
             json_array(&required_tools),
             task_budget_cny,
+            task_cpu,
+            task_memory_mb,
+            task_gpu,
             now_ms,
             if interactive { 1 } else { 0 }
         ],
@@ -2401,6 +2746,9 @@ fn create_task(
             "requiredCapabilities": required_caps,
             "maxAttempts": max_attempts,
             "budgetCny": task_budget_cny,
+            "cpu": task_cpu,
+            "memoryMb": task_memory_mb,
+            "gpu": task_gpu,
         }),
     )];
     schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
@@ -2629,10 +2977,7 @@ fn agent_call(
         ));
     }
     if member_status == "stopped" {
-        return Err(RpcError::new(
-            ErrorCode::Forbidden,
-            "member is stopped",
-        ));
+        return Err(RpcError::new(ErrorCode::Forbidden, "member is stopped"));
     }
     let inner = match object.get("params") {
         None | Some(Value::Null) => serde_json::Map::new(),
@@ -2649,15 +2994,8 @@ fn agent_call(
         out
     };
     let (value, mut events) = match action {
-        "share_context"
-        | "report_blocker"
-        | "report_risk"
-        | "propose_task"
-        | "propose_split"
-        | "request_help"
-        | "request_takeover"
-        | "request_release"
-        | "missing_acceptance" => {
+        "share_context" | "report_blocker" | "report_risk" | "propose_task" | "propose_split"
+        | "request_help" | "request_takeover" | "request_release" | "missing_acceptance" => {
             let mut p = copy(&[
                 "taskId",
                 "relatedTaskIds",
@@ -2921,6 +3259,11 @@ fn schedule_swarm_impl(
             available_slots = available_slots.min((global_limit - global_active).max(0));
         }
     }
+    // 039 local resource ledger: CPU/RAM/GPU quotas are reserved by the active
+    // leases this pass grants and checked against each task's demand before
+    // dispatch. 0 quotas are unlimited, so hosts without configuration keep
+    // the previous behavior exactly.
+    let mut local_dimensions = local_resource_dimensions(tx)?;
 
     let collected: Vec<(
         String,
@@ -2933,10 +3276,13 @@ fn schedule_swarm_impl(
         String,
         f64,
         f64,
+        i64,
+        i64,
+        i64,
     )> = {
         let mut stmt = tx
             .prepare(
-                "SELECT id,title,description,risk,max_attempts,attempt,priority,status,budget_cny,spent_cny FROM tasks \
+                "SELECT id,title,description,risk,max_attempts,attempt,priority,status,budget_cny,spent_cny,cpu,memory_mb,gpu FROM tasks \
                      WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
                      AND NOT EXISTS (SELECT 1 FROM task_writers w \
                        WHERE w.task_id=tasks.id AND w.ended_at_ms IS NULL) \
@@ -2956,6 +3302,9 @@ fn schedule_swarm_impl(
                     r.get(7)?,
                     r.get(8)?,
                     r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             })
             .map_err(internal)?
@@ -2976,6 +3325,9 @@ fn schedule_swarm_impl(
         current_status,
         task_budget,
         task_spent,
+        task_cpu,
+        task_memory_mb,
+        task_gpu,
     ) in task_rows
     {
         if !task_ready(tx, &task_id)? {
@@ -3041,7 +3393,72 @@ fn schedule_swarm_impl(
             }
             continue;
         }
-        let (required_caps, required_dirs, required_tools): (Vec<String>, Vec<String>, Vec<String>) = {
+        // Local CPU/RAM/GPU quota admission (039): queue instead of overcommitting
+        // the machine when the task's demand does not fit the remaining quota.
+        let local_demand = [
+            ("local_cpu_quota", task_cpu),
+            ("local_memory_mb_quota", task_memory_mb),
+            ("local_gpu_quota", task_gpu),
+        ];
+        let blocking: Vec<&str> = local_demand
+            .iter()
+            .filter(|(key, demand)| {
+                local_dimensions
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, dim)| !dim.fits(*demand))
+                    .unwrap_or(false)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        if !blocking.is_empty() {
+            tx.execute(
+                "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            if current_status != "ready" {
+                let quota_json = json!({
+                    "localCpuQuota": local_dimensions[0].1.quota,
+                    "localCpuReserved": local_dimensions[0].1.reserved,
+                    "localMemoryMbQuota": local_dimensions[1].1.quota,
+                    "localMemoryMbReserved": local_dimensions[1].1.reserved,
+                    "localGpuQuota": local_dimensions[2].1.quota,
+                    "localGpuReserved": local_dimensions[2].1.reserved,
+                    "taskCpu": task_cpu,
+                    "taskMemoryMb": task_memory_mb,
+                    "taskGpu": task_gpu,
+                });
+                events.push(NewEvent::new(
+                    "task.dispatch_waiting",
+                    json!({
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "reason": "local resource quota exhausted",
+                        "blockedResources": blocking,
+                        "quotas": quota_json,
+                        "policy": "task queues until active leases release enough of the limiting resource; no quota is exceeded",
+                    }),
+                ));
+                events.push(NewEvent::new(
+                    "resource.pressure",
+                    json!({
+                        "scope": "task",
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "reason": "task_demand_exceeds_remaining_quota",
+                        "blockedResources": blocking,
+                        "policy": "queued; existing leases finish and release their reservation automatically",
+                    }),
+                ));
+            }
+            continue;
+        }
+        let (required_caps, required_dirs, required_tools): (
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        ) = {
             let raw: (String, String, String) = tx
                 .query_row(
                     "SELECT required_capabilities_json,required_dirs_json,required_tools_json FROM tasks WHERE id=?1",
@@ -3064,11 +3481,20 @@ fn schedule_swarm_impl(
             })
         }
         // Eligible: idle member with required capabilities/directory-tool grants and remaining budget.
-        let members_collected: Vec<(String, String, String, f64, f64, Option<String>, String, String)> = {
+        let members_collected: Vec<(
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            Option<String>,
+            String,
+            String,
+        )> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT id,capabilities_json,role,budget_cny,spent_cny,model,allowed_dirs_json,allowed_tools_json FROM swarm_members \
-                     WHERE swarm_id=?1 AND status='idle' ORDER BY created_at_ms ASC, id ASC",
+                     WHERE swarm_id=?1 AND status='idle' AND node_id IS NULL ORDER BY created_at_ms ASC, id ASC",
                 )
                 .map_err(internal)?;
             let rows = stmt
@@ -3090,35 +3516,31 @@ fn schedule_swarm_impl(
             rows
         };
         let members = members_collected;
-        let chosen =
-            members
-                .into_iter()
-                .find(|(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
-                    if role == "user" {
-                        return false;
-                    }
-                    if *member_budget > 0.0 && member_spent >= member_budget {
-                        return false;
-                    }
-                    let caps: Vec<String> = serde_json::from_str(caps_json).unwrap_or_default();
-                    if !required_caps
-                        .iter()
-                        .all(|needed| caps.iter().any(|c| c == needed))
-                    {
-                        return false;
-                    }
-                    let dirs: Vec<String> = serde_json::from_str(dirs_json).unwrap_or_default();
-                    if !required_dirs
-                        .iter()
-                        .all(|dir| dir_allowed(&dirs, dir))
-                    {
-                        return false;
-                    }
-                    let tools: Vec<String> = serde_json::from_str(tools_json).unwrap_or_default();
-                    required_tools
-                        .iter()
-                        .all(|tool| tools.iter().any(|t| t == tool || t == "*"))
-                });
+        let chosen = members.into_iter().find(
+            |(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
+                if role == "user" {
+                    return false;
+                }
+                if *member_budget > 0.0 && member_spent >= member_budget {
+                    return false;
+                }
+                let caps: Vec<String> = serde_json::from_str(caps_json).unwrap_or_default();
+                if !required_caps
+                    .iter()
+                    .all(|needed| caps.iter().any(|c| c == needed))
+                {
+                    return false;
+                }
+                let dirs: Vec<String> = serde_json::from_str(dirs_json).unwrap_or_default();
+                if !required_dirs.iter().all(|dir| dir_allowed(&dirs, dir)) {
+                    return false;
+                }
+                let tools: Vec<String> = serde_json::from_str(tools_json).unwrap_or_default();
+                required_tools
+                    .iter()
+                    .all(|tool| tools.iter().any(|t| t == tool || t == "*"))
+            },
+        );
         let Some((member_id, _caps, _role, _mb, _ms, member_model, _dirs, _tools)) = chosen else {
             tx.execute(
                 "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
@@ -3249,6 +3671,17 @@ fn schedule_swarm_impl(
         )
         .map_err(tx_err)?;
         available_slots -= 1;
+        // Reserve this task's demand against the local quotas so the next
+        // iteration of the loop sees the reduced headroom (dynamic counting on
+        // active leases; released automatically when the lease ends).
+        for (_, dim) in local_dimensions.iter_mut() {
+            let demand = match dim.meta_key {
+                "local_cpu_quota" => task_cpu,
+                "local_memory_mb_quota" => task_memory_mb,
+                _ => task_gpu,
+            };
+            dim.reserved += demand;
+        }
         events.push(NewEvent::new(
             "task.assigned",
             json!({
@@ -3383,10 +3816,7 @@ pub(crate) fn cancel_upgrade_pauses(
 /// Startup epoch bump: revokes active leases granted by a previous Runtime
 /// generation, resets affected active tasks for re-dispatch (or paused state in
 /// paused swarms), and records diagnostics. Returns number of invalidated leases.
-pub fn begin_runtime_lease_epoch(
-    store: &mut Store,
-    now_ms: i64,
-) -> Result<usize, StoreError> {
+pub fn begin_runtime_lease_epoch(store: &mut Store, now_ms: i64) -> Result<usize, StoreError> {
     store.write_tx(Actor::runtime(), now_ms, |tx| {
         let old_epoch = runtime_lease_epoch(tx);
         let new_epoch = old_epoch + 1;
@@ -3546,7 +3976,9 @@ fn validate_lease(
         return Err(conflict("stale lease fencing token"));
     }
     if row.runtime_epoch != runtime_lease_epoch(tx) {
-        return Err(conflict("stale runtime epoch lease; re-acquire a new lease"));
+        return Err(conflict(
+            "stale runtime epoch lease; re-acquire a new lease",
+        ));
     }
     if now_ms > row.expires_at_ms {
         tx.execute(
@@ -3814,10 +4246,7 @@ fn writer_begin(
             .and_then(Value::as_i64)
             .ok_or_else(|| invalid("fencingToken must be an integer"))?;
         let lease = validate_lease(tx, lease_id, token, now_ms)?;
-        if lease.swarm_id != swarm_id
-            || lease.task_id != task_id
-            || lease.member_id != member_id
-        {
+        if lease.swarm_id != swarm_id || lease.task_id != task_id || lease.member_id != member_id {
             return Err(conflict("lease does not match writer assignment"));
         }
         if !matches!(task_status.as_str(), "assigned" | "in_progress" | "blocked") {
@@ -3919,7 +4348,10 @@ fn writer_end(
         return Err(not_found("writer not found"));
     };
     if writer.ended_at_ms.is_some() {
-        return Ok((json!({ "writerId": writer.writer_id, "ended": true }), Vec::new()));
+        return Ok((
+            json!({ "writerId": writer.writer_id, "ended": true }),
+            Vec::new(),
+        ));
     }
     tx.execute(
         "UPDATE task_writers SET ended_at_ms=?1 WHERE writer_id=?2 AND ended_at_ms IS NULL",
@@ -3937,9 +4369,7 @@ fn writer_end(
     let mut events = Vec::new();
     let mut acknowledged = false;
     if writer.kind == "task" {
-        if let (Some(lease_id), Some(token)) =
-            (writer.lease_id.as_deref(), writer.fencing_token)
-        {
+        if let (Some(lease_id), Some(token)) = (writer.lease_id.as_deref(), writer.fencing_token) {
             let lease_row: Option<(String, String, String, String, i64, i64, String)> = tx
                 .query_row(
                     "SELECT l.status,l.task_id,l.member_id,l.swarm_id,l.attempt,l.fencing_token,t.status \
@@ -4034,7 +4464,10 @@ fn writer_end(
     if swarm_state_name.as_deref() == Some("running") {
         schedule_swarm(tx, &writer.swarm_id, now_ms, &mut events)?;
     }
-    Ok((json!({ "writerId": writer.writer_id, "ended": true }), events))
+    Ok((
+        json!({ "writerId": writer.writer_id, "ended": true }),
+        events,
+    ))
 }
 
 fn renew_lease(
@@ -4064,7 +4497,9 @@ fn renew_lease(
         )
         .map_err(internal)?;
     if budget > 0.0 && spent >= budget - 1e-9 {
-        return Err(conflict("swarm budget exhausted; lease will not be renewed"));
+        return Err(conflict(
+            "swarm budget exhausted; lease will not be renewed",
+        ));
     }
     let required_json: Option<String> = tx
         .query_row(
@@ -4647,8 +5082,7 @@ fn review_task(
     let Some((reviewer_role, reviewer_caps_json)) = reviewer_info else {
         return Err(not_found("reviewer member not found in swarm"));
     };
-    let reviewer_caps: Vec<String> =
-        serde_json::from_str(&reviewer_caps_json).unwrap_or_default();
+    let reviewer_caps: Vec<String> = serde_json::from_str(&reviewer_caps_json).unwrap_or_default();
     let fenced_review_writer: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM task_writers WHERE task_id=?1 AND member_id=?2 \
@@ -4673,7 +5107,9 @@ fn review_task(
         && !reviewer_caps.iter().any(|cap| cap == "review")
         && fenced_review_writer == 0
     {
-        return Err(conflict("implementer cannot independently review their own work"));
+        return Err(conflict(
+            "implementer cannot independently review their own work",
+        ));
     }
     tx.execute(
         "UPDATE task_attempts SET evidence_json=?1 WHERE task_id=?2 AND attempt=?3",
@@ -5090,11 +5526,9 @@ fn pause_swarm(
         let mut cascaded = Vec::new();
         for id in &ids {
             let current_state: String = tx
-                .query_row(
-                    "SELECT state FROM swarms WHERE id=?1",
-                    params![id],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT state FROM swarms WHERE id=?1", params![id], |r| {
+                    r.get(0)
+                })
                 .map_err(internal)?;
             if !matches!(
                 current_state.as_str(),
@@ -5260,8 +5694,7 @@ fn resume_swarm(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(internal)?;
-            if (row.0 == "pause_requested"
-                || (row.0 == "paused" && row.1.is_some()))
+            if (row.0 == "pause_requested" || (row.0 == "paused" && row.1.is_some()))
                 && delegation_block_reason(tx, &child_id, now_ms)?.is_none()
             {
                 resumed.push(child_id);
@@ -5856,6 +6289,192 @@ fn set_global_concurrency(
     ))
 }
 
+/// `resource.setQuota` — adjust the local CPU/RAM/GPU quota ceilings (039).
+/// Each key is optional; omitted keys keep their current value. Lowering a
+/// quota below what active leases already reserve records `resource.pressure`
+/// but never kills running leases: the reservation of each lease is dynamic
+/// (SUM over active leases), so capacity frees as leases end and queued work
+/// is re-evaluated immediately.
+fn set_local_quota(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let fields = [
+        ("cpuCores", "local_cpu_quota"),
+        ("memoryMb", "local_memory_mb_quota"),
+        ("gpuCount", "local_gpu_quota"),
+    ];
+    let mut requested_values: Vec<(&str, i64)> = Vec::new();
+    for (field, key) in fields {
+        if let Some(value) = object.get(field) {
+            let n = value
+                .as_i64()
+                .filter(|n| *n >= 0)
+                .ok_or_else(|| invalid(format!("{field} must be a non-negative integer")))?;
+            requested_values.push((key, n));
+        }
+    }
+    if requested_values.is_empty() {
+        return Err(invalid(
+            "at least one of cpuCores, memoryMb, gpuCount is required",
+        ));
+    }
+    let mut events = Vec::new();
+    let mut applied: Vec<(&'static str, i64)> = Vec::new();
+    for (key, requested) in requested_values {
+        let before = meta_i64(tx, key)?;
+        if requested == before {
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, requested.to_string()],
+        )
+        .map_err(tx_err)?;
+        let dim = ResourceDimension {
+            meta_key: key,
+            quota: requested,
+            reserved: local_reserved(tx, key)?,
+        };
+        let pressure = dim.quota > 0 && dim.reserved > dim.quota;
+        let label = match key {
+            "local_cpu_quota" => "cpuCores",
+            "local_memory_mb_quota" => "memoryMb",
+            _ => "gpuCount",
+        };
+        events.push(NewEvent::new(
+            "resource.quota_changed",
+            json!({
+                "scope": "runtime",
+                "resource": label,
+                "before": before,
+                label: requested,
+                "reserved": dim.reserved,
+                "pressure": pressure,
+                "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+                "reason": opt_str(object, "reason").unwrap_or(""),
+                "atMs": now_ms,
+            }),
+        ));
+        if pressure {
+            events.push(NewEvent::new(
+                "resource.pressure",
+                json!({
+                    "scope": "runtime",
+                    "resource": label,
+                    "reason": "active_leases_exceed_new_quota",
+                    "quota": requested,
+                    "reserved": dim.reserved,
+                    "policy": "existing leases are not killed; their demand keeps the quota overcommitted until leases end and no new dispatches start on the limiting resource",
+                }),
+            ));
+        }
+        applied.push((key, requested));
+    }
+    // Re-evaluate queued work under the new quotas so raising (or relaxing to
+    // 0/unlimited) takes effect without waiting for another unrelated event.
+    let swarms_with_work: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.id FROM swarms s \
+                 WHERE s.state IN ('running','created') \
+                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.swarm_id=s.id AND t.status IN ('pending','ready','rework')) \
+                 ORDER BY (SELECT COUNT(*) FROM task_leases l WHERE l.swarm_id=s.id AND l.status='active') ASC, \
+                          s.spent_cny ASC, s.created_at_ms ASC, s.id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    let any_limited = applied.iter().any(|(_, value)| *value > 0);
+    for swarm_id in swarms_with_work {
+        if any_limited {
+            schedule_swarm_fair(tx, &swarm_id, now_ms, &mut events)?;
+        } else {
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        }
+    }
+    let mut result = json!({});
+    let map = result.as_object_mut().unwrap();
+    for (key, requested) in applied {
+        let label = match key {
+            "local_cpu_quota" => "cpuCores",
+            "local_memory_mb_quota" => "memoryMb",
+            _ => "gpuCount",
+        };
+        map.insert(label.to_string(), json!(requested));
+    }
+    Ok((result, events))
+}
+
+/// Sum of one local resource dimension reserved by active leases, via the
+/// joined task's demand (dynamic count; never a denormalized counter).
+fn local_reserved(tx: &Transaction<'_>, key: &str) -> Result<i64, RpcError> {
+    let column = match key {
+        "local_cpu_quota" => "cpu",
+        "local_memory_mb_quota" => "memory_mb",
+        _ => "gpu",
+    };
+    let sql = format!(
+        "SELECT COALESCE(SUM(t.{column}),0) FROM task_leases l JOIN tasks t ON t.id=l.task_id \
+         WHERE l.status='active' AND NOT EXISTS \
+         (SELECT 1 FROM remote_reservations r WHERE r.lease_id=l.lease_id)"
+    );
+    tx.query_row(sql.as_str(), [], |r| r.get::<_, i64>(0))
+        .map_err(internal)
+}
+
+/// `resource.quotas` — the live local CPU/RAM/GPU quota ledger (039).
+fn resource_quotas(conn: &Connection) -> Result<Value, RpcError> {
+    let dimensions = local_resource_dimensions(conn)?;
+    let active_leases: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let queued_tasks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending','ready','rework')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut limited = false;
+    let mut resources = Vec::new();
+    for (_, dim) in &dimensions {
+        let label = match dim.meta_key {
+            "local_cpu_quota" => "cpuCores",
+            "local_memory_mb_quota" => "memoryMb",
+            _ => "gpuCount",
+        };
+        if dim.quota > 0 && dim.reserved >= dim.quota {
+            limited = true;
+        }
+        resources.push(json!({
+            "resource": label,
+            "quota": dim.quota,
+            "reserved": dim.reserved,
+            "available": if dim.quota <= 0 { Value::Null } else { json!(dim.available()) },
+            "exhausted": dim.quota > 0 && dim.reserved >= dim.quota,
+        }));
+    }
+    Ok(json!({
+        "resources": resources,
+        "activeLeases": active_leases,
+        "queuedTasks": queued_tasks,
+        "quotaLimited": limited,
+    }))
+}
+
 fn set_swarm_concurrency(
     tx: &Transaction<'_>,
     params: &Value,
@@ -6298,12 +6917,13 @@ fn set_goal(
         revalidated.push(task_id.clone());
     }
     let added_tasks = if object.get("tasks").is_some() {
-        let (planned, plan_events) = plan_and_insert_tasks(
+        let (planned, plan_events, _) = plan_and_insert_tasks(
             tx,
             swarm_id,
             goal,
             &new_acceptance,
             object.get("tasks"),
+            PlanMode::Software,
             now_ms,
         )?;
         events.extend(plan_events);
@@ -6311,10 +6931,8 @@ fn set_goal(
     } else {
         Vec::new()
     };
-    let required_permissions = string_list(
-        object.get("requiredPermissions"),
-        "requiredPermissions",
-    )?;
+    let required_permissions =
+        string_list(object.get("requiredPermissions"), "requiredPermissions")?;
     let mut paused_for_permissions = false;
     if !required_permissions.is_empty() {
         let revocations: i64 = tx
@@ -6463,6 +7081,10 @@ fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError
         .optional()
         .map_err(internal)?
         .unwrap_or(0);
+    let local = local_resource_dimensions(conn)?;
+    let local_quota_limited = local
+        .iter()
+        .any(|(_, dim)| dim.quota > 0 && dim.reserved >= dim.quota);
     let active_leases: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM task_leases WHERE status='active'",
@@ -6501,6 +7123,12 @@ fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError
         "activeLeases": active_leases,
         "queuedTasks": queued_tasks,
         "globalCapacityReached": global_limit > 0 && active_leases >= global_limit,
+        "localResources": json!({
+            "cpuCores": { "quota": local[0].1.quota, "reserved": local[0].1.reserved, "available": if local[0].1.quota <= 0 { Value::Null } else { json!(local[0].1.available()) } },
+            "memoryMb": { "quota": local[1].1.quota, "reserved": local[1].1.reserved, "available": if local[1].1.quota <= 0 { Value::Null } else { json!(local[1].1.available()) } },
+            "gpuCount": { "quota": local[2].1.quota, "reserved": local[2].1.reserved, "available": if local[2].1.quota <= 0 { Value::Null } else { json!(local[2].1.available()) } },
+            "quotaLimited": local_quota_limited,
+        }),
         "swarms": swarms,
     }))
 }
@@ -6711,10 +7339,7 @@ fn restore_archive_cmd(
         create["projectRoot"] = json!(project);
     }
     let (created, mut events) = create_swarm(tx, root, &create, now_ms)?;
-    let new_swarm_id = created["swarmId"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let new_swarm_id = created["swarmId"].as_str().unwrap_or_default().to_string();
     let mut restored_members = Vec::new();
     for member in archive["members"].as_array().cloned().unwrap_or_default() {
         let params = json!({
@@ -6900,6 +7525,8 @@ fn apply_team_cmd(
             .cloned()
             .unwrap_or_else(|| json!([]));
         let model = role.get("model").and_then(Value::as_str);
+        let requested_caps = string_list(Some(&capabilities), "capabilities")?;
+        validate_child_grants(tx, swarm_id, &requested_caps, &[], &[])?;
         let member_id = format!("m-{}", uuid_v4());
         // Reused teams never carry directory/tool grants or budgets from the old Swarm.
         tx.execute(
@@ -7164,9 +7791,7 @@ fn latest_swarm_deliverables(
         )
         .map_err(internal)?;
     let rows = stmt
-        .query_map(params![swarm_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
+        .query_map(params![swarm_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .map_err(internal)?;
     let mut out = Vec::new();
     for row in rows {
@@ -7278,7 +7903,10 @@ fn validate_acceptance_artifact_binding(
 ) -> Result<(), RpcError> {
     let deliverable_id_ref = evidence_ref(evidence, &["deliverableId", "deliverable_id"]);
     let digest_ref = evidence_ref(evidence, &["digest", "artifactDigest", "artifact_digest"]);
-    let ref_uri_ref = evidence_ref(evidence, &["refUri", "ref_uri", "commit", "commitSha", "gitRef"]);
+    let ref_uri_ref = evidence_ref(
+        evidence,
+        &["refUri", "ref_uri", "commit", "commitSha", "gitRef"],
+    );
     let integration_ref = evidence_ref(evidence, &["integrationBranch", "integration_branch"]);
     let has_deliverable_ref =
         deliverable_id_ref.is_some() || digest_ref.is_some() || ref_uri_ref.is_some();
@@ -7292,25 +7920,26 @@ fn validate_acceptance_artifact_binding(
     }
     let linked_task = criterion.get("taskId").and_then(Value::as_str);
     if let Some(wanted_id) = deliverable_id_ref {
-        let row: Option<(String, String, Option<String>, Option<String>)> =
-            if let Some(task_id) = linked_task {
-                tx.query_row(
-                    "SELECT id,task_id,digest,ref_uri FROM deliverables \
+        let row: Option<(String, String, Option<String>, Option<String>)> = if let Some(task_id) =
+            linked_task
+        {
+            tx.query_row(
+                "SELECT id,task_id,digest,ref_uri FROM deliverables \
                      WHERE id=?1 AND task_id=?2 AND swarm_id=?3",
-                    params![wanted_id, task_id, swarm_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(internal)?
-            } else {
-                tx.query_row(
-                    "SELECT id,task_id,digest,ref_uri FROM deliverables WHERE id=?1 AND swarm_id=?2",
-                    params![wanted_id, swarm_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(internal)?
-            };
+                params![wanted_id, task_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(internal)?
+        } else {
+            tx.query_row(
+                "SELECT id,task_id,digest,ref_uri FROM deliverables WHERE id=?1 AND swarm_id=?2",
+                params![wanted_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(internal)?
+        };
         let Some((id, task_id, digest, ref_uri)) = row else {
             return Err(conflict(
                 "evidence references an unknown or out-of-scope deliverable",
@@ -7319,11 +7948,9 @@ fn validate_acceptance_artifact_binding(
         let latest = latest_task_deliverable(tx, &task_id)?;
         match latest {
             Some((latest_id, _, _)) if latest_id == id => {}
-            _ => {
-                return Err(conflict(
-                    "evidence references a stale deliverable; evaluate against the current artifact",
-                ))
-            }
+            _ => return Err(conflict(
+                "evidence references a stale deliverable; evaluate against the current artifact",
+            )),
         }
         if let Some(digest_ref) = digest_ref {
             if digest.as_deref() != Some(digest_ref) {
@@ -7341,7 +7968,9 @@ fn validate_acceptance_artifact_binding(
         }
     } else if digest_ref.is_some() || ref_uri_ref.is_some() {
         let candidates = if let Some(task_id) = linked_task {
-            latest_task_deliverable(tx, task_id)?.into_iter().collect::<Vec<_>>()
+            latest_task_deliverable(tx, task_id)?
+                .into_iter()
+                .collect::<Vec<_>>()
         } else {
             latest_swarm_deliverables(tx, swarm_id)?
         };
@@ -7351,7 +7980,9 @@ fn validate_acceptance_artifact_binding(
             ));
         }
         let matched = candidates.iter().any(|(_, digest, ref_uri)| {
-            digest_ref.map(|d| digest.as_deref() == Some(d)).unwrap_or(true)
+            digest_ref
+                .map(|d| digest.as_deref() == Some(d))
+                .unwrap_or(true)
                 && ref_uri_ref
                     .map(|r| ref_uri_matches(ref_uri.as_deref(), r))
                     .unwrap_or(true)
@@ -7363,13 +7994,7 @@ fn validate_acceptance_artifact_binding(
         }
     }
     if let Some(branch) = integration_ref {
-        validate_integration_branch_binding(
-            tx,
-            swarm_id,
-            integration_branch,
-            linked_task,
-            branch,
-        )?;
+        validate_integration_branch_binding(tx, swarm_id, integration_branch, linked_task, branch)?;
     }
     Ok(())
 }
@@ -7560,7 +8185,6 @@ fn evaluate_acceptance(
         events,
     ))
 }
-
 
 pub(crate) fn check_swarm_completion(
     tx: &Transaction<'_>,
@@ -8182,11 +8806,15 @@ fn create_proposal(
     } else {
         opt_i64(object, "priority", 0)?
     };
+    // Workspace feature unification can enable serde_json/preserve_order.
+    // Object insertion order, including nested fields, is not proposal identity.
+    let mut canonical = payload.clone();
+    canonical.sort_all_objects();
     let digest_input = format!(
         "{kind}|{}|{}|{}",
         task_id.as_deref().unwrap_or(""),
         related.join(","),
-        serde_json::to_string(&payload).unwrap_or_default()
+        canonical
     );
     let digest = crate::objects::sha256_hex(digest_input.as_bytes());
     let idempotency = opt_str(object, "idempotencyKey");
@@ -8318,9 +8946,7 @@ fn create_proposal(
             "taskId": task_id,
             "relatedTaskIds": related,
         });
-        if let (Some(target), Some(extra)) =
-            (routed_payload.as_object_mut(), meta.as_object())
-        {
+        if let (Some(target), Some(extra)) = (routed_payload.as_object_mut(), meta.as_object()) {
             for (key, value) in extra {
                 target.entry(key.clone()).or_insert_with(|| value.clone());
             }
@@ -8468,12 +9094,13 @@ fn decide_proposal(
                         .map_err(internal)?;
                     let acceptance: Vec<Value> =
                         serde_json::from_str(&acceptance_json).unwrap_or_default();
-                    let (planned, plan_events) = plan_and_insert_tasks(
+                    let (planned, plan_events, _) = plan_and_insert_tasks(
                         tx,
                         &swarm_id,
                         &goal,
                         &acceptance,
                         Some(&tasks),
+                        PlanMode::Software,
                         now_ms,
                     )?;
                     result = json!({ "tasks": planned });
@@ -8673,6 +9300,179 @@ fn validate_member_in_swarm(
     Ok(())
 }
 
+fn member_in_swarm(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    member_id: &str,
+) -> Result<bool, RpcError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(exists > 0)
+}
+
+fn parse_party_ref(raw: &str) -> Result<(String, String), RpcError> {
+    let (swarm_id, member_id) = raw
+        .split_once('/')
+        .ok_or_else(|| invalid("partyRef must be \"<swarmId>/<memberId>\""))?;
+    if swarm_id.is_empty() || member_id.is_empty() {
+        return Err(invalid("partyRef must be \"<swarmId>/<memberId>\""));
+    }
+    Ok((swarm_id.to_string(), member_id.to_string()))
+}
+
+/// True if `candidate` is `anchor` or one of its descendants in the swarm lineage.
+fn swarm_within_subtree(
+    tx: &Transaction<'_>,
+    anchor: &str,
+    candidate: &str,
+) -> Result<bool, RpcError> {
+    if anchor == candidate {
+        return Ok(true);
+    }
+    let found: i64 = tx
+        .query_row(
+            "WITH RECURSIVE chain(id) AS ( \
+               SELECT parent_swarm_id FROM swarms WHERE id=?2 AND parent_swarm_id IS NOT NULL \
+               UNION ALL \
+               SELECT s.parent_swarm_id FROM swarms s JOIN chain c ON s.id=c.id \
+               WHERE s.parent_swarm_id IS NOT NULL) \
+             SELECT COUNT(*) FROM chain WHERE id=?1",
+            params![anchor, candidate],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(found > 0)
+}
+
+/// True if `member_id` belongs to `anchor` or any swarm in its subtree.
+fn member_within_subtree(
+    tx: &Transaction<'_>,
+    anchor: &str,
+    member_id: &str,
+) -> Result<bool, RpcError> {
+    let found: i64 = tx
+        .query_row(
+            "WITH RECURSIVE tree(id) AS ( \
+               SELECT ?1 \
+               UNION ALL \
+               SELECT s.id FROM swarms s JOIN tree t ON s.parent_swarm_id=t.id) \
+             SELECT COUNT(*) FROM swarm_members m JOIN tree ON m.swarm_id=tree.id WHERE m.id=?2",
+            params![anchor, member_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(found > 0)
+}
+
+fn validate_member_in_subtree(
+    tx: &Transaction<'_>,
+    anchor: &str,
+    member_id: &str,
+) -> Result<(), RpcError> {
+    if !member_within_subtree(tx, anchor, member_id)? {
+        return Err(not_found(
+            "member not found within the dispute anchor subtree",
+        ));
+    }
+    Ok(())
+}
+
+/// The common-ancestor anchor swarm a dispute is scoped to. Disputes opened for delegated
+/// children record `anchorSwarmId`; older records without it anchor at the dispute's own swarm.
+fn dispute_anchor(doc: &Value, swarm_id: &str) -> String {
+    doc["anchorSwarmId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(swarm_id)
+        .to_string()
+}
+
+/// All disputing party member ids, combining same-swarm `parties` and delegated `partyRefs`.
+fn dispute_party_member_ids(doc: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(parties) = doc["parties"].as_array() {
+        for item in parties {
+            if let Some(id) = item.as_str() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    if let Some(refs) = doc["partyRefs"].as_array() {
+        for item in refs {
+            if let Some(id) = item["memberId"].as_str() {
+                out.push(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Member ids that have implemented any of the disputed tasks (assignee, lease holder, attempt).
+fn dispute_task_implementers(
+    tx: &Transaction<'_>,
+    task_ids: &[String],
+) -> Result<Vec<String>, RpcError> {
+    let mut out = Vec::new();
+    for task_id in task_ids {
+        if let Some(assignee) = tx
+            .query_row(
+                "SELECT assignee_member_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(internal)?
+        {
+            if let Some(id) = assignee {
+                out.push(id);
+            }
+        }
+        let mut stmt = tx
+            .prepare("SELECT DISTINCT member_id FROM task_leases WHERE task_id=?1")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        out.extend(rows);
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT member_id FROM task_attempts WHERE task_id=?1 AND member_id IS NOT NULL",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        out.extend(rows);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// Returns the coordinator member ids of the anchor swarm. Empty means the anchor has no coordinator.
+fn anchor_coordinator_ids(tx: &Transaction<'_>, anchor: &str) -> Result<Vec<String>, RpcError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT id FROM swarm_members WHERE swarm_id=?1 AND role='coordinator' ORDER BY created_at_ms ASC",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![anchor], |r| r.get::<_, String>(0))
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    Ok(rows)
+}
+
 fn list_disputes(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
@@ -8713,6 +9513,10 @@ fn list_disputes(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
 fn get_dispute(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let dispute_id = req_str(object, "disputeId")?;
+    let view = opt_str(object, "view").unwrap_or("full");
+    if !matches!(view, "full" | "reviewer") {
+        return Err(invalid("view must be 'full' or 'reviewer'"));
+    }
     let raw: Option<String> = conn
         .query_row(
             "SELECT payload_json FROM messages WHERE id=?1 AND correlation_id LIKE 'dispute:%'",
@@ -8725,7 +9529,147 @@ fn get_dispute(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         return Err(not_found("dispute not found"));
     };
     let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
-    Ok(json!({ "dispute": doc }))
+    if view == "reviewer" {
+        Ok(json!({
+            "view": "reviewer",
+            "dispute": redact_dispute_for_reviewer(&doc),
+        }))
+    } else {
+        Ok(json!({ "dispute": doc }))
+    }
+}
+
+/// Builds the L4 reviewer view of a dispute: reproducible evidence survives, but party identities,
+/// team references, negotiation dialogue and privately-flagged evidence are redacted (spec030:
+/// independent reviewers see redacted evidence, not the authors' private conversation).
+fn redact_dispute_for_reviewer(doc: &Value) -> Value {
+    let empty = Vec::new();
+    let parties = doc["parties"].as_array().unwrap_or(&empty);
+    let mut labels: Vec<(String, String)> = Vec::new();
+    for (index, party) in parties.iter().enumerate() {
+        if let Some(id) = party.as_str() {
+            labels.push((id.to_string(), format!("party-{}", index + 1)));
+        }
+    }
+    let base_label = labels.len();
+    let mut external_labels = Vec::new();
+    for (index, item) in doc["partyRefs"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .enumerate()
+    {
+        let member = item["memberId"].as_str().unwrap_or("");
+        let label = item["label"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("party-{}", base_label + index + 1));
+        if !member.is_empty() {
+            labels.push((member.to_string(), label.clone()));
+        }
+        external_labels.push(label);
+    }
+    let label_of = |member: &str| -> Option<String> {
+        labels
+            .iter()
+            .find(|(id, _)| id == member)
+            .map(|(_, l)| l.clone())
+    };
+    let mut external_author = labels.len();
+    let claims: Vec<Value> = doc["claims"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|claim| {
+            let mut out = claim.clone();
+            if let Some(author) = out["authorMemberId"].as_str() {
+                let mapped = match label_of(author) {
+                    Some(label) => label,
+                    None => {
+                        external_author += 1;
+                        format!("external-author-{}", external_author)
+                    }
+                };
+                out["authorMemberId"] = json!(mapped);
+            }
+            if let Some(evidence) = out["evidence"].as_array_mut() {
+                for item in evidence.iter_mut() {
+                    if item
+                        .get("private")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        *item = json!({ "redacted": true, "reason": "private" });
+                    } else if let Some(obj) = item.as_object_mut() {
+                        for key in ["memberId", "authorMemberId", "collectedBy"] {
+                            if obj.get(key).is_some() {
+                                obj.insert(key.to_string(), Value::Null);
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    let decisions: Vec<Value> = doc["decisions"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|decision| {
+            let mut out = decision.clone();
+            if let Some(by) = out["decidedBy"].as_str() {
+                out["decidedBy"] = json!(label_of(by).unwrap_or_else(|| "redacted".to_string()));
+            }
+            out["independentReviewerMemberId"] = Value::Null;
+            out
+        })
+        .collect();
+    let blocked: Vec<Value> = doc["blockedTasks"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .map(|item| {
+            let mut out = item.clone();
+            out["swarmId"] = Value::Null;
+            out
+        })
+        .collect();
+    let rounds = doc["negotiations"].as_array().map(|a| a.len()).unwrap_or(0);
+    let mut party_labels: Vec<String> = parties
+        .iter()
+        .filter_map(|p| p.as_str())
+        .map(|p| label_of(p).unwrap_or_else(|| "party".to_string()))
+        .collect();
+    // Delegated parties appear under the same opaque label sequence, so a reviewer can correlate
+    // claims with parties without learning who or which team they are.
+    party_labels.extend(external_labels.iter().cloned());
+    json!({
+        "recordType": doc["recordType"],
+        "disputeId": doc["disputeId"],
+        "swarmId": Value::Null,
+        "anchorSwarmId": Value::Null,
+        "title": doc["title"],
+        "category": doc["category"],
+        "status": doc["status"],
+        "tier": doc["tier"],
+        "view": "reviewer",
+        "parties": party_labels,
+        "partyRefs": external_labels,
+        "taskIds": doc["taskIds"],
+        "blockedTasks": blocked,
+        "claims": claims,
+        "negotiations": [],
+        "negotiationsRedacted": true,
+        "negotiationRounds": rounds,
+        "maxNegotiationRounds": doc["maxNegotiationRounds"],
+        "decisions": decisions,
+        "evidenceVersion": doc["evidenceVersion"],
+        "requiresUser": doc["requiresUser"],
+        "restoredTasks": doc["restoredTasks"],
+        "createdAtMs": doc["createdAtMs"],
+        "updatedAtMs": doc["updatedAtMs"],
+    })
 }
 
 fn load_dispute(tx: &Transaction<'_>, dispute_id: &str) -> Result<(String, Value), RpcError> {
@@ -8769,16 +9713,16 @@ fn block_tasks_for_dispute(
 ) -> Result<Vec<Value>, RpcError> {
     let mut blocked = Vec::new();
     for task_id in task_ids {
-        let row: Option<(String, Option<String>)> = tx
+        let row: Option<(String, Option<String>, String)> = tx
             .query_row(
-                "SELECT status,lease_id FROM tasks WHERE id=?1 AND swarm_id=?2",
-                params![task_id, swarm_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT status,lease_id,swarm_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(internal)?;
-        let Some((status, _lease)) = row else {
-            return Err(not_found(format!("task {task_id} not found in swarm")));
+        let Some((status, _lease, task_swarm)) = row else {
+            return Err(not_found(format!("task {task_id} not found")));
         };
         if matches!(status.as_str(), "completed" | "cancelled" | "blocked") {
             continue;
@@ -8826,6 +9770,7 @@ fn block_tasks_for_dispute(
             "task.blocked",
             json!({
                 "swarmId": swarm_id,
+                "taskSwarmId": task_swarm,
                 "taskId": task_id,
                 "disputeId": dispute_id,
                 "reason": "dispute_open",
@@ -8835,6 +9780,7 @@ fn block_tasks_for_dispute(
         ));
         blocked.push(json!({
             "taskId": task_id,
+            "swarmId": task_swarm,
             "previousStatus": status,
             "revokedLeases": leases.len(),
         }));
@@ -8842,6 +9788,9 @@ fn block_tasks_for_dispute(
     Ok(blocked)
 }
 
+/// Restores tasks blocked for a dispute and returns the restored task ids plus the distinct
+/// swarm ids that were scheduled. The swarm stored in each blocked record is used so a
+/// multi-team dispute restores the task in its own swarm, not in the anchor swarm.
 fn restore_tasks_for_dispute(
     tx: &Transaction<'_>,
     swarm_id: &str,
@@ -8849,17 +9798,19 @@ fn restore_tasks_for_dispute(
     blocked: &[Value],
     now_ms: i64,
     events: &mut Vec<NewEvent>,
-) -> Result<Vec<String>, RpcError> {
-    let mut restored = Vec::new();
+) -> Result<(Vec<String>, Vec<String>), RpcError> {
+    let mut restored: Vec<String> = Vec::new();
+    let mut scheduled: Vec<String> = Vec::new();
     for item in blocked {
         let Some(task_id) = item["taskId"].as_str() else {
             continue;
         };
         let previous = item["previousStatus"].as_str().unwrap_or("rework");
+        let task_swarm = item["swarmId"].as_str().unwrap_or(swarm_id);
         let current: Option<String> = tx
             .query_row(
                 "SELECT status FROM tasks WHERE id=?1 AND swarm_id=?2",
-                params![task_id, swarm_id],
+                params![task_id, task_swarm],
                 |r| r.get(0),
             )
             .optional()
@@ -8874,21 +9825,25 @@ fn restore_tasks_for_dispute(
         };
         tx.execute(
             "UPDATE tasks SET status=?1, updated_at_ms=?2 WHERE id=?3 AND swarm_id=?4",
-            params![next_status, now_ms, task_id, swarm_id],
+            params![next_status, now_ms, task_id, task_swarm],
         )
         .map_err(tx_err)?;
         events.push(NewEvent::new(
             "task.unblocked",
             json!({
                 "swarmId": swarm_id,
+                "taskSwarmId": task_swarm,
                 "taskId": task_id,
                 "disputeId": dispute_id,
                 "status": next_status,
             }),
         ));
         restored.push(task_id.to_string());
+        if !scheduled.iter().any(|s| s == task_swarm) {
+            scheduled.push(task_swarm.to_string());
+        }
     }
-    Ok(restored)
+    Ok((restored, scheduled))
 }
 
 fn open_dispute(
@@ -8908,17 +9863,61 @@ fn open_dispute(
     for member in &parties {
         validate_member_in_swarm(tx, swarm_id, member)?;
     }
-    let task_ids = string_list(object.get("taskIds"), "taskIds")?;
-    for task_id in &task_ids {
+    // Multi-team disputes: partyRefs identify members of delegated child swarms under the same
+    // anchor. Membership is validated in the referenced swarm, and every referenced swarm must
+    // be within the anchor subtree.
+    let party_refs_raw = string_list(object.get("partyRefs"), "partyRefs")?;
+    let mut party_refs: Vec<Value> = Vec::new();
+    let mut seen_parties: std::collections::HashSet<String> = parties.iter().cloned().collect();
+    for (index, raw) in party_refs_raw.iter().enumerate() {
+        let (ref_swarm, ref_member) = parse_party_ref(raw)?;
         let exists: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
-                params![task_id, swarm_id],
+                "SELECT COUNT(*) FROM swarms WHERE id=?1",
+                params![ref_swarm],
                 |r| r.get(0),
             )
             .map_err(internal)?;
         if exists == 0 {
-            return Err(not_found(format!("task {task_id} not found in swarm")));
+            return Err(not_found(format!("partyRef swarm {ref_swarm} not found")));
+        }
+        if !swarm_within_subtree(tx, swarm_id, &ref_swarm)? {
+            return Err(conflict(format!(
+                "partyRef swarm {ref_swarm} is outside the anchor subtree of {swarm_id}"
+            )));
+        }
+        if !member_in_swarm(tx, &ref_swarm, &ref_member)? {
+            return Err(not_found(format!(
+                "partyRef member {ref_member} not found in swarm {ref_swarm}"
+            )));
+        }
+        if !seen_parties.insert(ref_member.clone()) {
+            return Err(invalid(format!("duplicate party member {ref_member}")));
+        }
+        party_refs.push(json!({
+            "ref": raw,
+            "swarmId": ref_swarm,
+            "memberId": ref_member,
+            "label": format!("party-{}", parties.len() + index + 1),
+        }));
+    }
+    let task_ids = string_list(object.get("taskIds"), "taskIds")?;
+    for task_id in &task_ids {
+        let row: Option<String> = tx
+            .query_row(
+                "SELECT swarm_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some(task_swarm) = row else {
+            return Err(not_found(format!("task {task_id} not found")));
+        };
+        if !swarm_within_subtree(tx, swarm_id, &task_swarm)? {
+            return Err(conflict(format!(
+                "task {task_id} is outside the anchor subtree of {swarm_id}"
+            )));
         }
     }
     let claims_raw = object
@@ -8950,7 +9949,7 @@ fn open_dispute(
         }
         let author = claim_obj.get("authorMemberId").and_then(Value::as_str);
         if let Some(author) = author {
-            validate_member_in_swarm(tx, swarm_id, author)?;
+            validate_member_in_subtree(tx, swarm_id, author)?;
         }
         let evidence = match claim_obj.get("evidence") {
             None | Some(Value::Null) => Vec::new(),
@@ -8988,11 +9987,13 @@ fn open_dispute(
         "recordType": "dispute",
         "disputeId": dispute_id,
         "swarmId": swarm_id,
+        "anchorSwarmId": swarm_id,
         "title": title,
         "category": category,
         "status": "open",
         "tier": "L1",
         "parties": parties,
+        "partyRefs": party_refs,
         "taskIds": task_ids,
         "blockedTasks": blocked,
         "claims": claims,
@@ -9024,9 +10025,11 @@ fn open_dispute(
             json!({
                 "disputeId": dispute_id,
                 "swarmId": swarm_id,
+                "anchorSwarmId": swarm_id,
                 "title": title,
                 "category": category,
                 "parties": doc["parties"],
+                "partyRefCount": party_refs.len(),
                 "taskIds": doc["taskIds"],
                 "blockedTaskIds": doc["blockedTasks"].as_array().map(|rows| {
                     rows.iter().filter_map(|b| b["taskId"].as_str()).collect::<Vec<_>>()
@@ -9042,6 +10045,8 @@ fn open_dispute(
             "tier": "L1",
             "category": category,
             "requiresUser": doc["requiresUser"],
+            "anchorSwarmId": swarm_id,
+            "partyRefs": party_refs,
             "blockedTasks": doc["blockedTasks"],
             "evidenceVersion": 1,
         }),
@@ -9057,8 +10062,9 @@ fn add_dispute_evidence(
     let object = obj(params)?;
     let dispute_id = req_str(object, "disputeId")?;
     let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
+    let anchor = dispute_anchor(&doc, &swarm_id);
     if let Some(author) = opt_str(object, "authorMemberId") {
-        validate_member_in_swarm(tx, &swarm_id, author)?;
+        validate_member_in_subtree(tx, &anchor, author)?;
     }
     let evidence_items: Vec<Value> = match object.get("evidence") {
         Some(Value::Array(items)) => {
@@ -9158,7 +10164,17 @@ fn negotiate_dispute(
     let dispute_id = req_str(object, "disputeId")?;
     let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
     let actor = req_str(object, "actorMemberId")?;
-    validate_member_in_swarm(tx, &swarm_id, actor)?;
+    // L2 is direct negotiation between the related parties only. Unaffiliated members — including
+    // other members of a party's swarm and the anchor coordinator — cannot speak for a party.
+    if !dispute_party_member_ids(&doc)
+        .iter()
+        .any(|party| party == actor)
+    {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "only disputing parties can negotiate this dispute",
+        ));
+    }
     let position = req_str(object, "position")?;
     let status = doc["status"].as_str().unwrap_or("open");
     if matches!(status, "resolved") {
@@ -9219,6 +10235,31 @@ fn decide_dispute(
     if !matches!(tier, "L1" | "L2" | "L3" | "L4" | "L5") {
         return Err(invalid("tier must be L1..L5"));
     }
+    // Arbitration settles the disagreement; it never widens authority. Any parameter that would
+    // grant capabilities, directories, tools or raise a policy is rejected outright.
+    for key in [
+        "allowedCapabilities",
+        "grantCapabilities",
+        "allowedDirs",
+        "grantDirs",
+        "allowedTools",
+        "grantTools",
+        "grantPermissions",
+        "policyElevation",
+        "elevatePolicy",
+        "elevatePermissions",
+    ] {
+        if object
+            .get(key)
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+        {
+            return Err(invalid(format!(
+                "arbitration cannot elevate policy: {key:?} is not a dispute.decide parameter"
+            )));
+        }
+    }
+    let anchor = dispute_anchor(&doc, &swarm_id);
     let status = doc["status"].as_str().unwrap_or("open");
     if status == "resolved" {
         return Err(conflict(
@@ -9260,6 +10301,13 @@ fn decide_dispute(
         .collect();
     match tier {
         "L1" => {
+            // Two claims each backed by reproducible objective evidence are conflicting findings.
+            // Conflicting evidence is escalated (and marked), never resolved by picking a side at L1.
+            if objective_claims.len() > 1 {
+                return Err(conflict(
+                    "contradictory reproducible objective claims; escalate beyond L1",
+                ));
+            }
             let Some(chosen) = chosen_claim_id else {
                 return Err(conflict(
                     "L1 decision must cite the evidence-backed chosenClaimId",
@@ -9296,6 +10344,14 @@ fn decide_dispute(
                     "L3 coordinator decision requires an attempted negotiation round",
                 ));
             }
+            // L3 belongs to the common ancestor's Coordinator, not to a party, a child team's own
+            // coordinator, or an unnamed caller.
+            let coordinators = anchor_coordinator_ids(tx, &anchor)?;
+            if !coordinators.iter().any(|id| id == decided_by) {
+                return Err(conflict(format!(
+                    "L3 decision must be issued by the coordinator of the anchor swarm {anchor}"
+                )));
+            }
             if !objective_claims.is_empty() {
                 let chosen = chosen_claim_id.ok_or_else(|| {
                     conflict("objective evidence exists; cite the evidence-backed chosenClaimId")
@@ -9312,10 +10368,31 @@ fn decide_dispute(
         }
         "L4" => {
             let reviewer = opt_str(object, "independentReviewerMemberId").unwrap_or(decided_by);
-            validate_member_in_swarm(tx, &swarm_id, reviewer)?;
-            let parties = doc["parties"].as_array().cloned().unwrap_or_default();
-            if parties.iter().any(|p| p.as_str() == Some(reviewer)) {
+            // The reviewer may come from any team inside the anchor subtree, but must be outside
+            // the dispute entirely: not a party (in any team), not the author of the chosen claim,
+            // and not someone who implemented one of the disputed tasks.
+            validate_member_in_subtree(tx, &anchor, reviewer)?;
+            if dispute_party_member_ids(&doc)
+                .iter()
+                .any(|party| party == reviewer)
+            {
                 return Err(conflict("independent reviewer cannot be a disputing party"));
+            }
+            let dispute_tasks: Vec<String> = doc["taskIds"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|task| task.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if dispute_task_implementers(tx, &dispute_tasks)?
+                .iter()
+                .any(|member| member == reviewer)
+            {
+                return Err(conflict(
+                    "independent reviewer cannot have implemented a disputed task",
+                ));
             }
             if let Some(chosen) = chosen_claim_id {
                 let claim = claims
@@ -9366,15 +10443,15 @@ fn decide_dispute(
         .push(decision_record.clone());
     let blocked = doc["blockedTasks"].as_array().cloned().unwrap_or_default();
     let mut events = Vec::new();
-    let restored =
+    let (restored, restored_swarms) =
         restore_tasks_for_dispute(tx, &swarm_id, dispute_id, &blocked, now_ms, &mut events)?;
     doc["status"] = json!("resolved");
     doc["tier"] = json!(tier);
     doc["updatedAtMs"] = json!(now_ms);
     doc["restoredTasks"] = json!(restored);
     save_dispute(tx, dispute_id, &doc, "processed")?;
-    if !restored.is_empty() {
-        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    for task_swarm in &restored_swarms {
+        schedule_swarm(tx, task_swarm, now_ms, &mut events)?;
     }
     events.insert(
         0,
@@ -9427,9 +10504,17 @@ pub(crate) fn validate_broker_lease(
     now_ms: i64,
 ) -> Result<(), RpcError> {
     let object = obj(params)?;
-    let state: String = tx.query_row("SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0)).map_err(internal)?;
+    let state: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
     if !matches!(state.as_str(), "running" | "created") || has_non_running_ancestor(tx, swarm_id)? {
-        return Err(conflict("broker request blocked because swarm or ancestor is not running"));
+        return Err(conflict(
+            "broker request blocked because swarm or ancestor is not running",
+        ));
     }
     if let Some(lease_id) = opt_str(object, "leaseId") {
         let fencing_token = object
@@ -9549,19 +10634,34 @@ pub(crate) fn begin_action(
             if matches!(action_kind, "broker.http" | "model.request")
                 || matches!(existing_kind.as_str(), "broker.http" | "model.request")
             {
-                let matches: bool = tx.query_row(
-                    "SELECT action_kind=?2 AND actor=?3 AND swarm_id IS ?4 AND task_id IS ?5 \
+                let matches: bool = tx
+                    .query_row(
+                        "SELECT action_kind=?2 AND actor=?3 AND swarm_id IS ?4 AND task_id IS ?5 \
                      AND risk=?6 AND target_service IS ?7 AND params_digest IS ?8 \
                      FROM action_ledger WHERE id=?1",
-                    params![existing_id, action_kind, actor, swarm_id, opt_str(object, "taskId"),
-                            risk, opt_str(object, "targetService"), opt_str(object, "paramsDigest")],
-                    |r| r.get(0),
-                ).map_err(internal)?;
+                        params![
+                            existing_id,
+                            action_kind,
+                            actor,
+                            swarm_id,
+                            opt_str(object, "taskId"),
+                            risk,
+                            opt_str(object, "targetService"),
+                            opt_str(object, "paramsDigest")
+                        ],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
                 if !matches {
-                    return Err(conflict("idempotency key belongs to another request or scope"));
+                    return Err(conflict(
+                        "idempotency key belongs to another request or scope",
+                    ));
                 }
-                if state == "intended" && (policy_match(action_kind, &policy.forbidden_kinds).is_some()
-                    || (approval_id.is_none() && policy_match(action_kind, &policy.require_approval_kinds).is_some())) {
+                if state == "intended"
+                    && (policy_match(action_kind, &policy.forbidden_kinds).is_some()
+                        || (approval_id.is_none()
+                            && policy_match(action_kind, &policy.require_approval_kinds).is_some()))
+                {
                     return Err(conflict("current policy no longer authorizes this intent"));
                 }
             }
@@ -10307,10 +11407,14 @@ fn record_cost(
         )
         .map_err(internal)?;
     if state != "running" && state != "created" {
-        return Err(conflict(format!("cost cannot be recorded while swarm is {state}")));
+        return Err(conflict(format!(
+            "cost cannot be recorded while swarm is {state}"
+        )));
     }
     if has_non_running_ancestor(tx, swarm_id)? {
-        return Err(conflict("cost cannot be recorded while a parent swarm is not running"));
+        return Err(conflict(
+            "cost cannot be recorded while a parent swarm is not running",
+        ));
     }
     if let Some(reason) = delegation_block_reason(tx, swarm_id, now_ms)? {
         return Err(conflict(format!("cost cannot be recorded: {reason}")));
@@ -10803,9 +11907,7 @@ fn decide_delegation(
                         )
                         .map_err(internal)?;
                     let rows = stmt
-                        .query_map(params![id], |r| {
-                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                        })
+                        .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                         .map_err(internal)?
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(internal)?;
@@ -11588,7 +12690,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         conn,
         "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
          acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
-         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive,cpu,memory_mb,gpu FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
         &[&swarm_id],
         |r| {
             Ok(json!({
@@ -11615,6 +12717,9 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "requiredDirs": parse_json(&r.get::<_, String>(20)?),
                 "requiredTools": parse_json(&r.get::<_, String>(21)?),
                 "interactive": r.get::<_, i64>(22)? != 0,
+                "cpu": r.get::<_, i64>(23)?,
+                "memoryMb": r.get::<_, i64>(24)?,
+                "gpu": r.get::<_, i64>(25)?,
             }))
         },
     )?;
@@ -11628,7 +12733,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,swarm_id,title,description,status,risk,priority,assignee_member_id,attempt,\
              max_attempts,acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,\
-             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive FROM tasks WHERE id=?1",
+             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive,cpu,memory_mb,gpu FROM tasks WHERE id=?1",
             params![task_id],
             |r| {
                 Ok(json!({
@@ -11656,6 +12761,9 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "requiredDirs": parse_json(&r.get::<_, String>(21)?),
                     "requiredTools": parse_json(&r.get::<_, String>(22)?),
                     "interactive": r.get::<_, i64>(23)? != 0,
+                    "cpu": r.get::<_, i64>(24)?,
+                    "memoryMb": r.get::<_, i64>(25)?,
+                    "gpu": r.get::<_, i64>(26)?,
                 }))
             },
         )
@@ -12002,14 +13110,18 @@ fn list_workers(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "swarmId": swarm_id, "workers": rows }))
 }
 
-fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+fn worker_assignment(
+    conn: &Connection,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
     let member_id = req_str(object, "memberId")?;
     let row = conn
         .query_row(
             "SELECT l.lease_id,l.fencing_token,l.expires_at_ms,t.id,t.title,t.description,t.status,\
-             t.risk,t.attempt,t.branch,t.worktree_path,s.project_root \
+             t.risk,t.attempt,t.branch,t.worktree_path,CASE WHEN t.workspace_kind='git' THEN s.project_root END,t.workspace_kind \
              FROM task_leases l JOIN tasks t ON t.id=l.task_id JOIN swarms s ON s.id=t.swarm_id \
              WHERE l.swarm_id=?1 AND l.member_id=?2 AND l.status='active' ORDER BY l.created_at_ms DESC LIMIT 1",
             params![swarm_id, member_id],
@@ -12027,12 +13139,194 @@ fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcErro
                     "branch": r.get::<_, Option<String>>(9)?,
                     "worktreePath": r.get::<_, Option<String>>(10)?,
                     "projectRoot": r.get::<_, Option<String>>(11)?,
+                    "workspaceKind": r.get::<_, String>(12)?,
                 }))
             },
         )
         .optional()
         .map_err(internal)?;
-    Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": row }))
+    let mut assignment = match row {
+        Some(value) => value,
+        None => {
+            return Ok(
+                json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": Value::Null }),
+            )
+        }
+    };
+    // Non-code DAGs hand work forward through published reports. A general-work
+    // task receives the verified report of every general-work dependency it sits
+    // behind so the worker can read it from its own attempt workspace.
+    if assignment["workspaceKind"] == "general" {
+        let task_id = assignment["taskId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let reports = dependency_report_handoffs(conn, root, &task_id)?;
+        assignment["dependencyReports"] = Value::Array(reports);
+    }
+    Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": assignment }))
+}
+
+/// Resolves the verified current-attempt report of each general-work dependency of
+/// `task_id`.
+///
+/// Every identity comes from trusted Runtime tables, never from anything a worker
+/// can write: `task_dependencies` for the edge, `deliverables` plus attempt-bound
+/// `object_refs` (`role = 'report:<attempt>'`) for the published version, `objects`
+/// for the registered size, and the content-addressed file for the bytes (re-hashed
+/// here, so a missing or edited object is reported unverified rather than handed
+/// over). Missing bindings are reported as `verified: false` with a reason instead
+/// of failing the query; the worker driver refuses to spawn against them.
+fn dependency_report_handoffs(
+    conn: &Connection,
+    root: &crate::paths::SwarmRoot,
+    task_id: &str,
+) -> Result<Vec<Value>, RpcError> {
+    const MAX_HANDOFF: i64 = 16;
+    // Mirrors the Runtime's 256 KiB reportText bound (`reports.rs`, and
+    // `task_workspace::MAX_REPORT_BYTES` in the worker binary).
+    const MAX_REPORT_BYTES: i64 = 256 * 1024;
+    if task_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let edges = list_rows(
+        conn,
+        "SELECT dep.id,dep.title,dep.status,dep.attempt FROM task_dependencies d \
+         JOIN tasks dep ON dep.id=d.depends_on_task_id \
+         WHERE d.task_id=?1 AND dep.workspace_kind='general' \
+         ORDER BY d.depends_on_task_id LIMIT ?2",
+        &[&task_id, &(MAX_HANDOFF + 1)],
+        |r| {
+            Ok(json!({
+                "taskId": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "attempt": r.get::<_, i64>(3)?,
+            }))
+        },
+    )?;
+    let store = crate::objects::ObjectStore::new(root);
+    let mut reports = Vec::with_capacity(edges.len());
+    for edge in edges {
+        let dep_id = edge["taskId"].as_str().unwrap_or_default().to_string();
+        if reports.len() as i64 >= MAX_HANDOFF {
+            reports.push(json!({
+                "taskId": dep_id,
+                "title": edge["title"].clone(),
+                "attempt": edge["attempt"].clone(),
+                "deliverableId": Value::Null,
+                "digest": Value::Null,
+                "sizeBytes": Value::Null,
+                "verified": false,
+                "reason": format!("task has more than {MAX_HANDOFF} report dependencies"),
+            }));
+            continue;
+        }
+        let attempt = edge["attempt"].as_i64().unwrap_or(0);
+        let unresolved = |reason: String| {
+            json!({
+                "taskId": dep_id,
+                "title": edge["title"].clone(),
+                "attempt": attempt,
+                "deliverableId": Value::Null,
+                "digest": Value::Null,
+                "sizeBytes": Value::Null,
+                "verified": false,
+                "reason": reason,
+            })
+        };
+        if edge["status"] != "completed" {
+            reports.push(unresolved(format!(
+                "dependency is {}, not completed",
+                edge["status"].as_str().unwrap_or("unknown")
+            )));
+            continue;
+        }
+        let published: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT dl.id,dl.digest,o.size FROM deliverables dl \
+                 JOIN objects o ON o.digest=dl.digest \
+                 WHERE dl.task_id=?1 AND dl.kind='report' AND dl.digest IS NOT NULL \
+                   AND dl.ref_uri=('cas:sha256:'||dl.digest) \
+                   AND EXISTS(SELECT 1 FROM object_refs r WHERE r.owner_kind='deliverable' \
+                     AND r.owner_id=dl.id AND r.digest=dl.digest AND r.role=('report:'||?2)) \
+                 ORDER BY dl.created_at_ms DESC,dl.rowid DESC LIMIT 1",
+                params![dep_id, attempt],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((deliverable_id, digest, registered_size)) = published else {
+            reports.push(unresolved(format!(
+                "no CAS report deliverable is bound to attempt {attempt}"
+            )));
+            continue;
+        };
+        if !(1..=MAX_REPORT_BYTES).contains(&registered_size)
+            || !crate::objects::is_valid_digest(&digest)
+        {
+            reports.push(json!({
+                "taskId": dep_id,
+                "title": edge["title"].clone(),
+                "attempt": attempt,
+                "deliverableId": deliverable_id,
+                "digest": digest,
+                "sizeBytes": registered_size,
+                "verified": false,
+                "reason": "registered report object is empty or above the report size limit",
+            }));
+            continue;
+        }
+        match store.read_verified(&digest) {
+            Ok(bytes) if bytes.len() as i64 == registered_size => {
+                reports.push(json!({
+                    "taskId": dep_id,
+                    "title": edge["title"].clone(),
+                    "attempt": attempt,
+                    "deliverableId": deliverable_id,
+                    "digest": digest,
+                    "sizeBytes": bytes.len(),
+                    "verified": true,
+                    "reason": Value::Null,
+                }));
+            }
+            Ok(bytes) => {
+                reports.push(json!({
+                    "taskId": dep_id,
+                    "title": edge["title"].clone(),
+                    "attempt": attempt,
+                    "deliverableId": deliverable_id,
+                    "digest": digest,
+                    "sizeBytes": registered_size,
+                    "verified": false,
+                    "reason": format!(
+                        "stored object is {} bytes but {} bytes are registered",
+                        bytes.len(),
+                        registered_size
+                    ),
+                }));
+            }
+            Err(error) => {
+                reports.push(json!({
+                    "taskId": dep_id,
+                    "title": edge["title"].clone(),
+                    "attempt": attempt,
+                    "deliverableId": deliverable_id,
+                    "digest": digest,
+                    "sizeBytes": registered_size,
+                    "verified": false,
+                    "reason": format!("content-addressed object failed verification: {error}"),
+                }));
+            }
+        }
+    }
+    Ok(reports)
 }
 
 fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
@@ -12052,9 +13346,10 @@ fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, 
     let row = conn
         .query_row(
             "SELECT t.id,t.title,t.description,t.status,t.risk,t.attempt,t.assignee_member_id,\
-             t.branch,t.worktree_path,s.project_root \
+             t.branch,t.worktree_path,CASE WHEN t.workspace_kind='git' THEN s.project_root END,t.workspace_kind \
              FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
              WHERE t.swarm_id=?1 AND t.status='review' \
+               AND (t.workspace_kind='git' OR EXISTS(SELECT 1 FROM swarm_members m WHERE m.id=?2 AND m.swarm_id=t.swarm_id AND (m.role IN ('reviewer','evaluator') OR EXISTS(SELECT 1 FROM json_each(m.capabilities_json) WHERE value='review')))) \
                AND (t.assignee_member_id IS NULL OR t.assignee_member_id != ?2) \
              ORDER BY t.updated_at_ms ASC, t.id ASC LIMIT 1",
             params![swarm_id, member_id],
@@ -12070,11 +13365,29 @@ fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, 
                     "branch": r.get::<_, Option<String>>(7)?,
                     "worktreePath": r.get::<_, Option<String>>(8)?,
                     "projectRoot": r.get::<_, Option<String>>(9)?,
+                    "workspaceKind": r.get::<_, String>(10)?,
                 }))
             },
         )
         .optional()
         .map_err(internal)?;
+    let mut row = row;
+    if let Some(assignment) = row.as_mut() {
+        let task = assignment["taskId"].as_str().unwrap_or_default();
+        // Only an actual remote reservation for this attempt allows staging a
+        // CAS copy. Missing local artifacts must still fail review.
+        let remote: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_reservations r JOIN task_leases l ON l.lease_id=r.lease_id \
+             JOIN tasks t ON t.id=r.task_id AND t.attempt=l.attempt \
+             WHERE t.id=?1 AND t.workspace_kind='general' AND r.release_reason='finished')",
+            [task], |r| r.get(0),
+        ).map_err(internal)?;
+        if remote {
+            let (_, digest) = crate::reports::current_report(conn, task)?
+                .ok_or_else(|| conflict("remote attempt has no verified report reference"))?;
+            assignment["remoteReportDigest"] = json!(digest);
+        }
+    }
     Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": row }))
 }
 

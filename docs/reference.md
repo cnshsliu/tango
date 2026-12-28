@@ -1453,6 +1453,8 @@ fallback) on macOS/Linux and a named pipe `\\.\pipe\tango-swarm-<hash16>` on Win
 
 ```text
 tango-swarm-runtime serve [--root <dir>]
+tango-swarm-runtime remote-gateway --root <dir> --node <identity>
+tango-swarm-runtime remote-worker --host <alias> --config <path> [--once]
 tango-swarm-runtime connect [--root <dir>]
 tango-swarm-runtime status [--root <dir>] [--json]
 tango-swarm-runtime stop [--root <dir>] [--grace-ms N]
@@ -1544,6 +1546,27 @@ behind receives `stream_closed {reason:"lag"}` with `lastDeliveredSeq` and can r
 cursor with `afterSeq`. Shutdown pushes `stream_closed {reason:"shutdown"}`. While draining only
 mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final responses still work.
 
+### General-work handoff and remote nodes
+
+For general work `worker.assignment` returns `assignment.dependencyReports[]` with the producer
+`taskId`, `attempt`, `deliverableId`, `digest`, `sizeBytes`, `verified` and refusal `reason`.
+A missing or unverifiable prerequisite blocks execution. Workers stage private copies under
+`dependencies/report-<taskId>.md` and must produce `report.md`. The Runtime computes the digest
+from `reportText` and binds the CAS object to the current fenced attempt.
+
+Local operator methods: `node.admit`, `node.admissionRevoke`, `node.admissionList`, `node.list`,
+`node.get`, `node.capacity`, `node.assignments`, `node.drain`, `node.suspend`, `node.resume`,
+`node.revoke`, `node.unregister`, `node.disconnect`. Coordinator adapter methods `node.register`,
+`node.report`, `node.heartbeat`, `node.claim`, `node.renew`, `node.release` require gateway evidence.
+These are not worker methods. Use `remote-gateway` as a restricted OpenSSH forced command,
+never as a public RPC listener. `remote-worker` uses the operator's configured alias and local
+command, reconnecting unless `--once` is set. Its wire methods are `remote.connect` (protocolVersion 1),
+`remote.claim`, `remote.heartbeat`, `remote.finish`, `remote.fail`, `remote.disconnect`.
+The gateway pins identity and session. Claims reserve CNY and capacity and carry verified input
+bytes. Finishing requires `leaseId`, `fencingToken` and `reportText`, not a path or digest.
+See [worker configuration](swarm-remote-worker.md), [transport](swarm-remote-transport.md)
+and [organization design](swarm-organization.md). Organization roles are design only.
+
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
@@ -1603,11 +1626,11 @@ rework task with the reason; `cancel` cancels the child subtree and releases the
 deadlines are swept by maintenance into `delegation.expired` plus safe pause. `delegation.list`
 and `delegation.lineage` expose lineage/ceilings/decisions/descendants.
 
-Built-in Phase 1 team templates: `software-delivery` (version 1) supplies an
+Built-in team templates: `software-delivery` (version 1) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
 topology, max concurrency 3, max attempts 3, suggested budget ¥50 and the default plan → verify
 DAG; `research-analysis` (version 1) covers non-code market/competitor research goals with
-`researcher`/`analyst` roles (`research`/`analysis`/`review` capabilities) and no Git DAG. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
+`researcher`/`analyst`/`reviewer` roles (`research`/`analysis`/`review` capabilities), a no-Git DAG, isolated per-attempt runtime workspace, and report bytes published to the CAS by the Runtime. `documentation`, `localization`, `product-planning`, and `operations` (version 1) select scenario-specific descriptions with the same non-code DAG and role capability bounds. Their reports require a current, verified runtime-published artifact; review checks the same CAS digest and a distinct reviewer. These non-Git templates require no compiler, code-test suite, or Git checkout. The five-layer [evidence memory](swarm-memory.md) uses local operator `memory.*` RPCs: capture a hypothesis with `memory.capture`, supply CAS evidence via `memory.verify`, then `memory.confirm`, `memory.promote` or `memory.reject`. Runtime maintenance sweeps expired and revalidation-due entries. [Team learning](swarm-team-learning.md) restricts profile optimization to sufficient evidence and comparable task shapes. A delegated child applying a team must stay within its parent’s capability ceiling. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
 `<projectRoot>/.tango/swarm-templates/*.json` (`source: "project"`; only when `projectRoot` is
 supplied to `template.*` / creation). Same `id+version` is overridden by project over user over
 builtin, `template.get` defaults to the highest version (or an exact `version`), and automatic
@@ -1642,9 +1665,9 @@ can add newly planned tasks, and revokes/pauses all work with `swarm.paused` whe
 estimate exceeds the remaining hard budget. Impact lists are validated up front and rejected
 atomically on unknown/duplicate/completed-task conflicts. `swarm.goalHistory {swarmId}` reconstructs
 the version chain (goal, acceptance, operator, reason, timestamp, prior acceptance states) from the
-append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
+append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software|research]` submits the
 same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
-software plan from the shell.
+software or non-Git research plan from the shell. In research mode the generated DAG is `research → analyze → review → verify`. A worker must write a nonblank UTF-8 `report.md` of at most 256 KiB. `deliverable.add` accepts the bytes as `reportText` with the active `leaseId` and `fencingToken`, not a filesystem path. The runtime derives `digest` and `refUri` (`cas:sha256:<digest>`). For approval, `task.review` evidence must include that digest as `digest` or `report.digest`. A digest-shaped claim alone does not pass the general-work completion gate.
 
 **Unified creation entry.** `swarm.define {goal, templateId?, templateVersion?, autonomy?,
 budgetCny?, acceptance?, tasks?, mode?, projectRoot?, baseRef?, allowedDirs?, allowedTools?}` is a
@@ -1749,6 +1772,10 @@ Allowed calls run the same validation/gates as direct RPCs and emit `agent.calle
 action or validation failure) is rolled back and durably recorded as `agent.denied` with
 swarm/member/action/code/message (never the token). Managed worker invocations mint a short-lived
 session for the process (`TANGO_MEMBER_TOKEN`/`TANGO_MEMBER_SESSION_ID`) and revoke it afterwards.
+
+**Resource admission.** `resource.setQuota {cpuCores?,memoryMb?,gpuCount?,changedBy?,reason?}` sets persistent local reservation ceilings (0 disables a dimension). `resource.quotas` shows reserved and available units. `task.create` accepts `cpu` (default 1), `memoryMb` and `gpu` (default 0). These are scheduler reservations, not OS usage limits. Remote reservations use the node ledger instead.
+
+`modelProxy` also accepts `maxConcurrent` (4), `rateWindowMs` (0 disables), `rateBurst` (1), `maxRetries` (2), `retryBaseDelayMs` (50), and `retryMaxDelayMs` (5000). All Swarms share one upstream guard; each attempt including retries consumes admission. HTTP 429/503 retries stay on the configured target.
 
 **Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
 updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately
@@ -1912,8 +1939,11 @@ targets), while `proposal.accept` commits only through validated runtime operati
 / plan / takeover / release) so budgets, capabilities, quality gates and approvals cannot be
 bypassed; proposals themselves never mutate the task graph. Decisions support
 accept/reject/merge/mute/escalate/defer, preserve evidence/reasons, and `proposal.list` filters by
-status/proposer/task. Multi-team disputes use tiered arbitration:
-`dispute.open {swarmId,title,category,claims,parties?,taskIds?,maxNegotiationRounds?,
+status/proposer/task. [Multi-team disputes](swarm-arbitration.md) use tiered arbitration.
+Anchor the dispute at a common ancestor and name delegated parties with `partyRefs` entries
+of the form `swarmId/memberId`. Use `dispute.get` with `view: "reviewer"` for a redacted view.
+Contradictory reproducible claims require escalation beyond L1. L4 excludes task implementers.
+`dispute.open {swarmId,title,category,claims,parties?,partyRefs?,taskIds?,maxNegotiationRounds?,
 blockTasks?}` records claims/evidence and blocks only the associated task ids (revoking their leases
 and marking them `blocked`; unrelated/dependent-ineligible work keeps running);
 `dispute.negotiate` runs bounded L2 rounds; `dispute.addEvidence` appends evidence and reopens a
@@ -1969,7 +1999,7 @@ tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [
 tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
 tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
 tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
-tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
+tango-swarm-runtime swarm plan <swarmId> [--file <path|-> | --mode software|research] [--root <dir>]
 tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
 tango-swarm-runtime swarm set-goal <swarmId> --goal <text> [--reason <text>] [--by <name>] [--root <dir>]
 tango-swarm-runtime swarm goal-history <swarmId> [--json] [--root <dir>]
@@ -2039,7 +2069,7 @@ Linux (`bwrap --unshare-net`) and Windows AppContainer through loopback connecti
 available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
-`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_TASK_TITLE`, `TANGO_TASK_DESCRIPTION`,
+`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_TASK_ATTEMPT` (implementation worker, 1-based), `TANGO_TASK_TITLE`, `TANGO_TASK_DESCRIPTION`,
 `TANGO_TASK_RISK`, `TANGO_PROJECT_ROOT`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and
 `TANGO_WORKTREE` set, automatically snapshots/commits any dirty worktree changes (`git add -A`
 plus a worker commit when needed), records a command deliverable with `refUri: git:<sha>` and

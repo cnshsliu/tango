@@ -449,10 +449,14 @@ mod tests {
     fn run_child(child_model: Option<&str>, response: &str) -> ChildRun {
         use std::process::{Command, Stdio};
         use std::time::Duration;
+        // Success and error cases both use the default model and may run in
+        // parallel. Never remove another child's current directory or HOME.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "tango-swarm-stdio-cli-{}-{}",
             std::process::id(),
-            child_model.unwrap_or("ok").replace('/', "_")
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

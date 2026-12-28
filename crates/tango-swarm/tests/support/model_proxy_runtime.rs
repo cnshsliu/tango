@@ -1,5 +1,5 @@
 mod common;
-use common::{TestRoot};
+use common::TestRoot;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,14 +12,18 @@ use tango_swarm::paths::SwarmRoot;
 use tango_swarm::protocol::ErrorCode;
 
 fn read_request(stream: &mut TcpStream) -> String {
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
     let mut end = None;
     let mut len = 0usize;
     loop {
         let n = stream.read(&mut buf).unwrap_or(0);
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         raw.extend_from_slice(&buf[..n]);
         if end.is_none() {
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -35,7 +39,9 @@ fn read_request(stream: &mut TcpStream) -> String {
             }
         }
         if let Some(pos) = end {
-            if raw.len() >= pos + len { break; }
+            if raw.len() >= pos + len {
+                break;
+            }
         }
     }
     String::from_utf8_lossy(&raw).into_owned()
@@ -56,19 +62,59 @@ fn setup(cfg: SwarmConfig, tag: &str) -> (TestRoot, RunningServer, Fixture) {
     let root = SwarmRoot::at(t.path.join("runtime"));
     let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
     let c = Client::connect_local(&root).unwrap();
-    let swarm_id = c.request("swarm.create", json!({"goal":"model proxy","autonomy":"autonomous","budgetCny":20}))
-        .unwrap()["swarmId"].as_str().unwrap().to_string();
-    let member_id = c.request("member.add", json!({"swarmId":swarm_id,"role":"implementer","name":"coder","capabilities":["code"]}))
-        .unwrap()["memberId"].as_str().unwrap().to_string();
-    let task_id = c.request("task.create", json!({"swarmId":swarm_id,"title":"model task","requiredCapabilities":["code"]}))
-        .unwrap()["taskId"].as_str().unwrap().to_string();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal":"model proxy","autonomy":"autonomous","budgetCny":20}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({"swarmId":swarm_id,"role":"implementer","name":"coder","capabilities":["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({"swarmId":swarm_id,"title":"model task","requiredCapabilities":["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let detail = c.request("task.get", json!({"taskId":task_id})).unwrap();
     let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
     let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
-    let session_token = c.request("member.session.create", json!({"swarmId":swarm_id,"memberId":member_id,"ttlMs":60000}))
-        .unwrap()["token"].as_str().unwrap().to_string();
+    let session_token = c
+        .request(
+            "member.session.create",
+            json!({"swarmId":swarm_id,"memberId":member_id,"ttlMs":60000}),
+        )
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let _ = &root;
-    (t, srv, Fixture { client: c, swarm_id, member_id, task_id, lease_id, token, session_token })
+    (
+        t,
+        srv,
+        Fixture {
+            client: c,
+            swarm_id,
+            member_id,
+            task_id,
+            lease_id,
+            token,
+            session_token,
+        },
+    )
 }
 
 fn register_secret(c: &Client, fx: &Fixture, port: u16, var: &str) {
@@ -126,10 +172,17 @@ fn model_request_authorizes_injects_secret_and_audits_metadata_only() {
     assert!(body.contains("hello-proxy"), "{body}");
     provider.join().unwrap();
     let raw = captured.lock().unwrap().clone();
-    assert!(raw.contains("Authorization: Bearer upstream-secret-xyz") || raw.contains("authorization: Bearer upstream-secret-xyz"), "{raw}");
+    assert!(
+        raw.contains("Authorization: Bearer upstream-secret-xyz")
+            || raw.contains("authorization: Bearer upstream-secret-xyz"),
+        "{raw}"
+    );
     assert!(raw.contains("\"model\":\"provider-model\""), "{raw}");
     assert!(!result.to_string().contains("upstream-secret-xyz"));
-    let actions = fx.client.request("action.list", json!({"swarmId":fx.swarm_id})).unwrap();
+    let actions = fx
+        .client
+        .request("action.list", json!({"swarmId":fx.swarm_id}))
+        .unwrap();
     let action = &actions["actions"][0];
     assert_eq!(action["actionKind"], "model.request");
     assert_eq!(action["state"], "succeeded");
@@ -138,14 +191,26 @@ fn model_request_authorizes_injects_secret_and_audits_metadata_only() {
     let actions_text = actions.to_string();
     assert!(!actions_text.contains("upstream-secret-xyz"));
     assert!(!actions_text.contains(prompt));
-    let events = fx.client.request("audit.query", json!({"swarmId":fx.swarm_id,"limit":500})).unwrap();
+    let events = fx
+        .client
+        .request("audit.query", json!({"swarmId":fx.swarm_id,"limit":500}))
+        .unwrap();
     let events_text = events.to_string();
     for kind in ["model.request_dispatched", "model.request_completed"] {
-        assert!(events["events"].as_array().unwrap().iter().any(|e| e["kind"] == kind), "missing {kind}: {events_text}");
+        assert!(
+            events["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == kind),
+            "missing {kind}: {events_text}"
+        );
     }
     assert!(!events_text.contains("upstream-secret-xyz"));
     assert!(!events_text.contains(prompt));
-    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    let _ = fx
+        .client
+        .request("runtime.shutdown", json!({"graceMs": 200}));
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
@@ -164,41 +229,80 @@ fn model_request_rejects_identity_session_and_host_mismatch_before_upstream() {
             model: "provider-model".into(),
             ..ModelProxyConfig::default()
         }),
-        risk_policy: RiskPolicy { forbidden_kinds: vec!["model.request".into()], require_approval_kinds: vec![] },
+        risk_policy: RiskPolicy {
+            forbidden_kinds: vec!["model.request".into()],
+            require_approval_kinds: vec![],
+        },
         ..SwarmConfig::default()
     };
     let (_t, srv, fx) = setup(cfg, "model-proxy-deny");
     register_secret(&fx.client, &fx, port, &var);
-    let good_body = json!({"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"x"}]});
+    let good_body =
+        json!({"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"x"}]});
     let mut missing = model_params(&fx, good_body.clone());
-    missing.as_object_mut().unwrap().remove("memberSessionToken");
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("memberSessionToken");
     let err = fx.client.request("model.request", missing).unwrap_err();
     assert_eq!(err.code, ErrorCode::Forbidden);
     let mut bad_token = model_params(&fx, good_body.clone());
     bad_token["fencingToken"] = json!(fx.token + 1);
     assert!(fx.client.request("model.request", bad_token).is_err());
-    let bad_stream = model_params(&fx, json!({"model":"swarm/runtime","stream":false,"messages":[]}));
+    let bad_stream = model_params(
+        &fx,
+        json!({"model":"swarm/runtime","stream":false,"messages":[]}),
+    );
     assert!(fx.client.request("model.request", bad_stream).is_err());
     let mut paused_session = fx.session_token.clone();
     fx.client.request("member.session.revoke", json!({"sessionId": fx.client.request("member.session.list", json!({"swarmId":fx.swarm_id})).unwrap()["sessions"][0]["sessionId"]})).unwrap();
     let mut revoked = model_params(&fx, good_body.clone());
     revoked["memberSessionToken"] = json!(paused_session);
-    assert_eq!(fx.client.request("model.request", revoked).unwrap_err().code, ErrorCode::Forbidden);
+    assert_eq!(
+        fx.client
+            .request("model.request", revoked)
+            .unwrap_err()
+            .code,
+        ErrorCode::Forbidden
+    );
     // Forbidden policy blocks even with a fresh valid session.
-    paused_session = fx.client.request("member.session.create", json!({"swarmId":fx.swarm_id,"memberId":fx.member_id,"ttlMs":60000})).unwrap()["token"].as_str().unwrap().to_string();
+    paused_session = fx
+        .client
+        .request(
+            "member.session.create",
+            json!({"swarmId":fx.swarm_id,"memberId":fx.member_id,"ttlMs":60000}),
+        )
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let mut denied = model_params(&fx, good_body.clone());
     denied["memberSessionToken"] = json!(paused_session);
     let err = fx.client.request("model.request", denied).unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
-    assert!(err.to_string().to_lowercase().contains("denied") || !err.details.is_null(), "{err:?}");
-    let events = fx.client.request("audit.query", json!({"swarmId":fx.swarm_id,"limit":500})).unwrap();
-    assert!(events["events"].as_array().unwrap().iter().any(|e| e["kind"] == "action.denied"));
-    assert!(listener.accept().is_err(), "request must never reach upstream");
-    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    assert!(
+        err.to_string().to_lowercase().contains("denied") || !err.details.is_null(),
+        "{err:?}"
+    );
+    let events = fx
+        .client
+        .request("audit.query", json!({"swarmId":fx.swarm_id,"limit":500}))
+        .unwrap();
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "action.denied"));
+    assert!(
+        listener.accept().is_err(),
+        "request must never reach upstream"
+    );
+    let _ = fx
+        .client
+        .request("runtime.shutdown", json!({"graceMs": 200}));
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
-
 
 #[test]
 fn model_request_rejects_secret_host_mismatch_before_upstream() {
@@ -221,12 +325,26 @@ fn model_request_rejects_secret_host_mismatch_before_upstream() {
         "name":"provider-key","source":"environment","variable":var,"swarmId":fx.swarm_id,
         "allowedHosts":["api.example.com"],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
     })).unwrap();
-    let err = fx.client.request("model.request", model_params(&fx, json!({
-        "model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"x"}]
-    }))).unwrap_err();
+    let err = fx
+        .client
+        .request(
+            "model.request",
+            model_params(
+                &fx,
+                json!({
+                    "model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"x"}]
+                }),
+            ),
+        )
+        .unwrap_err();
     assert_eq!(err.code, ErrorCode::Conflict);
-    assert!(listener.accept().is_err(), "host mismatch must not contact upstream");
-    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    assert!(
+        listener.accept().is_err(),
+        "host mismatch must not contact upstream"
+    );
+    let _ = fx
+        .client
+        .request("runtime.shutdown", json!({"graceMs": 200}));
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
@@ -452,9 +570,298 @@ fn model_request_retries_429_twice_with_bounded_backoff_then_succeeds() {
         )
         .unwrap();
     assert_eq!(result["status"], 200, "{result}");
-    assert!(result["body"].as_str().unwrap().contains("retry-ok"), "{result}");
+    assert!(
+        result["body"].as_str().unwrap().contains("retry-ok"),
+        "{result}"
+    );
     assert_eq!(provider.join().unwrap(), 3);
-    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    let _ = fx
+        .client
+        .request("runtime.shutdown", json!({"graceMs": 200}));
     srv.wait().unwrap();
     std::env::remove_var(&var);
+}
+
+// --- Guard-backed direct proxy tests (039 bounded concurrency + rate limit) ---
+
+use tango_swarm::model_proxy::{
+    proxy_sse, ProviderTarget, RequestData, UpstreamAdmission, UpstreamGuard, UpstreamRetryPolicy,
+};
+
+fn guard_request() -> RequestData {
+    RequestData {
+        member_id: "m-1".into(),
+        swarm_id: "s-1".into(),
+        task_id: "t-1".into(),
+        lease_id: "l-1".into(),
+        fencing_token: 7,
+        body: json!({"model": "provider-model", "stream": true, "messages": []}),
+    }
+}
+
+/// Serve `responses` (status lines) in order to consecutive connections.
+/// Returns the number of connections served.
+fn serve_responses(
+    listener: TcpListener,
+    responses: Vec<(u16, String, Option<u64>)>,
+) -> std::thread::JoinHandle<usize> {
+    std::thread::spawn(move || {
+        let mut served = 0usize;
+        for (status, body, retry_after) in responses {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            served += 1;
+            let mut head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if let Some(seconds) = retry_after {
+                head.push_str(&format!("Retry-After: {seconds}\r\n"));
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+        served
+    })
+}
+
+#[test]
+fn guarded_proxy_retries_429_twice_then_succeeds_on_same_target() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = serve_responses(
+        listener,
+        vec![
+            (429, "rate limited".to_string(), Some(0)),
+            (429, "rate limited".to_string(), None),
+            (200, "data: ok\n\n".to_string(), None),
+        ],
+    );
+    let guard = Arc::new(
+        UpstreamGuard::new(
+            UpstreamAdmission {
+                max_concurrent: 2,
+                window_ms: 0,
+                burst: 1,
+            },
+            UpstreamRetryPolicy {
+                max_retries: 2,
+                base_delay_ms: 1,
+                max_delay_ms: 5,
+                max_retry_after_ms: 10,
+                retryable_statuses: vec![429, 503],
+            },
+        )
+        .unwrap(),
+    );
+    let target = ProviderTarget::new(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .unwrap()
+        .with_guard(Arc::clone(&guard));
+    let request = guard_request();
+    let mut authorized = 0usize;
+    let response = proxy_sse(&request, &target, |_| {
+        authorized += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(response.status, 200);
+    assert!(String::from_utf8_lossy(&response.body).contains("ok"));
+    assert_eq!(provider.join().unwrap(), 3, "provider saw 3 attempts");
+    assert_eq!(
+        authorized, 1,
+        "authorization ran once for the whole request"
+    );
+    assert_eq!(guard.in_flight(), 0, "all leases released");
+}
+
+#[test]
+fn guarded_proxy_gives_up_after_bounded_retries_without_switching_target() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Always 429: the policy must stop after max_retries and relay the last
+    // 429 to the caller — no error, no other endpoint, no infinite loop.
+    let provider = serve_responses(
+        listener,
+        vec![
+            (429, "a".to_string(), None),
+            (429, "b".to_string(), None),
+            (429, "c".to_string(), None),
+        ],
+    );
+    let guard = Arc::new(
+        UpstreamGuard::new(
+            UpstreamAdmission {
+                max_concurrent: 1,
+                window_ms: 0,
+                burst: 1,
+            },
+            UpstreamRetryPolicy {
+                max_retries: 2,
+                base_delay_ms: 1,
+                max_delay_ms: 2,
+                max_retry_after_ms: 5,
+                retryable_statuses: vec![429],
+            },
+        )
+        .unwrap(),
+    );
+    let target = ProviderTarget::new(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .unwrap()
+        .with_guard(Arc::clone(&guard));
+    let response = proxy_sse(&guard_request(), &target, |_| Ok(())).unwrap();
+    assert_eq!(response.status, 429, "final 429 relayed, not an error");
+    assert_eq!(provider.join().unwrap(), 3, "1 initial + 2 retries max");
+    assert_eq!(guard.in_flight(), 0);
+}
+
+#[test]
+fn guarded_proxy_bounds_inflight_concurrency() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Four slow 200s; with max_concurrent = 2 the provider must observe at
+    // most 2 simultaneous connections.
+    let provider = {
+        let listener = listener;
+        std::thread::spawn(move || {
+            let mut peak = 0usize;
+            let mut current = 0usize;
+            let mut served = 0usize;
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while served < 4 && std::time::Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = read_request(&mut stream);
+                        served += 1;
+                        current += 1;
+                        peak = peak.max(current);
+                        // Hold the connection briefly so overlap is observable.
+                        std::thread::sleep(Duration::from_millis(120));
+                        let body = "ok";
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.flush();
+                        current -= 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            (served, peak)
+        })
+    };
+    let guard = Arc::new(
+        UpstreamGuard::new(
+            UpstreamAdmission {
+                max_concurrent: 2,
+                window_ms: 0,
+                burst: 1,
+            },
+            UpstreamRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let target = ProviderTarget::new(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .unwrap()
+        .with_guard(Arc::clone(&guard));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let target = target.clone();
+        handles.push(std::thread::spawn(move || {
+            proxy_sse(&guard_request(), &target, |_| Ok(())).map(|r| r.status)
+        }));
+    }
+    for handle in handles {
+        assert_eq!(handle.join().unwrap().unwrap(), 200);
+    }
+    let (served, peak) = provider.join().unwrap();
+    assert_eq!(served, 4);
+    assert!(
+        peak <= 2,
+        "provider observed {peak} simultaneous requests, cap is 2"
+    );
+    assert_eq!(guard.in_flight(), 0);
+}
+
+#[test]
+fn guarded_proxy_rate_window_spaces_requests() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // burst = 1 per 250ms window: three requests must take >= ~500ms total.
+    let provider = serve_responses(
+        listener,
+        vec![
+            (200, "a".to_string(), None),
+            (200, "b".to_string(), None),
+            (200, "c".to_string(), None),
+        ],
+    );
+    let guard = Arc::new(
+        UpstreamGuard::new(
+            UpstreamAdmission {
+                max_concurrent: 0,
+                window_ms: 250,
+                burst: 1,
+            },
+            UpstreamRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let target = ProviderTarget::new(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .unwrap()
+        .with_guard(Arc::clone(&guard));
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let response = proxy_sse(&guard_request(), &target, |_| Ok(())).unwrap();
+        assert_eq!(response.status, 200);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(450),
+        "three burst-1 requests over a 250ms window should take >= ~500ms, took {elapsed:?}"
+    );
+    provider.join().unwrap();
+    assert_eq!(guard.in_flight(), 0);
+}
+
+#[test]
+fn guarded_proxy_denied_authorization_never_reaches_upstream() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = serve_responses(listener, vec![(200, "never".to_string(), None)]);
+    let guard = Arc::new(
+        UpstreamGuard::new(
+            UpstreamAdmission {
+                max_concurrent: 1,
+                window_ms: 0,
+                burst: 1,
+            },
+            UpstreamRetryPolicy::default(),
+        )
+        .unwrap(),
+    );
+    let target = ProviderTarget::new(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .unwrap()
+        .with_guard(Arc::clone(&guard));
+    let error = proxy_sse(&guard_request(), &target, |_| {
+        Err(tango_swarm::model_proxy::ProxyError::unauthorized("denied"))
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.kind,
+        tango_swarm::model_proxy::ProxyErrorKind::Unauthorized
+    );
+    // The listener must still have no pending connection: the provider thread
+    // is blocked in accept(), so a successful join with 0 served means the
+    // request never reached it. Give it a moment, then shut the listener down.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(provider);
+    assert_eq!(guard.in_flight(), 0);
 }

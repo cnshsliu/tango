@@ -1060,8 +1060,18 @@ fn run_server(
                 json!({ "count": recovered.len() }),
             );
         }
-        let invalidated = crate::collab::begin_runtime_lease_epoch(&mut store, now_ms())
+        let epoch_now = now_ms();
+        let invalidated = crate::collab::begin_runtime_lease_epoch(&mut store, epoch_now)
             .map_err(|e| ServerError::Store(format!("lease epoch bump failed: {e}")))?;
+        // Before accepting any new IPC, retire all pre-restart gateway capabilities.
+        store
+            .write_tx_with_events(Actor::runtime(), epoch_now, |tx| {
+                let mut events = Vec::new();
+                let count = crate::remote::invalidate_gateway_sessions(tx, epoch_now, &mut events)
+                    .map_err(|error| crate::store::StoreError::Invalid(error.message))?;
+                Ok((count, events))
+            })
+            .map_err(|e| ServerError::Store(format!("remote session invalidation failed: {e}")))?;
         if invalidated > 0 {
             log.info(
                 "runtime.leases_invalidated_on_restart",
@@ -1103,6 +1113,21 @@ fn run_server(
                 &opts.config.global_max_concurrency.to_string(),
             )
             .map_err(|e| ServerError::Store(format!("persist concurrency limit failed: {e}")))?;
+        // 039 local resource ledger: seed the CPU/RAM/GPU quota keys on first
+        // start (ensure-style; an admin-set quota via resource.setQuota wins on
+        // later restarts). Unlimited (0) means the ledger never blocks a
+        // dispatch, so existing deployments keep their behavior.
+        for (key, default) in [
+            ("local_cpu_quota", "0"),
+            ("local_memory_mb_quota", "0"),
+            ("local_gpu_quota", "0"),
+        ] {
+            if store.meta_get(key)?.is_none() {
+                store
+                    .meta_set(key, default)
+                    .map_err(|e| ServerError::Store(format!("persist {key} failed: {e}")))?;
+            }
+        }
         store
             .meta_set(
                 "max_recursion_depth",

@@ -1138,3 +1138,423 @@ exit 0
     srv.wait().unwrap();
     std::env::remove_var(&var);
 }
+
+fn run_worker_cli(
+    t: &TestRoot,
+    caller: &Path,
+    root_path: &Path,
+    mode: &str,
+    swarm_id: &str,
+    member_id: &str,
+    command: &str,
+) -> (i32, String, Value) {
+    let out = Command::new(bin())
+        .args([
+            "worker",
+            mode,
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            swarm_id,
+            "--member",
+            member_id,
+            "--command",
+            command,
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .current_dir(caller)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    (out.status.code().unwrap_or(-1), text, json)
+}
+
+fn general_report_worker_command() -> &'static str {
+    if cfg!(windows) {
+        "(echo cwd=%CD%) & (echo # Research report> report.md) & (echo artifact=report.md>> report.md) & type report.md"
+    } else {
+        "printf 'cwd=' && pwd && printf '# Research report\\nartifact=report.md\\nverified evidence\\n' > report.md && cat report.md"
+    }
+}
+
+fn general_report_review_command() -> &'static str {
+    if cfg!(windows) {
+        "if not exist report.md exit /b 1 & findstr /C:\"artifact=report.md\" report.md >nul"
+    } else {
+        "test -f report.md && grep -q 'artifact=report.md' report.md"
+    }
+}
+
+fn non_git_swarm(c: &Client, goal: &str) -> (String, String, String) {
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": goal,
+                "autonomy": "autonomous",
+                "budgetCny": 20,
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let implementer = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "analyst",
+                "name": "analyst-1",
+                "capabilities": ["analysis"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reviewer = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "reviewer",
+                "name": "reviewer-1",
+                "capabilities": ["review"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (swarm_id, implementer, reviewer)
+}
+
+#[test]
+fn non_git_worker_and_reviewer_use_runtime_workspace_and_cas_report() {
+    let t = TestRoot::new("worker-general-e2e");
+    let caller = t.path.join("caller");
+    std::fs::create_dir_all(&caller).unwrap();
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let (swarm_id, implementer, reviewer) =
+        non_git_swarm(&c, "general work research report without git");
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "write research report",
+                "description": "produce a researched report in the task workspace",
+                "risk": "medium",
+                "requiredCapabilities": ["analysis"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (code, text, delivered) = run_worker_cli(
+        &t,
+        &caller,
+        &root_path,
+        "run",
+        &swarm_id,
+        &implementer,
+        general_report_worker_command(),
+    );
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(delivered["status"], "review", "{delivered}");
+
+    let submitted = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(submitted["task"]["status"], "review");
+    assert!(submitted["task"]["branch"].is_null());
+    assert!(submitted["task"]["worktreePath"].is_null());
+    let attempt = submitted["task"]["attempt"].as_i64().unwrap();
+    let workspace = root_path
+        .join("workspaces")
+        .join(&swarm_id)
+        .join(&task_id)
+        .join(attempt.to_string());
+    assert!(workspace.is_dir(), "{}", workspace.display());
+    assert!(workspace.join("report.md").is_file());
+    assert!(!workspace.join(".git").exists());
+    assert!(!caller.join("report.md").exists());
+
+    let report_bytes = std::fs::read(workspace.join("report.md")).unwrap();
+    let deliverables = submitted["deliverables"].as_array().unwrap();
+    assert_eq!(deliverables.len(), 1, "{deliverables:?}");
+    let deliverable = &deliverables[0];
+    assert_eq!(deliverable["kind"], "report", "{deliverable}");
+    let digest = deliverable["digest"].as_str().unwrap();
+    assert_eq!(digest, tango_swarm::objects::sha256_hex(&report_bytes));
+    assert_eq!(
+        deliverable["refUri"].as_str().unwrap(),
+        format!("cas:sha256:{digest}")
+    );
+    assert!(deliverable["refUri"]
+        .as_str()
+        .unwrap()
+        .starts_with("cas:sha256:"));
+    let stored = tango_swarm::objects::ObjectStore::new(&root)
+        .read_verified(digest)
+        .unwrap();
+    assert_eq!(stored, report_bytes);
+    assert_eq!(deliverable["evidence"]["report"]["source"], "report.md");
+
+    let expected_workspace = std::fs::canonicalize(&workspace).unwrap();
+    let stdout = deliverable["evidence"]["stdout"].as_str().unwrap();
+    let reported_cwd = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("cwd="))
+        .expect("worker command should print its cwd");
+    assert_eq!(
+        std::fs::canonicalize(Path::new(reported_cwd)).unwrap(),
+        expected_workspace
+    );
+
+    let (code, text, reviewed) = run_worker_cli(
+        &t,
+        &caller,
+        &root_path,
+        "review",
+        &swarm_id,
+        &reviewer,
+        general_report_review_command(),
+    );
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(reviewed["approved"], true, "{reviewed}");
+    assert_eq!(reviewed["status"], "completed", "{reviewed}");
+    let finished = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(finished["task"]["status"], "completed");
+    assert_eq!(finished["task"]["reviewPassed"], true);
+    assert_eq!(finished["task"]["reviewedBy"], reviewer);
+    assert_ne!(
+        finished["task"]["reviewedBy"],
+        finished["task"]["assigneeMemberId"]
+    );
+    assert!(finished["task"]["branch"].is_null());
+    assert!(finished["task"]["worktreePath"].is_null());
+    let attempts = finished["attempts"].as_array().unwrap();
+    assert!(attempts.iter().any(|entry| {
+        entry["evidence"]["report"]["verified"] == true
+            && entry["evidence"]["report"]["digest"] == digest
+    }));
+
+    assert_eq!(
+        c.request("worktree.list", json!({ "swarmId": swarm_id }))
+            .unwrap()["worktrees"],
+        json!([])
+    );
+    assert_eq!(
+        c.request("integration.list", json!({ "swarmId": swarm_id }))
+            .unwrap()["queue"],
+        json!([])
+    );
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    for forbidden in [
+        "worktree.created",
+        "integration.queued",
+        "integration.merged",
+    ] {
+        assert!(
+            !audit["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["kind"] == forbidden),
+            "unexpected {forbidden}: {audit}"
+        );
+    }
+
+    c.request("runtime.shutdown", json!({ "graceMs": 300 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn non_git_reviewer_rejects_report_changed_after_submission() {
+    let t = TestRoot::new("worker-general-tamper");
+    let caller = t.path.join("caller");
+    std::fs::create_dir_all(&caller).unwrap();
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let (swarm_id, implementer, reviewer) =
+        non_git_swarm(&c, "tamper detection for reviewed report");
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "write reviewed report",
+                "description": "produce an evidence-backed report",
+                "risk": "medium",
+                "requiredCapabilities": ["analysis"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, text, delivered) = run_worker_cli(
+        &t,
+        &caller,
+        &root_path,
+        "run",
+        &swarm_id,
+        &implementer,
+        general_report_worker_command(),
+    );
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(delivered["status"], "review", "{delivered}");
+    let submitted = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    let attempt = submitted["task"]["attempt"].as_i64().unwrap();
+    let workspace = root_path
+        .join("workspaces")
+        .join(&swarm_id)
+        .join(&task_id)
+        .join(attempt.to_string());
+    let mut report = std::fs::read_to_string(workspace.join("report.md")).unwrap();
+    report.push_str("tampered after submission\n");
+    std::fs::write(workspace.join("report.md"), report).unwrap();
+
+    let passing_command = if cfg!(windows) {
+        "if not exist report.md exit /b 1"
+    } else {
+        "test -f report.md"
+    };
+    let (code, text, reviewed) = run_worker_cli(
+        &t,
+        &caller,
+        &root_path,
+        "review",
+        &swarm_id,
+        &reviewer,
+        passing_command,
+    );
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(reviewed["approved"], false, "{reviewed}");
+    assert_eq!(reviewed["status"], "rework", "{reviewed}");
+    let after = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_ne!(after["task"]["status"], "completed");
+    assert_eq!(after["task"]["reviewPassed"], false);
+    let attempts = after["attempts"].as_array().unwrap();
+    assert!(
+        attempts.iter().any(|entry| {
+            let evidence = &entry["evidence"];
+            evidence["report"]["verified"] == false
+                && evidence["reason"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("report artifact verification failed")
+        }),
+        "review rejection must record report verification failure: {attempts:?}"
+    );
+    assert_ne!(after["task"]["reviewedBy"], implementer);
+    c.request("runtime.shutdown", json!({ "graceMs": 300 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn non_git_worker_falls_back_to_meaningful_stdout_for_generic_tasks() {
+    let t = TestRoot::new("worker-general-fallback");
+    let caller = t.path.join("caller");
+    std::fs::create_dir_all(&caller).unwrap();
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "quick generic research note",
+                "autonomy": "autonomous",
+                "budgetCny": 20,
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "researcher",
+                "name": "researcher-1",
+                "capabilities": ["research"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "summarize findings",
+                "description": "answer from existing notes without producing a report file",
+                "risk": "low",
+                "requiredCapabilities": ["research"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let command = if cfg!(windows) {
+        "echo market findings from desk research"
+    } else {
+        "printf 'market findings from desk research\\n'"
+    };
+    let (code, text, delivered) = run_worker_cli(
+        &t,
+        &caller,
+        &root_path,
+        "run",
+        &swarm_id,
+        &member_id,
+        command,
+    );
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(delivered["status"], "completed", "{delivered}");
+    let done = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    let deliverables = done["deliverables"].as_array().unwrap();
+    assert_eq!(deliverables.len(), 1, "{deliverables:?}");
+    let deliverable = &deliverables[0];
+    assert_eq!(deliverable["kind"], "report");
+    assert_eq!(deliverable["evidence"]["report"]["source"], "stdout");
+    let expected = "market findings from desk research";
+    let digest = deliverable["digest"].as_str().unwrap();
+    assert_eq!(digest, tango_swarm::objects::sha256_hex(expected.as_bytes()));
+    let stored = tango_swarm::objects::ObjectStore::new(&root)
+        .read_verified(digest)
+        .unwrap();
+    assert_eq!(stored, expected.as_bytes());
+    assert!(done["task"]["branch"].is_null());
+    assert!(done["task"]["worktreePath"].is_null());
+    assert!(!caller.join("report.md").exists());
+    c.request("runtime.shutdown", json!({ "graceMs": 300 }))
+        .unwrap();
+    srv.wait().unwrap();
+}

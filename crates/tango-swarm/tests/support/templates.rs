@@ -28,6 +28,7 @@ fn software_template_catalog_selects_roles_plan_and_respects_overrides() {
     assert_eq!(software["version"], 1);
     assert_eq!(software["source"], "builtin");
     assert_eq!(software["autoPlan"], true);
+    assert_eq!(software["planStrategy"], "software");
     assert_eq!(software["maxConcurrency"], 3);
     assert_eq!(software["roles"].as_array().unwrap().len(), 3);
 
@@ -394,11 +395,27 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
     let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
     let c = Client::connect_local(&root).unwrap();
     let listed = c.request("template.list", json!({})).unwrap();
-    assert!(listed["templates"]
+    let research = listed["templates"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|t| t["id"] == "research-analysis"));
+        .find(|t| t["id"] == "research-analysis")
+        .expect("research-analysis template");
+    assert_eq!(research["autoPlan"], true);
+    assert_eq!(research["planStrategy"], "research");
+    let roles = research["roles"].as_array().unwrap();
+    assert_eq!(roles.len(), 3);
+    let role_caps = |role: &str| {
+        roles
+            .iter()
+            .find(|r| r["role"] == role)
+            .unwrap_or_else(|| panic!("missing role {role}: {roles:?}"))["capabilities"]
+            .clone()
+    };
+    assert_eq!(role_caps("researcher"), json!(["research"]));
+    assert_eq!(role_caps("analyst"), json!(["analysis"]));
+    assert_eq!(role_caps("reviewer"), json!(["review"]));
+
     let created = c
         .request(
             "swarm.create",
@@ -410,11 +427,67 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
         )
         .unwrap();
     assert_eq!(created["template"]["id"], "research-analysis", "{created}");
+    assert_eq!(created["template"]["roles"].as_array().unwrap().len(), 3);
+    assert_eq!(created["integrationBranch"], Value::Null, "{created}");
+    let swarm_id = created["swarmId"].as_str().unwrap();
+    let planned = created["tasks"].as_array().unwrap();
+    assert_eq!(planned.len(), 4, "{planned:?}");
+    let refs: Vec<&str> = planned
+        .iter()
+        .map(|task| task["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, vec!["research", "analyze", "review", "verify"]);
+    let task_id = |index: usize| planned[index]["taskId"].as_str().unwrap().to_string();
+    assert_eq!(planned[0]["dependsOn"], json!([]));
+    assert_eq!(planned[1]["dependsOn"], json!([task_id(0)]));
+    assert_eq!(planned[2]["dependsOn"], json!([task_id(1)]));
+    assert_eq!(planned[3]["dependsOn"], json!([task_id(2)]));
+    let stored = c.request("task.list", json!({ "swarmId": swarm_id })).unwrap();
+    let stored_tasks = stored["tasks"].as_array().unwrap();
+    assert_eq!(stored_tasks.len(), 4);
+    let mut caps_seen = std::collections::BTreeSet::new();
+    for task in stored_tasks {
+        for cap in task["requiredCapabilities"].as_array().unwrap() {
+            let cap = cap.as_str().unwrap().to_string();
+            assert!(
+                matches!(cap.as_str(), "research" | "analysis" | "review"),
+                "unexpected research capability {cap}"
+            );
+            caps_seen.insert(cap);
+        }
+        assert_eq!(task["branch"], Value::Null);
+        assert_eq!(task["worktreePath"], Value::Null);
+    }
+    assert_eq!(
+        caps_seen.into_iter().collect::<Vec<_>>(),
+        vec!["analysis", "research", "review"]
+    );
+    let detail = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(detail["swarm"]["integrationBranch"], Value::Null);
+    let members = detail["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3);
+    assert!(members.iter().any(|m| m["role"] == "reviewer" && m["capabilities"] == json!(["review"])));
+    let worktrees = c.request("worktree.list", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(worktrees["worktrees"], json!([]));
+    let integration = c.request("integration.list", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(integration["queue"], json!([]));
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    let events = audit["events"].as_array().unwrap();
+    for kind in ["worktree.created", "integration.queued", "integration.merged"] {
+        assert!(
+            !events.iter().any(|event| event["kind"] == kind),
+            "unexpected {kind}: {events:?}"
+        );
+    }
+
     let exported = c
         .request("template.export", json!({"templateId": "research-analysis"}))
         .unwrap();
     assert_eq!(exported["metadataOnly"], true);
     assert_eq!(exported["template"]["id"], "research-analysis");
+    assert_eq!(exported["template"]["planStrategy"], "research");
     let mut imported = exported["template"].clone();
     imported["id"] = json!("custom-research");
     imported["version"] = json!(1);
@@ -423,6 +496,7 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
         .unwrap();
     assert_eq!(result["imported"], true);
     assert_eq!(result["template"]["source"], "user");
+    assert_eq!(result["template"]["planStrategy"], "research");
     // Permission expansion fields are rejected by the same validation.
     let mut bad = exported["template"].clone();
     bad["id"] = json!("evil");
@@ -431,7 +505,352 @@ fn research_goal_matches_non_code_template_and_export_import_is_validated() {
         .request("template.import", json!({"template": bad}))
         .unwrap_err();
     assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let mut bad_strategy = exported["template"].clone();
+    bad_strategy["id"] = json!("evil-strategy");
+    bad_strategy["planStrategy"] = json!("unbounded");
+    let err = c
+        .request("template.import", json!({"template": bad_strategy}))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
     c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn non_coding_scenarios_match_distinctly_without_code_capabilities_or_permissions() {
+    let t = TestRoot::new("templates-scenarios");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+
+    // Catalog shape: every non-coding scenario is builtin, versioned at 1, uses the
+    // research strategy, and never declares code/test capabilities.
+    let listed = c.request("template.list", json!({})).unwrap();
+    let templates = listed["templates"].as_array().unwrap();
+    let scenario_expectations = [
+        ("research-analysis", "Research and analysis team", 20.0, 2),
+        ("documentation", "Documentation team", 15.0, 2),
+        ("localization", "Localization team", 15.0, 2),
+        ("product-planning", "Product planning team", 25.0, 3),
+        ("operations", "Operations team", 20.0, 3),
+    ];
+    let non_code_caps = ["research", "analysis", "review"];
+    for (id, name, budget, concurrency) in scenario_expectations {
+        let scenario = templates
+            .iter()
+            .find(|tpl| tpl["id"] == id && tpl["version"] == 1)
+            .unwrap_or_else(|| panic!("missing builtin scenario template {id}"));
+        assert_eq!(scenario["source"], "builtin", "{id}");
+        assert_eq!(scenario["name"], name, "{id}");
+        assert_eq!(scenario["planStrategy"], "research", "{id}");
+        assert_eq!(scenario["autoPlan"], true, "{id}");
+        assert_eq!(scenario["suggestedBudgetCny"], budget, "{id}");
+        assert_eq!(scenario["maxConcurrency"], concurrency, "{id}");
+        let roles = scenario["roles"].as_array().unwrap();
+        assert_eq!(roles.len(), 3, "{id}");
+        for role in roles {
+            for cap in role["capabilities"].as_array().unwrap() {
+                assert!(
+                    non_code_caps.contains(&cap.as_str().unwrap()),
+                    "scenario {id} role {} declares non-research capability {cap}",
+                    role["role"]
+                );
+            }
+        }
+    }
+
+    // Distinct automatic matching: each scenario goal selects its own template —
+    // never software-delivery and never a different scenario.
+    let scenario_goals = [
+        (
+            "write the operator manual and documentation for the new dashboard",
+            "documentation",
+        ),
+        (
+            "translate the onboarding emails into German for localization",
+            "localization",
+        ),
+        (
+            "draft the Q1 product roadmap and requirements planning",
+            "product-planning",
+        ),
+        (
+            "incident postmortem for the payment outage operations review",
+            "operations",
+        ),
+    ];
+    let mut selected_ids = Vec::new();
+    for (goal, expected_id) in scenario_goals {
+        let created = c
+            .request(
+                "swarm.create",
+                json!({ "goal": goal, "templateId": "auto" }),
+            )
+            .unwrap();
+        assert_eq!(created["template"]["id"], expected_id, "goal: {goal}");
+        assert_eq!(created["template"]["version"], 1, "goal: {goal}");
+        selected_ids.push(created["template"]["id"].as_str().unwrap().to_string());
+
+        // The planned DAG is the shared research graph with only research capabilities.
+        let planned = created["tasks"].as_array().unwrap();
+        let refs: Vec<&str> = planned
+            .iter()
+            .map(|task| task["ref"].as_str().unwrap())
+            .collect();
+        assert_eq!(refs, vec!["research", "analyze", "review", "verify"], "{goal}");
+
+        let swarm_id = created["swarmId"].as_str().unwrap().to_string();
+        let id_to_ref: std::collections::HashMap<String, String> = planned
+            .iter()
+            .map(|task| {
+                (
+                    task["taskId"].as_str().unwrap().to_string(),
+                    task["ref"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let tasks = c.request("task.list", json!({ "swarmId": swarm_id })).unwrap();
+        let task_rows = tasks["tasks"].as_array().unwrap();
+        assert_eq!(task_rows.len(), 4, "{goal}");
+        let mut caps_by_ref = std::collections::HashMap::new();
+        for task in task_rows {
+            let ref_id = id_to_ref[task["taskId"].as_str().unwrap()].as_str();
+            let caps: Vec<String> = task["requiredCapabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cap| cap.as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(
+                caps_by_ref.insert(ref_id.to_string(), caps),
+                None,
+                "duplicate ref {ref_id} for {goal}"
+            );
+        }
+        assert_eq!(
+            caps_by_ref.get("research").unwrap(),
+            &["research".to_string()],
+            "{goal}"
+        );
+        assert_eq!(
+            caps_by_ref.get("analyze").unwrap(),
+            &["analysis".to_string()],
+            "{goal}"
+        );
+        assert_eq!(
+            caps_by_ref.get("review").unwrap(),
+            &["review".to_string()],
+            "{goal}"
+        );
+        assert_eq!(
+            caps_by_ref.get("verify").unwrap(),
+            &["review".to_string()],
+            "{goal}"
+        );
+
+        let swarm_id = created["swarmId"].as_str().unwrap().to_string();
+        let detail = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+        assert_eq!(detail["swarm"]["integrationBranch"], Value::Null, "{goal}");
+        assert_eq!(
+            detail["swarm"]["budgetCny"],
+            scenario_expectations
+                .iter()
+                .find(|(id, ..)| *id == expected_id)
+                .unwrap()
+                .2,
+            "{goal}"
+        );
+        let members = detail["members"].as_array().unwrap();
+        assert_eq!(members.len(), 3, "{goal}");
+        for member in members {
+            for cap in member["capabilities"].as_array().unwrap() {
+                assert!(
+                    non_code_caps.contains(&cap.as_str().unwrap()),
+                    "scenario {expected_id} member {} carries {cap}",
+                    member["role"]
+                );
+            }
+        }
+
+        // No Git artifacts, no permission expansion on any generated task.
+        for task in task_rows {
+            assert_eq!(task["branch"], Value::Null, "{goal}");
+            assert_eq!(task["worktreePath"], Value::Null, "{goal}");
+            assert_eq!(task["requiredDirs"], json!([]), "{goal}");
+            assert_eq!(task["requiredTools"], json!([]), "{goal}");
+        }
+    }
+    selected_ids.sort();
+    selected_ids.dedup();
+    assert_eq!(selected_ids.len(), scenario_goals.len(), "scenarios must match distinctly");
+
+    // A coding goal still selects the software template (no reverse misclassification).
+    let software = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "fix the checkout bug and refactor the billing module",
+                "templateId": "auto",
+                "budgetCny": 30,
+            }),
+        )
+        .unwrap();
+    assert_eq!(software["template"]["id"], "software-delivery");
+    let software_id = software["swarmId"].as_str().unwrap().to_string();
+    let software_tasks = c
+        .request("task.list", json!({ "swarmId": software_id }))
+        .unwrap();
+    let software_caps: Vec<String> = software_tasks["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|task| {
+            task["requiredCapabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|cap| cap.as_str().unwrap().to_string())
+        })
+        .collect();
+    assert!(software_caps.contains(&"code".to_string()), "{software_caps:?}");
+    assert!(software_caps.contains(&"test".to_string()), "{software_caps:?}");
+
+    // Scenario templates export as pure metadata: no permission expansion fields.
+    let exported = c
+        .request("template.export", json!({ "templateId": "operations" }))
+        .unwrap();
+    let exported_template = &exported["template"];
+    for forbidden in ["allowedDirs", "allowedTools", "requiredDirs", "requiredTools", "grants", "credentials"] {
+        assert!(
+            exported_template.get(forbidden).is_none(),
+            "exported scenario template carries {forbidden}"
+        );
+    }
+
+    // Importing a scenario template with permission expansion is rejected.
+    let mut escalated = exported["template"].clone();
+    escalated["id"] = json!("escalated-docs");
+    escalated["version"] = json!(1);
+    escalated["allowedDirs"] = json!(["/"]);
+    let err = c
+        .request("template.import", json!({ "template": escalated }))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let mut tool_grant = exported["template"].clone();
+    tool_grant["id"] = json!("tool-grant-docs");
+    tool_grant["version"] = json!(1);
+    tool_grant["requiredTools"] = json!(["shell"]);
+    let err = c
+        .request("template.import", json!({ "template": tool_grant }))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn scenario_template_versions_shadow_roles_without_mutating_version_one() {
+    let t = TestRoot::new("templates-scenario-versions");
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    // A user override of a builtin scenario id at version 2 declares a different
+    // (still non-coding) role set; version 1 must stay intact and selectable.
+    std::fs::create_dir_all(root_path.join("templates")).unwrap();
+    std::fs::write(
+        root_path.join("templates").join("documentation-v2.json"),
+        r#"{
+          "id": "documentation",
+          "version": 2,
+          "name": "User documentation override",
+          "tags": ["documentation"],
+          "maxConcurrency": 1,
+          "suggestedBudgetCny": 12,
+          "autoPlan": true,
+          "planStrategy": "research",
+          "roles": [
+            {"role": "writer", "capabilities": ["research"]},
+            {"role": "reviewer", "capabilities": ["review"]}
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+
+    // Creating without a version selects the latest version and its roles.
+    let latest = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "write the operator manual for the billing dashboard",
+                "templateId": "documentation",
+            }),
+        )
+        .unwrap();
+    assert_eq!(latest["template"]["id"], "documentation");
+    assert_eq!(latest["template"]["version"], 2);
+    let members = latest["template"]["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().any(|m| m["role"] == "writer"));
+    assert!(members.iter().any(|m| m["role"] == "reviewer"));
+    let latest_id = latest["swarmId"].as_str().unwrap().to_string();
+    let latest_detail = c
+        .request("swarm.get", json!({ "swarmId": latest_id }))
+        .unwrap();
+    assert_eq!(latest_detail["swarm"]["budgetCny"], 12.0);
+    assert_eq!(latest_detail["swarm"]["maxConcurrency"], 1);
+    assert_eq!(latest_detail["swarm"]["templateVersion"], 2);
+    let planned = latest["tasks"].as_array().unwrap();
+    assert_eq!(planned.len(), 4);
+    let refs: Vec<&str> = planned
+        .iter()
+        .map(|task| task["ref"].as_str().unwrap())
+        .collect();
+    assert_eq!(refs, vec!["research", "analyze", "review", "verify"]);
+
+    // Version 1 stays retrievable with its builtin roles and stays creatable.
+    let v1 = c
+        .request(
+            "template.get",
+            json!({ "templateId": "documentation", "version": 1 }),
+        )
+        .unwrap();
+    assert_eq!(v1["template"]["source"], "builtin");
+    assert_eq!(v1["template"]["name"], "Documentation team");
+    let v1_roles = v1["template"]["roles"].as_array().unwrap();
+    assert_eq!(v1_roles.len(), 3);
+    assert!(v1_roles.iter().any(|r| r["role"] == "editor"));
+    let pinned = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "write the release notes for the mobile app",
+                "templateId": "documentation",
+                "templateVersion": 1,
+            }),
+        )
+        .unwrap();
+    assert_eq!(pinned["template"]["version"], 1);
+    assert_eq!(pinned["template"]["members"].as_array().unwrap().len(), 3);
+
+    // Unknown versions fail clearly instead of silently downgrading roles.
+    let missing = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "write the faq",
+                "templateId": "documentation",
+                "templateVersion": 99,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(missing.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();
     srv.wait().unwrap();
 }

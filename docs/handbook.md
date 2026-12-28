@@ -11,7 +11,7 @@ the [README](../README.md) and the [reference](reference.md).
   - [Worktrees](#worktrees)
   - [Time travel](#time-travel)
   - [Permissions](#permissions)
-- [Swarm Runtime (Phase 1 · M0)](#swarm-runtime-phase-1--m0)
+- [Swarm Runtime (Phase 1 foundation and Phase 2 general work)](#swarm-runtime-phase-1-foundation-and-phase-2-general-work)
 - [Slash-command reference](#slash-command-reference)
 
 ## Get started
@@ -830,11 +830,24 @@ Until you say yes they stay off; everything else in the file applies right away.
 remembered per repo (worktrees included). `/trust` shows the state and asks again; `/trust yes`
 or `/trust no` changes it and restarts the session's backend.
 
-## Swarm Runtime (Phase 1 · M0)
+## Swarm Runtime (Phase 1 foundation and Phase 2 general work)
 
-M0 delivers the local **Runtime foundation** only: Swarm orchestration, the task graph,
-Coordinator/Workers, worktrees and the dashboard do not exist yet (they are M1–M4). The
-foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
+The local Runtime now supports the Phase 1 single-machine orchestration and a Phase 2
+non-coding delivery slice: `research-analysis`, `documentation`, `localization`,
+`product-planning`, and `operations` templates use a non-Git task workspace and objective,
+CAS-backed report artifact. Medium/high-risk delivery remains subject to independent review.
+Use [evidence memory](swarm-memory.md) to record hypotheses, verify them against artifacts and
+promote confirmed findings. [Team learning](swarm-team-learning.md) uses comparable runs to
+suggest changes for future work. For disagreements between delegated teams, open a
+[dispute](swarm-arbitration.md) at their common parent and review the redacted evidence.
+For a non-code DAG the Runtime verifies each predecessor report's current-attempt CAS digest before
+staging a private copy at `dependencies/report-<taskId>.md`; the worker treats it as untrusted data
+and must create `report.md` rather than relying on stdout. A remote worker uses
+`tango-swarm-runtime remote-worker --host <alias> --config <file> [--once]` over the pinned OpenSSH
+forced command `tango-swarm-runtime remote-gateway --root <dir> --node <identity>`.
+See [remote worker](swarm-remote-worker.md), [transport](swarm-remote-transport.md) and the
+[organization design](swarm-organization.md). The Runtime remains the only SQLite writer.
+The foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
 event log, object store, IPC and protocol described in `docs/reference.md` ("Swarm Runtime").
 
 - **Start on demand:** `tango-swarm-runtime connect --root <dir>` probes the endpoint, starts a
@@ -866,7 +879,7 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
 
 M1–M3 backend primitives are available over the same Runtime protocol and CLI:
 `swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events/messages`,
-`swarm plan <id> --file <json|-> | --mode software`,
+`swarm plan <id> --file <json|-> | --mode software|research` (the selected template chooses the default strategy),
 `swarm takeover <taskId> --to <memberId>`, `swarm set-goal <id> --goal <text>` and
 `swarm goal-history <id>`, built-in/custom `template list/show`,
 `swarm create --template software-delivery|auto`, generic authenticated

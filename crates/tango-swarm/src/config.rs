@@ -26,6 +26,13 @@ pub struct ModelProxyConfig {
     pub write_timeout_ms: u64,
     /// Maximum buffered SSE body size; defaults below the 1 MiB IPC frame limit.
     pub max_response_bytes: usize,
+    /// Optional upstream admission controls; zero concurrency/window means unlimited.
+    pub max_concurrent: u64,
+    pub rate_window_ms: u64,
+    pub rate_burst: u64,
+    pub max_retries: u64,
+    pub retry_base_delay_ms: u64,
+    pub retry_max_delay_ms: u64,
 }
 
 impl Default for ModelProxyConfig {
@@ -38,7 +45,34 @@ impl Default for ModelProxyConfig {
             read_timeout_ms: 180_000,
             write_timeout_ms: 10_000,
             max_response_bytes: 524_288,
+            max_concurrent: 4,
+            rate_window_ms: 0,
+            rate_burst: 1,
+            max_retries: 2,
+            retry_base_delay_ms: 50,
+            retry_max_delay_ms: 5_000,
         }
+    }
+}
+
+impl ModelProxyConfig {
+    pub(crate) fn upstream_guard(&self) -> Result<crate::model_proxy::UpstreamGuard, ConfigError> {
+        use crate::model_proxy::{UpstreamAdmission, UpstreamGuard, UpstreamRetryPolicy};
+        UpstreamGuard::new(
+            UpstreamAdmission {
+                max_concurrent: self.max_concurrent,
+                window_ms: self.rate_window_ms,
+                burst: self.rate_burst,
+            },
+            UpstreamRetryPolicy {
+                max_retries: self.max_retries,
+                base_delay_ms: self.retry_base_delay_ms,
+                max_delay_ms: self.retry_max_delay_ms,
+                max_retry_after_ms: self.retry_max_delay_ms.min(60_000),
+                ..Default::default()
+            },
+        )
+        .map_err(|e| ConfigError::Invalid(format!("modelProxy admission: {e}")))
     }
 }
 
@@ -161,14 +195,14 @@ impl SwarmConfig {
             ));
         }
         if let Some(proxy) = &self.model_proxy {
+            proxy.upstream_guard()?;
             if proxy.url.trim().is_empty() {
                 return Err(ConfigError::Invalid(
                     "modelProxy.url must not be empty".into(),
                 ));
             }
-            crate::model_proxy::ProviderTarget::new(&proxy.url).map_err(|error| {
-                ConfigError::Invalid(format!("modelProxy.url: {error}"))
-            })?;
+            crate::model_proxy::ProviderTarget::new(&proxy.url)
+                .map_err(|error| ConfigError::Invalid(format!("modelProxy.url: {error}")))?;
             if proxy.secret_name.trim().is_empty()
                 || proxy
                     .secret_name
@@ -241,9 +275,7 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
     for (key, value) in object {
         match key.as_str() {
             "root" => cfg.root = parse_field::<Option<PathBuf>>(key, value)?,
-            "modelProxy" => {
-                cfg.model_proxy = parse_field::<Option<ModelProxyConfig>>(key, value)?
-            }
+            "modelProxy" => cfg.model_proxy = parse_field::<Option<ModelProxyConfig>>(key, value)?,
             "idleExitSeconds" => cfg.idle_exit_seconds = parse_field::<u64>(key, value)?,
             "backupEveryMinutes" => {
                 cfg.backup_every_minutes = parse_field::<u64>(key, value)?;

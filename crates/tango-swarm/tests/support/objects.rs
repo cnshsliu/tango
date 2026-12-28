@@ -23,6 +23,64 @@ fn owner(kind: &str, id: &str) -> ObjectOwner {
 }
 
 #[test]
+fn report_publication_binds_fenced_bytes_to_the_deliverable() {
+    use serde_json::json;
+    use tango_swarm::client::Client;
+    use tango_swarm::config::SwarmConfig;
+    use tango_swarm::lifecycle::{RunningServer, ServerOptions};
+    let t = TestRoot::new("report-publication");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let sid = c
+        .request("swarm.create", json!({"goal":"compare quotes"}))
+        .unwrap()["swarmId"]
+        .clone();
+    c.request(
+        "member.add",
+        json!({"swarmId":sid,"role":"analyst","name":"A","capabilities":["analysis"]}),
+    )
+    .unwrap();
+    let task = c.request("task.create", json!({"swarmId":sid,"title":"report","risk":"medium","requiredCapabilities":["analysis"]})).unwrap()["taskId"].clone();
+    let detail = c.request("task.get", json!({"taskId":task})).unwrap();
+    let lease = &detail["leases"][0];
+    let report = "Vendor A: ¥18 incl. tax; source: quote A, 2026-12-01.";
+    let digest = tango_swarm::objects::sha256_hex(report.as_bytes());
+    let args = json!({"taskId":task,"kind":"report","summary":"comparison","reportText":report,
+        "leaseId":detail["task"]["leaseId"],"fencingToken":lease["fencingToken"]});
+    for (key, val) in [
+        ("reportText", json!(" \n")),
+        ("reportText", json!("x".repeat(262145))),
+        ("digest", json!("0".repeat(64))),
+        ("fencingToken", json!(null)),
+        ("fencingToken", json!(-1)),
+    ] {
+        let mut bad = args.clone();
+        bad[key] = val;
+        assert!(
+            c.request("deliverable.add", bad).is_err(),
+            "accepted invalid {key}"
+        );
+    }
+    let mut unbacked = args.clone();
+    unbacked.as_object_mut().unwrap().remove("reportText");
+    unbacked["digest"] = json!(digest);
+    unbacked["refUri"] = json!(format!("cas:sha256:{digest}"));
+    assert!(c.request("deliverable.add", unbacked).is_err());
+    let objects = ObjectStore::new(&root);
+    assert!(!objects.path_for(&digest).exists());
+    let added = c.request("deliverable.add", args.clone()).unwrap();
+    assert_eq!(added["digest"], digest);
+    assert_eq!(objects.read_verified(&digest).unwrap(), report.as_bytes());
+    let db = rusqlite::Connection::open(root.db_path()).unwrap();
+    let refs: i64 = db.query_row("SELECT COUNT(*) FROM object_refs WHERE owner_kind='deliverable' AND owner_id=?1 AND digest=?2", [added["deliverableId"].as_str().unwrap(), &digest], |r| r.get(0)).unwrap();
+    assert_eq!(refs, 1);
+    std::fs::write(objects.path_for(&digest), b"changed").unwrap();
+    assert!(c.request("task.complete", args).is_err());
+}
+
+#[test]
 fn put_dedupes_and_read_verifies_digest() {
     let (_t, _root, _store, objects) = setup("obj-put");
     let (d1, n) = objects.put_bytes(b"hello").unwrap();

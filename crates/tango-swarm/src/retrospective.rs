@@ -1,9 +1,12 @@
 //! Structured, evidence-referenced retrospectives generated automatically for completed Swarms.
 //!
 //! A retrospective reports facts (tasks, attempts, acceptance/deliverable evidence, cost, model
-//! statistics) without inventing member rankings or causal claims. Raw message payloads, secret
-//! references and permission grants never enter a retrospective; project isolation is carried by
-//! the project-scope digest rather than the raw path.
+//! statistics) without inventing member rankings or causal claims. Optimization-flavored
+//! recommendations are only emitted when the run's own evidence is sufficient. Raw message
+//! payloads, secret references and permission grants never enter a retrospective; project
+//! isolation is carried by the project-scope digest rather than the raw path. Per-role
+//! `roleComparability` records the task capability shapes each role attempted so downstream
+//! profile optimization can refuse to compare runs that did different kinds of work.
 
 use std::path::PathBuf;
 
@@ -77,6 +80,25 @@ pub fn read_document(root: &SwarmRoot, id: &str) -> Result<Value, String> {
 
 fn round(value: f64) -> f64 {
     (value * 1000.0).round() / 1000.0
+}
+
+/// Canonical capability-shape signature: the sorted, de-duplicated capability list of a task,
+/// serialized deterministically so the same task mix yields the same signature across runs.
+fn parse_caps_signature(raw: &str) -> String {
+    let caps: Vec<String> = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut caps = caps;
+    caps.sort();
+    caps.dedup();
+    serde_json::to_string(&caps).unwrap_or_else(|_| raw.to_string())
 }
 
 /// Builds the structured retrospective document from an archive plus authoritative cost/model
@@ -276,6 +298,66 @@ pub fn build_retrospective(
         })
         .collect();
 
+    // Per-role task-shape comparability: the distinct required-capability signatures of the
+    // tasks each role actually attempted. Cross-run model comparisons are only valid when
+    // this shape set matches across evidence-sufficient runs (enforced by the profile
+    // optimizer); runs written by older schemas simply lack the field and are treated as
+    // incomparable.
+    let mut role_shapes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, i64>> =
+        std::collections::BTreeMap::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(m.role,'unknown') role, t.required_capabilities_json, COUNT(*) \
+                 FROM task_attempts ta \
+                 JOIN tasks t ON t.id=ta.task_id \
+                 LEFT JOIN swarm_members m ON m.id=ta.member_id \
+                 WHERE t.swarm_id=?1 \
+                 GROUP BY role, t.required_capabilities_json ORDER BY role",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![swarm_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        for (role, caps_raw, attempts) in rows {
+            let caps = parse_caps_signature(&caps_raw);
+            role_shapes
+                .entry(role)
+                .or_default()
+                .entry(caps)
+                .and_modify(|n| *n += attempts)
+                .or_insert(attempts);
+        }
+    }
+    let role_comparability: Vec<Value> = role_shapes
+        .iter()
+        .map(|(role, shapes)| {
+            let entries: Vec<Value> = shapes
+                .iter()
+                .map(|(signature, attempts)| {
+                    json!({
+                        "capabilities": serde_json::from_str::<Value>(signature)
+                            .unwrap_or(json!([])),
+                        "attempts": attempts,
+                    })
+                })
+                .collect();
+            json!({
+                "role": role,
+                "shapes": entries,
+                "distinctShapes": shapes.len(),
+            })
+        })
+        .collect();
+
     let created_at = archive["swarm"]["createdAtMs"].as_i64().unwrap_or(now_ms);
     let completed_at = archive["swarm"]["updatedAtMs"].as_i64().unwrap_or(now_ms);
     let duration_ms = (completed_at - created_at).max(0);
@@ -299,11 +381,17 @@ pub fn build_retrospective(
         || (tasks_total > 0 && tasks_completed < tasks_total && tasks_cancelled == 0);
 
     let mut recommendations = Vec::new();
-    if average_attempts > 1.05 || rework_count > 0 {
+    // Retry/reassignment advice only from evidence-sufficient runs: with thin or ambiguous
+    // evidence the run is marked uncertain instead of producing an optimization suggestion.
+    if evidence_sufficiency == "sufficient" && (average_attempts > 1.05 || rework_count > 0) {
         recommendations.push(json!({
             "kind": "retry_preference",
             "text": "consider assigning retries to a fresh capable member when available",
-            "basis": {"averageAttempts": average_attempts, "reworkCount": rework_count},
+            "basis": {
+                "averageAttempts": average_attempts,
+                "reworkCount": rework_count,
+                "evidenceSufficiency": evidence_sufficiency,
+            },
             "appliedAutomatically": false,
         }));
     }
@@ -311,7 +399,11 @@ pub fn build_retrospective(
         recommendations.push(json!({
             "kind": "acceptance_clarification",
             "text": "clarify or re-verify unmet acceptance criteria before treating the outcome as successful",
-            "basis": {"failed": acceptance_failed, "pending": acceptance_pending},
+            "basis": {
+                "failed": acceptance_failed,
+                "pending": acceptance_pending,
+                "evidenceSufficiency": evidence_sufficiency,
+            },
             "appliedAutomatically": false,
         }));
     }
@@ -319,7 +411,10 @@ pub fn build_retrospective(
         recommendations.push(json!({
             "kind": "evidence_capture",
             "text": "capture verifiable deliverables/tests; a completed status without evidence is not reproducible",
-            "basis": {"deliverables": 0},
+            "basis": {
+                "deliverables": 0,
+                "evidenceSufficiency": evidence_sufficiency,
+            },
             "appliedAutomatically": false,
         }));
     }
@@ -366,6 +461,7 @@ pub fn build_retrospective(
         "contributionRanking": Value::Null,
         "contributions": contributions,
         "modelStats": model_stats,
+        "roleComparability": role_comparability,
         "evidence": {
             "acceptanceStates": acceptance_states,
             "deliverables": deliverables.iter().map(|d| json!({

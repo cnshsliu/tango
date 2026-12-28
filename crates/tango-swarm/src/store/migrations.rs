@@ -83,6 +83,26 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "014_task_interactive",
         sql: include_str!("../../migrations/014_task_interactive.sql"),
     },
+    Migration {
+        version: 15,
+        name: "015_general_work",
+        sql: include_str!("../../migrations/015_general_work.sql"),
+    },
+    Migration {
+        version: 16,
+        name: "016_memory",
+        sql: include_str!("../../migrations/016_memory.sql"),
+    },
+    Migration {
+        version: 17,
+        name: "017_remote",
+        sql: include_str!("../../migrations/017_remote.sql"),
+    },
+    Migration {
+        version: 18,
+        name: "018_local_resource_quota",
+        sql: include_str!("../../migrations/018_local_resource_quota.sql"),
+    },
 ];
 
 pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;

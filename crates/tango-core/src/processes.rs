@@ -548,19 +548,22 @@ mod tests {
         std::env::set_var("TANGO_HOME", &home);
 
         reset();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let seen = hits.clone();
+        let (finished, notifications) = std::sync::mpsc::channel();
         on_finish(Arc::new(move |p: &BgProcess| {
-            // would deadlock if the listener ever ran under the table lock
-            assert!(list_processes().iter().any(|q| q.id == p.id && q.done));
-            seen.fetch_add(1, Ordering::SeqCst);
+            // This would deadlock if the listener ran under the table lock.
+            let visible = list_processes().iter().any(|q| q.id == p.id && q.done);
+            finished.send((p.id.clone(), visible)).unwrap();
         }));
         let id = start_process("exit 0", ".").expect("spawn exit 0");
-        wait_for_test(&id, Duration::from_secs(10));
-        assert_eq!(
-            hits.load(Ordering::SeqCst),
-            1,
-            "one live exit transition, one listener call"
+        // The row becomes done *before* bgresults persistence and notification.
+        // Wait for the callback itself, not just the earlier table transition.
+        let event = notifications
+            .recv_timeout(Duration::from_secs(10))
+            .expect("finish listener did not return");
+        assert_eq!(event, (id, true), "listener must see its finished row");
+        assert!(
+            notifications.try_recv().is_err(),
+            "duplicate finish notification"
         );
 
         match prev {

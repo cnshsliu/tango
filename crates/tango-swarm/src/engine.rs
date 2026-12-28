@@ -34,7 +34,10 @@ use crate::protocol::{
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
 use crate::supervisor::{ProcessJournalOp, ProcessState, SpawnedProcess, StopOutcome, Supervisor};
-use crate::upgrade::{prepare_upgrade, probe_newer_binary, read_state as read_upgrade_state, UpgradeState, EXIT_UPGRADE_RESTART};
+use crate::upgrade::{
+    prepare_upgrade, probe_newer_binary, read_state as read_upgrade_state, UpgradeState,
+    EXIT_UPGRADE_RESTART,
+};
 use crate::util::now_ms;
 
 pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade", "swarm"];
@@ -578,6 +581,9 @@ pub fn is_mutating_method(method: &str) -> bool {
         method,
         "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create"
     ) || crate::collab::is_write_method(method)
+        || crate::memory::is_write_method(method)
+        || crate::remote::is_write_method(method)
+        || method.starts_with("remote.")
         || crate::delivery::is_write_method(method)
         || matches!(method, "worker.spawn" | "worker.stop")
 }
@@ -602,6 +608,11 @@ impl Engine {
         upgrade_binary: Option<PathBuf>,
         upgrade_check_interval: Duration,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
+        let model_guard = model_proxy
+            .as_ref()
+            .map(|p| p.upstream_guard().map(Arc::new))
+            .transpose()
+            .map_err(|e| crate::lifecycle::ServerError::Store(e.to_string()))?;
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let handle_shared = shared.clone();
@@ -620,6 +631,7 @@ impl Engine {
                     backup_keep: backup_keep.max(1),
                     risk_policy,
                     model_proxy,
+                    model_guard,
                     max_frame_bytes,
                     engine_tx,
                     next_job_id: 0,
@@ -940,6 +952,7 @@ struct EngineCore {
     backup_keep: usize,
     risk_policy: crate::config::RiskPolicy,
     model_proxy: Option<crate::config::ModelProxyConfig>,
+    model_guard: Option<Arc<crate::model_proxy::UpstreamGuard>>,
     max_frame_bytes: usize,
     engine_tx: Sender<EngineMsg>,
     next_job_id: u64,
@@ -1295,7 +1308,12 @@ impl EngineCore {
                         let deadline_at_ms = now + grace_ms;
                         let result = self.commit_write(Actor::runtime(), now, |tx| {
                             let mut events = Vec::new();
-                            match crate::collab::begin_upgrade_pauses(tx, now, grace_ms, &mut events) {
+                            match crate::collab::begin_upgrade_pauses(
+                                tx,
+                                now,
+                                grace_ms,
+                                &mut events,
+                            ) {
                                 Ok(paused) => Ok((paused, events)),
                                 Err(error) => {
                                     drain_error = Some(error);
@@ -1402,6 +1420,16 @@ impl EngineCore {
                 }
             }
             _ if crate::collab::is_write_method(method) => {
+                match self.run_collab_write(method, params) {
+                    Ok(value) => Handled::Response(Response::ok(id, value)),
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
+            _ if crate::remote::is_remote_method(method) => match self.run_remote(method, params) {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
+            _ if crate::memory::is_memory_method(method) => {
                 match self.run_collab_write(method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
                     Err(error) => Handled::Response(Response::err(id, error)),
@@ -1739,8 +1767,13 @@ impl EngineCore {
                 );
                 let mut resume_events = Vec::new();
                 let result = self.commit_write(Actor::runtime(), now, |tx| {
-                    crate::collab::cancel_upgrade_pauses(tx, &paused_swarms, now, &mut resume_events)
-                        .map_err(|_| StoreError::Invalid("upgrade drain resume rejected".into()))?;
+                    crate::collab::cancel_upgrade_pauses(
+                        tx,
+                        &paused_swarms,
+                        now,
+                        &mut resume_events,
+                    )
+                    .map_err(|_| StoreError::Invalid("upgrade drain resume rejected".into()))?;
                     Ok(((), resume_events))
                 });
                 let _ = result;
@@ -1764,9 +1797,7 @@ impl EngineCore {
             }),
         );
         let _ = self.commit_event(Actor::runtime(), checkpoint, now);
-        if let Err(error) =
-            self.start_upgrade_job(pending.target_version.clone(), None, None)
-        {
+        if let Err(error) = self.start_upgrade_job(pending.target_version.clone(), None, None) {
             self.log.warn(
                 "upgrade.drain_prepare_failed",
                 json!({ "error": error.message }),
@@ -1793,8 +1824,7 @@ impl EngineCore {
         let Some(candidate) = candidate else {
             return;
         };
-        let Ok(Some(target_version)) =
-            probe_newer_binary(&candidate, &self.shared.runtime_version)
+        let Ok(Some(target_version)) = probe_newer_binary(&candidate, &self.shared.runtime_version)
         else {
             return;
         };
@@ -2432,6 +2462,10 @@ impl EngineCore {
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
                 let mut events = Vec::new();
+                crate::memory::sweep_due(tx, now, &mut events)
+                    .map_err(|e| StoreError::Invalid(format!("memory sweep: {e}")))?;
+                crate::remote::sweep_remote_nodes(tx, now, &mut events)
+                    .map_err(|e| StoreError::Invalid(format!("remote sweep: {e}")))?;
                 match crate::collab::sweep_expired_leases(tx, now, &mut events) {
                     Ok(()) => match crate::collab::sweep_expired_messages(tx, now, &mut events) {
                         Ok(()) => {
@@ -2583,7 +2617,16 @@ impl EngineCore {
             .map_err(|e| e.to_string())?
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(0);
-        if limit <= 0 {
+        let local_quota_limited: bool = [
+            "local_cpu_quota",
+            "local_memory_mb_quota",
+            "local_gpu_quota",
+        ]
+        .iter()
+        .filter_map(|key| self.store().meta_get(key).ok().flatten())
+        .filter_map(|value| value.parse::<i64>().ok())
+        .any(|value| value > 0);
+        if limit <= 0 && !local_quota_limited {
             return Ok(0);
         }
         let active: i64 = self
@@ -2595,7 +2638,7 @@ impl EngineCore {
                 |r| r.get(0),
             )
             .map_err(|e| format!("active lease count: {e}"))?;
-        if active >= limit {
+        if limit > 0 && active >= limit {
             return Ok(0);
         }
         let swarms: Vec<String> = {
@@ -2786,6 +2829,13 @@ impl EngineCore {
         ))
     }
 
+    fn run_remote(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if crate::remote::is_read_method(method) {
+            return crate::remote::query(self.store().connection(), method, params);
+        }
+        self.run_collab_write(method, params)
+    }
+
     fn run_collab_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let now = now_ms();
         let policy = self.risk_policy.clone();
@@ -2794,7 +2844,14 @@ impl EngineCore {
         let result = self
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
-                match crate::collab::handle(tx, &root, method, params, now, &policy) {
+                let outcome = if crate::remote::is_write_method(method) {
+                    crate::remote::handle_scoped(tx, &root, method, params, now, &policy)
+                } else if crate::memory::is_memory_method(method) {
+                    crate::memory::handle(tx, &root, method, params, now)
+                } else {
+                    crate::reports::write(tx, &root, method, params, now, &policy)
+                };
+                match outcome {
                     Ok((value, events)) => Ok((value, events)),
                     Err(error) => {
                         rpc_error = Some(error);
@@ -2808,8 +2865,7 @@ impl EngineCore {
                 if matches!(method, "archive.prune" | "team.delete") {
                     let gc_now = now_ms();
                     let root_for_gc = self.root.clone();
-                    let refs =
-                        crate::archive::collect_referenced_object_digests(&root_for_gc);
+                    let refs = crate::archive::collect_referenced_object_digests(&root_for_gc);
                     let store = self.store_mut();
                     let _ = store.write_tx(Actor::runtime(), gc_now, |tx| {
                         for (kind, owner_id, digest) in &refs {
@@ -2822,8 +2878,7 @@ impl EngineCore {
                         }
                         Ok(((), Vec::new()))
                     });
-                    let _ = crate::objects::ObjectStore::new(&root_for_gc)
-                        .gc(store, gc_now, 0);
+                    let _ = crate::objects::ObjectStore::new(&root_for_gc).gc(store, gc_now, 0);
                 }
                 Ok(value)
             }
@@ -4140,6 +4195,11 @@ impl EngineCore {
             },
         );
         let tx = self.engine_tx.clone();
+        // A single admission window covers every swarm and every retry.
+        let guard = self
+            .model_guard
+            .clone()
+            .expect("configured model proxy has a guard");
         let meta = ModelJobMeta {
             action_id: action_id.clone(),
             swarm_id,
@@ -4172,6 +4232,7 @@ impl EngineCore {
                         .map_err(|_| {
                             RpcError::new(ErrorCode::Conflict, "invalid model proxy target")
                         })?
+                        .with_guard(Arc::clone(&guard))
                         .with_timeouts(
                             Duration::from_millis(config.connect_timeout_ms),
                             Duration::from_millis(config.read_timeout_ms),
@@ -4187,45 +4248,30 @@ impl EngineCore {
                     let expected_member = upstream_request.member_id.clone();
                     let expected_task = upstream_request.task_id.clone();
                     let expected_lease = upstream_request.lease_id.clone();
-                    let mut attempts = 0usize;
-                    let reply_result = loop {
-                        attempts += 1;
-                        let result =
-                            crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
-                                if seen.member_id == expected_member
-                                    && seen.task_id == expected_task
-                                    && seen.lease_id == expected_lease
-                                {
-                                    Ok(())
-                                } else {
-                                    Err(crate::model_proxy::ProxyError::unauthorized(
-                                        "model identity mismatch",
-                                    ))
-                                }
-                            });
-                        match result {
-                            Ok(reply) if matches!(reply.status, 429 | 503) && attempts < 3 => {
-                                let delay = reply
-                                    .retry_after_ms
-                                    .unwrap_or((attempts as u64).saturating_mul(50))
-                                    .min(5000);
-                                std::thread::sleep(Duration::from_millis(delay));
-                                continue;
+                    let reply_result =
+                        crate::model_proxy::proxy_sse(&upstream_request, &target, |seen| {
+                            if seen.member_id == expected_member
+                                && seen.task_id == expected_task
+                                && seen.lease_id == expected_lease
+                            {
+                                Ok(())
+                            } else {
+                                Err(crate::model_proxy::ProxyError::unauthorized(
+                                    "model identity mismatch",
+                                ))
                             }
-                            other => break other,
-                        }
-                    };
+                        });
                     let reply = reply_result.map_err(|error| {
                         let code = match error.kind {
-                                    crate::model_proxy::ProxyErrorKind::InvalidRequest => {
-                                        ErrorCode::InvalidRequest
-                                    }
-                                    crate::model_proxy::ProxyErrorKind::Unauthorized => {
-                                        ErrorCode::Forbidden
-                                    }
+                            crate::model_proxy::ProxyErrorKind::InvalidRequest => {
+                                ErrorCode::InvalidRequest
+                            }
+                            crate::model_proxy::ProxyErrorKind::Unauthorized => {
+                                ErrorCode::Forbidden
+                            }
                             crate::model_proxy::ProxyErrorKind::Cancelled => ErrorCode::Cancelled,
-                                    _ => ErrorCode::Conflict,
-                                };
+                            _ => ErrorCode::Conflict,
+                        };
                         RpcError::new(code, format!("model proxy failed: {}", error.kind))
                     })?;
                     let body_bytes = reply.body.len();

@@ -110,9 +110,9 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
             json!({ "swarmId": swarm_id, "role": role, "name": name, "capabilities": caps }),
         )
         .unwrap()["memberId"]
-        .as_str()
-        .unwrap()
-        .to_string()
+            .as_str()
+            .unwrap()
+            .to_string()
     };
 
     // Add both implementers: the two independent tasks are dispatched in parallel.
@@ -121,7 +121,9 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
     let reviewer = add_member("reviewer", "reviewer-1", json!(["review"]));
     let tester = add_member("tester", "tester-1", json!(["test"]));
 
-    let tasks = c.request("task.list", json!({ "swarmId": swarm_id })).unwrap();
+    let tasks = c
+        .request("task.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
     let status_of = |id: &str| -> String {
         tasks["tasks"]
             .as_array()
@@ -141,6 +143,18 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
         .unwrap();
     assert_eq!(coordinator["activeLeases"], 2);
 
+    // The first parser is defective. The reviewer must execute the failing
+    // check before the scheduler can dispatch the corrected attempt.
+    const IMPLEMENT: &str = r#"set -eu
+        if test "$TANGO_TASK_TITLE" = 'implement alpha module'; then
+            printf 'alpha-v1\n' > alpha.txt
+            guard=''
+            if test "$TANGO_TASK_ATTEMPT" -gt 1; then guard='if (*s<48 || *s>57) return -1;'; fi
+            echo "int parse(const char*s){int v=0; if(!*s)return -1; for(;*s;s++){ $guard if(v>999)return -1; v=v*10+*s-48;} return v;}" > parse.c
+        else
+            printf 'beta-v1\n' > beta.txt
+            echo 'int price(int qty){return qty<0 ? -1 : qty*3-(qty/10)*2;}' > price.c
+        fi"#;
     let commands = if cfg!(windows) {
         (
             "echo alpha-v1> alpha.txt",
@@ -150,10 +164,28 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
         )
     } else {
         (
-            "printf 'alpha-v1\\n' > alpha.txt",
-            "printf 'beta-v1\\n' > beta.txt",
-            "test -f alpha.txt -o -f beta.txt",
-            "test -f alpha.txt && test -f beta.txt && printf 'verified\\n' > verify.txt",
+            IMPLEMENT,
+            IMPLEMENT,
+            r#"set -eu
+               export TMPDIR="$PWD"
+               trap 'rm -f check.c check' EXIT
+               if test "$TANGO_TASK_TITLE" = 'implement alpha module'; then
+                 echo 'int parse(const char*); int main(void){return parse("x")!=-1 || parse("42")!=42;}' > check.c
+                 cc parse.c check.c -o check
+               else
+                 echo 'int price(int); int main(void){return price(9)!=27 || price(10)!=28;}' > check.c
+                 cc price.c check.c -o check
+               fi
+               ./check"#,
+            r#"set -eu
+               export TMPDIR="$PWD"
+               echo 'int parse(const char*); int price(int); int main(int n,char**v){return n!=2 ? 255 : price(parse(v[1]));}' > main.c
+               cc -Wall -Werror main.c parse.c price.c -o quote
+               for pair in 0:0 1:3 10:28 21:59 12a:255 10000:255; do
+                 code=0; ./quote "${pair%:*}" || code=$?; test "$code" = "${pair#*:}"
+               done
+               rm quote
+               printf 'verified\n' > verify.txt"#,
         )
     };
 
@@ -200,9 +232,10 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
             || {
                 c.request("integration.list", json!({ "swarmId": swarm_id }))
                     .map(|v| {
-                        v["queue"].as_array().map(|q| {
-                            q.len() == 3 && q.iter().all(|row| row["status"] == "merged")
-                        }).unwrap_or(false)
+                        v["queue"]
+                            .as_array()
+                            .map(|q| q.len() == 3 && q.iter().all(|row| row["status"] == "merged"))
+                            .unwrap_or(false)
                     })
                     .unwrap_or(false)
             },
@@ -210,13 +243,29 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
         ),
         "integration queue did not drain"
     );
-    assert_eq!(git(&repo, &["show", &format!("{integration_branch}:verify.txt")]), "verified");
-    assert_eq!(git(&repo, &["show", &format!("{integration_branch}:alpha.txt")]), "alpha-v1");
-    assert_eq!(git(&repo, &["show", &format!("{integration_branch}:beta.txt")]), "beta-v1");
+    assert_eq!(
+        git(
+            &repo,
+            &["show", &format!("{integration_branch}:verify.txt")]
+        ),
+        "verified"
+    );
+    assert_eq!(
+        git(&repo, &["show", &format!("{integration_branch}:alpha.txt")]),
+        "alpha-v1"
+    );
+    assert_eq!(
+        git(&repo, &["show", &format!("{integration_branch}:beta.txt")]),
+        "beta-v1"
+    );
 
     // Both medium tasks were independently reviewed, not self-approved.
-    let alpha_done = c.request("task.get", json!({ "taskId": alpha_task })).unwrap();
-    let beta_done = c.request("task.get", json!({ "taskId": beta_task })).unwrap();
+    let alpha_done = c
+        .request("task.get", json!({ "taskId": alpha_task }))
+        .unwrap();
+    let beta_done = c
+        .request("task.get", json!({ "taskId": beta_task }))
+        .unwrap();
     assert_eq!(alpha_done["task"]["status"], "completed");
     assert_eq!(alpha_done["task"]["reviewPassed"], true);
     assert_eq!(alpha_done["task"]["reviewedBy"], reviewer);
@@ -229,9 +278,10 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
             || {
                 c.request("integration.list", json!({ "swarmId": swarm_id }))
                     .map(|v| {
-                        v["queue"].as_array().map(|q| {
-                            q.len() == 3 && q.iter().all(|row| row["status"] == "merged")
-                        }).unwrap_or(false)
+                        v["queue"]
+                            .as_array()
+                            .map(|q| q.len() == 3 && q.iter().all(|row| row["status"] == "merged"))
+                            .unwrap_or(false)
                     })
                     .unwrap_or(false)
             },
@@ -285,11 +335,33 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
         "acceptance.updated",
         "swarm.completed",
     ] {
-        assert!(kinds.contains(&expected.to_string()), "missing {expected}: {kinds:?}");
+        assert!(
+            kinds.contains(&expected.to_string()),
+            "missing {expected}: {kinds:?}"
+        );
     }
 
+    #[cfg(unix)]
+    {
+        assert_eq!(alpha_done["task"]["attempt"], 2);
+        assert_eq!(beta_done["task"]["attempt"], 1);
+        assert!(
+            kinds
+                .iter()
+                .filter(|k| *k == "task.rework_required")
+                .count()
+                >= 1
+        );
+        for file in ["parse.c", "price.c", "main.c"] {
+            assert!(!git(&repo, &["show", &format!("{integration_branch}:{file}")]).is_empty());
+            assert!(!repo.join(file).exists());
+        }
+    }
     // The user's checkout and main branch are untouched by autonomous delivery.
-    assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "demo project\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("README.md")).unwrap(),
+        "demo project\n"
+    );
     assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
     assert!(!repo.join("alpha.txt").exists());
     assert!(!repo.join("beta.txt").exists());
