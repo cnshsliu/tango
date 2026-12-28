@@ -909,7 +909,8 @@ the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, 
 Approvals). The New Swarm dialog can apply a built-in, user or project team template (`template.list`
 populates it at open time) or let the Runtime auto-select one from the goal text. Runtime-managed workers can be launched with `worker.spawn` / stopped with
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
-commands in worktrees with fenced leases and renews them while commands execute. The desktop
+commands in worktrees with fenced leases: each invocation renews its lease before spawning the
+child, then keeps renewing while the command executes. The desktop
 window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as
 Bearer, CSP restricted to Tauri origins). Member-scoped Agent tool sessions (`member.session.create`/`revoke`) let workers and
 authorized members propose work, message, report progress/deliverables and complete/fail tasks via
