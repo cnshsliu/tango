@@ -317,6 +317,12 @@ pub fn post_json(
                     return Err(fail(spec, url, code, &text, *attempt));
                 }
                 let ra = crate::modelutil::retry_after_ms(res.header("retry-after"), now_ms());
+                if crate::modelutil::billing_kind(spec) == crate::modelutil::BillingKind::Quota {
+                    let text = res.into_string().unwrap_or_default();
+                    if crate::modelutil::quota_exhausted(&format!("HTTP {code} {text}")) {
+                        return Err(fail(spec, url, code, &text, *attempt));
+                    }
+                }
                 (format!("HTTP {code}"), ra)
             }
             Err(ureq::Error::Transport(t)) => {
@@ -512,14 +518,21 @@ fn stream_once(
                 Ok(emitted)
             }
             Err(message) => Err(match fold.api_error() {
-                Some((retry, reason, blocked)) => StreamFail {
-                    message,
-                    retry,
-                    reason,
-                    blocked,
-                    aborted: false,
-                    started: false,
-                },
+                Some((mut retry, reason, blocked)) => {
+                    if crate::modelutil::billing_kind(spec) == crate::modelutil::BillingKind::Quota
+                        && crate::modelutil::quota_exhausted(&message)
+                    {
+                        retry = "no";
+                    }
+                    StreamFail {
+                        message,
+                        retry,
+                        reason,
+                        blocked,
+                        aborted: false,
+                        started: false,
+                    }
+                }
                 None => StreamFail::plain(message),
             }),
         }
@@ -986,6 +999,10 @@ mod tests {
         CutMid,     // 200, one event, then the connection dies mid-body
         Flaky,      // 200, one event, then a transient error event: the body dies mid-answer
         FlakyMaybe, // 200, one event, then an error the classifier cannot place
+        Quota429,   // 429 with an explicit insufficient_quota body
+        Rate429,    // ordinary 429 with no exhaustion evidence
+        QuotaEvent, // 200 with an insufficient_quota stream error before any model event
+        RateEvent,  // 200 with an ordinary 429 stream error before any model event
         Answer,     // a complete answer
     }
 
@@ -1012,6 +1029,34 @@ mod tests {
                                 transient_error()
                             };
                             let body = flaky_body(error);
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.flush();
+                            break;
+                        }
+                        Script::Quota429 | Script::Rate429 => {
+                            let body = if matches!(script.get(n), Some(Script::Quota429)) {
+                                "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"quota exhausted\"}}"
+                            } else {
+                                "{\"error\":{\"code\":\"rate_limit\",\"message\":\"too many requests\"}}"
+                            };
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.flush();
+                            break;
+                        }
+                        Script::QuotaEvent | Script::RateEvent => {
+                            let body = if matches!(script.get(n), Some(Script::QuotaEvent)) {
+                                "data: {\"error\":{\"code\":429,\"message\":\"insufficient_quota\"}}\n\n"
+                            } else {
+                                "data: {\"error\":{\"code\":429,\"message\":\"too many requests\"}}\n\n"
+                            };
                             let _ = write!(
                                 s,
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1084,8 +1129,7 @@ mod tests {
         }
     }
 
-    fn call(base: &str, retries: f64) -> (Result<Value, StreamFail>, Vec<Value>, usize) {
-        let spec = json!({"id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k", "retries": retries});
+    fn call_spec(spec: Value) -> (Result<Value, StreamFail>, Vec<Value>, usize) {
         let req = json!({"system": "s", "messages": [], "tools": []});
         let abort = Arc::new(AtomicBool::new(false));
         let r = Request { spec: &spec, req: &req, retries: None, abort };
@@ -1093,6 +1137,10 @@ mod tests {
         let mut retries_seen = Vec::new();
         let out = stream(&r, &mut |_| events += 1, &mut |v| retries_seen.push(v));
         (out, retries_seen, events)
+    }
+
+    fn call(base: &str, retries: f64) -> (Result<Value, StreamFail>, Vec<Value>, usize) {
+        call_spec(json!({"id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k", "retries": retries}))
     }
 
     /// A `ureq::Agent` owns the connection pool, so an agent per request means a TCP handshake
@@ -1151,6 +1199,48 @@ mod tests {
         assert!(out.is_ok(), "{out:?}");
         let attempts: Vec<u64> = retries.iter().map(|r| r["attempt"].as_u64().unwrap()).collect();
         assert_eq!(attempts, vec![1, 2], "the body's retry continues the count: {retries:?}");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    #[test]
+    fn definite_quota_exhaustion_is_not_retried_but_an_ordinary_429_is() {
+        let _guard = crate::env_guard();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::Rate429, Script::Answer]);
+        let (out, retries, _) = call_spec(json!({"id":"t/m","api":"openai-completions","baseUrl":base,"apiKey":"k","retries":1,"billing":"quota"}));
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(retries.len(), 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+
+        let (base, accepted) = gateway(vec![Script::Quota429, Script::Answer]);
+        let (out, retries, _) = call_spec(json!({"id":"t/m","api":"openai-completions","baseUrl":base,"apiKey":"k","retries":3,"billing":"quota"}));
+        assert!(out.is_err());
+        assert!(retries.is_empty(), "{retries:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        std::env::remove_var("NO_PROXY");
+    }
+
+    #[test]
+    fn a_streamed_quota_error_is_not_retried() {
+        let _guard = crate::env_guard();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::QuotaEvent, Script::Answer]);
+        let (out, retries, _) = call_spec(json!({"id":"t/m","api":"openai-completions","baseUrl":base,"apiKey":"k","retries":3,"billing":"quota"}));
+        assert!(out.is_err());
+        assert!(retries.is_empty(), "{retries:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        std::env::remove_var("NO_PROXY");
+    }
+
+    #[test]
+    fn a_streamed_ordinary_429_is_retried() {
+        let _guard = crate::env_guard();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::RateEvent, Script::Answer]);
+        let (out, retries, _) = call_spec(json!({"id":"t/m","api":"openai-completions","baseUrl":base,"apiKey":"k","retries":1,"billing":"quota"}));
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(retries.len(), 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
         std::env::remove_var("NO_PROXY");
     }
 
