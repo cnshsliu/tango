@@ -219,11 +219,7 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
         ));
     }
     let base = crate::remote_presets::merge_presets(&builtin, &user);
-    let user_ids: std::collections::HashSet<String> = user
-        .iter()
-        .filter_map(|m| m["id"].as_str().map(String::from))
-        .collect();
-    let models = fold_live_catalog(base, &builtin, &user_ids, &crate::gateways::catalog_specs());
+    let models = fold_live_catalog(base, &builtin, &user, &crate::gateways::catalog_specs());
     // then the Grok login session's own list, appended rather than folded in: a login is all it
     // takes (no preset has to name those models), and an xai entry that is not in the session's
     // list (one that takes XAI_API_KEY) stays; a preset or models.json entry wins on id
@@ -295,9 +291,13 @@ pub const BACKFILL_KEYS: &[&str] = &[
 pub fn fold_live_catalog(
     base: Vec<Value>,
     presets: &[Value],
-    user_ids: &std::collections::HashSet<String>,
+    user: &[Value],
     catalog: &[Value],
 ) -> Vec<Value> {
+    let user_ids: std::collections::HashSet<String> = user
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
     let mut by_provider: std::collections::BTreeMap<String, Vec<&Value>> =
         std::collections::BTreeMap::new();
     for spec in catalog {
@@ -321,12 +321,13 @@ pub fn fold_live_catalog(
         .collect();
     // The sole user-policy exception to whole-row replacement: a gateway catalog does not
     // describe how the account is billed, so keep an explicitly annotated billing kind by id.
-    let user_billing: std::collections::HashMap<String, Value> = base
+    let user_billing: std::collections::HashMap<String, Value> = user
         .iter()
-        .filter(|m| user_ids.contains(m["id"].as_str().unwrap_or("")))
         .filter_map(|m| {
             let id = m["id"].as_str()?.to_string();
-            m.get("billing").map(|billing| (id, billing.clone()))
+            m.get("billing")
+                .filter(|billing| !billing.is_null())
+                .map(|billing| (id, billing.clone()))
         })
         .collect();
     let live_ids: std::collections::HashSet<&str> =
@@ -780,7 +781,7 @@ mod tests {
             "baseUrl":"https://hub.tknet.ai/v1","apiKey":"HUB_TKNET_API_KEY",
             "contextWindow":128000,"maxTokens":128000
         })];
-        let user = std::collections::HashSet::from(["tkhub/claude-opus-5-5".to_string()]);
+        let user = vec![json!({"id":"tkhub/claude-opus-5-5","billing":"quota"})];
         let folded = fold_live_catalog(base, &presets, &user, &catalog);
         assert_eq!(folded.len(), 1, "the models.json row is replaced, not kept beside it");
         let row = &folded[0];
@@ -818,16 +819,28 @@ mod tests {
         assert_eq!(kind("test/default"), crate::modelutil::BillingKind::Metered);
         std::fs::write(
             dir.join("models.json"),
-            json!([{"id":"test/bad","billing":"unlimited"}]).to_string(),
+            json!([{"id":"test/bad","apiKey":"my key","billing":"unlimited"}]).to_string(),
         )
         .unwrap();
         let err = try_load_models().unwrap_err();
-        assert!(err.contains("test/bad") && err.contains("billing") && err.contains("models.json"), "{err}");
+        assert!(err.contains("billing must be one of"), "billing validation must precede the apiKey check: {err}");
+        assert!(err.contains("test/bad"), "{err}");
+        assert!(err.contains(&dir.join("models.json").to_string_lossy().to_string()), "{err}");
         match prev {
             Some(v) => std::env::set_var("TANGO_HOME", v),
             None => std::env::remove_var("TANGO_HOME"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_catalog_does_not_inherit_or_add_an_unspecified_billing() {
+        let presets = vec![json!({"id":"tkhub/plan","provider":"tkhub","billing":"free"})];
+        let base = vec![json!({"id":"tkhub/plan","provider":"tkhub","billing":"free"})];
+        let user = vec![json!({"id":"tkhub/plan","provider":"tkhub","billing":null})];
+        let catalog = vec![json!({"id":"tkhub/plan","provider":"tkhub"})];
+        let folded = fold_live_catalog(base, &presets, &user, &catalog);
+        assert!(folded[0].get("billing").is_none(), "neither preset billing nor a null user value becomes policy");
     }
 
     /// A `models.json` row is only shadowed when the fetched list names its id.
@@ -838,10 +851,10 @@ mod tests {
             json!({"id":"zhipu-plan/glm-5.4","provider":"zhipu-plan"}),
         ];
         let catalog = vec![json!({"id":"ruaara/deepseek-v4.1-flash","provider":"ruaara"})];
-        let user = std::collections::HashSet::from([
-            "ruaara/qwen4-35b-a3b".to_string(),
-            "zhipu-plan/glm-5.4".to_string(),
-        ]);
+        let user = vec![
+            json!({"id":"ruaara/qwen4-35b-a3b"}),
+            json!({"id":"zhipu-plan/glm-5.4"}),
+        ];
         let folded = fold_live_catalog(base, &[], &user, &catalog);
         let ids: Vec<&str> = folded.iter().filter_map(|m| m["id"].as_str()).collect();
         assert_eq!(ids.len(), 3);
@@ -865,7 +878,7 @@ mod tests {
             json!({"id":"tknet/claude-haiku-5-5","provider":"tknet","contextWindow":128000}),
             json!({"id":"tkhub/gpt-6-sol","provider":"tkhub","contextWindow":128000}),
         ];
-        let user = std::collections::HashSet::from(["zhipu-plan/glm-5.4".to_string()]);
+        let user = vec![json!({"id":"zhipu-plan/glm-5.4"})];
         let ids: Vec<String> = fold_live_catalog(base, &presets, &user, &catalog)
             .iter()
             .map(|m| m["id"].as_str().unwrap().to_string())
@@ -884,7 +897,7 @@ mod tests {
                 json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":1000000,"cost":{"input":1.73,"output":8.65}}),
             ],
             &presets,
-            &std::collections::HashSet::new(),
+            &[],
             &catalog,
         );
         let sonnet = folded
@@ -893,6 +906,7 @@ mod tests {
             .unwrap();
         assert_eq!(sonnet["contextWindow"], 1000000);
         assert_eq!(sonnet["cost"]["input"], 1.73);
+        assert!(sonnet.get("billing").is_none());
         assert!(folded.iter().all(|m| m["id"] != "tknet/claude-fable-5-1"));
     }
 
