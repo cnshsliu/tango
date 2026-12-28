@@ -70,10 +70,12 @@ HUB_RUAARA_API_KEY=sk-tg-…
 ## 4. 覆盖与新增（models.json）
 
 `~/.tango/models.json` 与内置同 id 的条目会覆盖价格/上下文等字段；新 id 则新增。
-但有一个例外：某个有密钥的网关源（Tknet / TokenHub / Ruaara）拉到 `/models` 之后，
+但有一个替换规则：某个有密钥的网关源（Tknet / TokenHub / Ruaara）拉到 `/models` 之后，
 动态目录里同 id 的行会**整行替换** `models.json` 的那条（key 自己列出的答案优先；你在
 那一行写的 baseUrl、apiKey、价格等都不参与，也不会回填它）；拉到的清单里没有的 id 才保留
-你的条目。`models.json` 文件本身不会被改动。例子：
+你的条目。唯一例外是显式 `billing` 策略（`free` / `quota` / `metered`），它会按 id 写回动态行；
+`billing: null` 和不写该字段都不构成策略，内置 preset 的 billing 也不会冒充用户设置。
+`models.json` 文件本身不会被改动。例子：
 
 ```json
 [
@@ -85,10 +87,15 @@ HUB_RUAARA_API_KEY=sk-tg-…
     "baseUrl": "https://hub.tknet.ai/v1",
     "apiKey": "HUB_TKNET_API_KEY",
     "contextWindow": 200000,
-    "cost": { "input": 3, "output": 15 }
+    "cost": { "input": 3, "output": 15 },
+      "billing": "quota"
   }
 ]
 ```
+
+`billing` 缺省为 `metered`，非法值会指出具体模型并报错。`free` 与 `quota` 的边际成本均为零，
+即使有旧价格表也不会计费；额度模型明确报额度耗尽时，本轮改走后备模型，下一轮优先再试。
+普通 429 仍按原重试策略处理。
 
 ## 5. 常见问题
 

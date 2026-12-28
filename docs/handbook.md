@@ -35,7 +35,8 @@ the [README](../README.md) and the [reference](reference.md).
    The shipped table is `shared/builtin-models.json`, compiled into the binary. Tango does not
    fetch a remote model file. Your own `models.json` wins over a built-in preset — but when a
    keyed gateway source (Tknet / TokenHub / Ruaara) answers `/models`, a fetched row with the
-   same id replaces your `models.json` row whole (your file is not edited).
+   same id replaces your `models.json` row whole (your file is not edited), except an explicit
+   `billing` policy, which stays on the fetched row.
    If the saved model is gone, tango still opens and names it: pick another with `/model`, or add
    one in `~/.tango/models.json`. With nothing to fall back to, that same line is what it prints
    as it exits. Typing `/model` rereads `models.json`, so a model added while tango is open can
@@ -45,7 +46,11 @@ the [README](../README.md) and the [reference](reference.md).
    A model whose `apiKey` is neither an environment-variable name nor a key (a model id pasted
    into the field, a note left in it) makes every request fail as "invalid key", which reads like
    a broken model. Tango refuses such a `models.json` at once and names the model and the field,
-   so the fix is obvious: put the variable that holds the key there.
+   so the fix is obvious: put the variable that holds the key there. An optional `billing` field
+   accepts `free`, `quota`, or `metered` (the default); other values are rejected by name. Free
+   and quota models have zero marginal cost and bypass the monetary budget gate while selected.
+   When a quota model explicitly runs out of allowance, it uses a fallback for the rest of this
+   prompt and is preferred again on the next prompt.
 2. Open a project directory and run `tango`. The fullscreen TUI starts a new session there.
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
    with their durations. A markdown table in an answer is drawn as columns: each cell wraps
@@ -578,6 +583,14 @@ because tango would have to throw away the text it already showed — with one e
 first token, and that half an answer is worth nothing, so there tango clears what it showed
 (a `reset` stream event), says so on the retry line, and asks again. Any other model can opt in
 with `"retryMidStream": true` in its `models.json` row, or opt out with `false`.
+
+A model marked `"billing": "quota"` is different only when the provider explicitly says its
+allowance is exhausted (`insufficient_quota`, HTTP 402, or equivalent text): that response is not
+retried internally, including when it arrives as HTTP 429 or a stream error. The next chain model
+serves the rest of the current prompt, and the quota model is tried first again on the next prompt.
+An ordinary 429 without exhaustion evidence keeps the retry behavior above. Free and quota models
+have zero marginal cost and do not trigger the monetary budget gate while selected; a metered
+fallback is gated before its first request is sent.
 
 Work you did not ask for is quiet about all of this: session warming and a goal's done-check
 retry on their own without a retry line in the conversation — they are not your turn, and their

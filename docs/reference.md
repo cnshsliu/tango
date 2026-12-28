@@ -204,7 +204,30 @@ says so: choose one with `/model`, or add a custom model in `~/.tango/models.jso
 be selected, that same message is the line tango prints as it exits.
 A user entry can override a built-in with the same id or add any new provider/model id —
 except an id named by a keyed gateway source's live `/models` answer, which wins over the
-`models.json` row whole (see "Gateway sources" below).
+`models.json` row whole (see "Gateway sources" below). The sole policy exception is an explicit
+`billing` value, which is retained by id.
+
+**Billing kinds.** A model row may declare how it is charged:
+
+```json
+[
+  { "id": "vendor/free-model", "billing": "free" },
+  { "id": "vendor/plan-model", "billing": "quota" },
+  { "id": "vendor/paid-model", "billing": "metered" }
+]
+```
+
+Omitting `billing` means `metered`. Only `free`, `quota`, and `metered` are accepted; any other
+value is a load error naming the model and file. `free` and `quota` both have **zero marginal
+cost**, even if a stale nonzero `cost` table remains, and bypass the monetary budget gate while
+selected; token usage and request counts are still recorded. Historical metered spend is retained
+and applies again when a metered model is selected. `free` imposes no billing cap, but ordinary
+provider rate limits, timeouts and other failures still use the normal error policy. A `quota`
+model that explicitly reports an exhausted allowance is not retried internally: it uses the next
+model in the chain for the rest of the current prompt, including subsequent tool round trips, and
+is preferred again on the next prompt so a restored allowance resumes use. An ordinary 429 without
+exhaustion evidence retains the configured retry behavior. A metered model keeps the existing
+price table, budget and process-permanent dead-balance behavior.
 
 **Local inference models** live in their own file, `~/.tango/local-models.json`: tango reads it on
 every model load (start, `/model`, `tango --models`) and never merges it into `models.json`. A
@@ -238,8 +261,8 @@ start, are answered from the cache at once, and a stale or missing catalog is re
 or unreachable source never holds up startup or other commands. `tango --models` still waits for the fetch. Once that
 answer is cached, it is the list for that source: a fetched row **replaces a `models.json`
 row with the same id whole** (the key's own answer wins; the user's fields neither win nor
-backfill it), while a built-in or remote preset with the same id only adds price, context,
-reasoning and vision. A `models.json` row whose id the fetched list does not name stays
+backfill it), except that the user's explicit `billing` policy is preserved by id. A built-in
+or remote preset with the same id only adds price, context, reasoning and vision. A `models.json` row whose id the fetched list does not name stays
 untouched. The `models.json` file itself is never edited. A source
 without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
 good catalog, so the picker still works offline. A source's `/api/v1/pricing` metadata (when it
@@ -284,7 +307,7 @@ the site's HTML, not a model list, and tango does not fetch it. When a gateway's
 cache exists, that cache is the list for that source; a built-in row with the same id only
 fills in price, context, reasoning and vision. With no cache yet, this table is the list, so a start
 still has a default. Your `models.json` overrides by id, except an id a keyed gateway's live
-`/models` list names — the fetched row wins there.
+`/models` list names — the fetched row wins there, with only your explicit `billing` policy kept.
 
 When a gateway key is set, the picker asks that source's own `/models` (cache-first). A
 successful cache replaces the built-in rows for that source; the built-in price, context,
@@ -298,6 +321,8 @@ Costs follow each vendor's pricing page, including long-prompt tiers: when a req
 higher tier. The built-in tknet presets have no tiers (tknet bills its list price). In
 `models.json`, add a vendor's tiers as
 `"cost": { "input": 1, "output": 2, "tiers": [{ "above": 200000, "input": 2, "output": 4 }] }`.
+Those tables apply only to metered models: an explicit free/quota `billing` value always computes
+zero cost, regardless of any stale rates.
 
 ## Workflow modes
 
