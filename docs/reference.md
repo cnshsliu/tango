@@ -1188,13 +1188,21 @@ Cost control is therefore the harness's job, not the user's discipline:
 - **Per-call estimate** (`perCallCny`, default ¥2): before a request whose estimated cost is over
   the line, the session says so — the only cheap moment to act is *before* the request goes out.
   The estimate uses the context already in hand, so it costs nothing to make.
+- **Free and quota plans bypass the monetary gate while selected.** Their explicit
+    `billing: "free"` / `"quota"` marks mean zero marginal cost, so historical metered spend does
+    not warn or pause their requests. That history is retained and the normal gate resumes when a
+    metered model is selected again. If a free/quota primary fails over to a metered model within
+    one request, the fallback's **first** request is gated before it is sent too — the pause names
+    that fallback, not the primary that already failed. Headless warning/hard-stop semantics stay
+    the same as below.
 - **Headless runs warn, they do not block.** `tango task`, `--format json` and piped runs have
   nobody to answer a question, so the pause line only warns there; `"hard": true` (or
   `--budget-hard`) makes it stop instead. An unattended run must not park forever on a dialog.
-- **Unpriced is not free.** A model with no `cost` table shows 「未定价」/ "unpriced" rather than a
-  confident `0.00`, which used to be indistinguishable from a subscription plan whose marginal
-  cost really is zero. The gate cannot judge an unpriced model's spend, and says so instead of
-  inventing a number.
+- **Unpriced is not free.** A metered model with no `cost` table shows 「未定价」/ "unpriced"
+  rather than a confident `0.00`, which used to be indistinguishable from a subscription plan whose
+  marginal cost really is zero. The gate cannot judge an unpriced model's spend, and says so instead
+  of inventing a number. Explicit free/quota plans are different: their zero marginal cost is known,
+  not missing price information.
 - **Every amount is shown twice**, CNY first: `¥8.22 ($1.23)`. The USD figure stays the accounting
   unit (the `cost` tables are USD per million tokens), so `costUsd` in the frames, the session log
   and the TUI's own numbers keep their meaning; CNY is the conversion at `cnyRate`.
