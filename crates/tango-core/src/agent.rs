@@ -1311,7 +1311,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 Err(e) => {
                     let kind = match &e {
                         ModelError::Blocked { .. } => crate::modelutil::Switch::Next,
-                        other => crate::modelutil::switch_kind(&other.message()),
+                        other => crate::modelutil::switch_for_model(&spec, &other.message()),
                     };
                     match kind {
                         crate::modelutil::Switch::Stop => return Err(e),
@@ -4387,6 +4387,28 @@ mod tests {
         assert_eq!(a.model_stream.seen, ["m/a", "m/b"]);
         assert_eq!(a.skipped_ids(), ["m/a"]);
         assert_eq!(a.model()["id"], "m/b");
+    }
+
+    #[test]
+    fn an_exhausted_quota_model_is_benched_this_prompt_and_retried_next_prompt() {
+        let answer = |text: &str| Ok(done(json!([{"type":"text","text":text}]), "stop"));
+        let tool = Ok(done(json!([{
+            "type":"tool_call","id":"c1","name":"bash","input":{"command":"ls"}
+        }]), "tool_use"));
+        let mut a = rec_agent(
+            vec![
+                Err(ModelError::Other("m/a: HTTP 429 insufficient_quota".into())),
+                tool,
+                answer("from b"),
+                answer("a recovered"),
+            ],
+            vec![json!({"id":"m/a","billing":"quota"}), json!({"id":"m/b"})],
+        );
+        assert_eq!(text_of(&a.prompt("go", vec![], None, &mut |_| {}).unwrap()), "from b");
+        assert_eq!(a.model_stream.ids, ["m/a", "m/b", "m/b"], "the tool round stays on the fallback");
+        assert!(a.skipped_ids().is_empty(), "quota exhaustion is not a process-permanent skip");
+        assert_eq!(text_of(&a.prompt("again", vec![], None, &mut |_| {}).unwrap()), "a recovered");
+        assert_eq!(a.model_stream.ids, ["m/a", "m/b", "m/b", "m/a"]);
     }
 
     #[test]
