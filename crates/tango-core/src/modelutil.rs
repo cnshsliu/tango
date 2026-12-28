@@ -294,10 +294,27 @@ pub fn validate_billing(spec: &Value) -> Result<(), String> {
 pub fn quota_exhausted(message: &str) -> bool {
     let t = message.to_lowercase();
     let re = regex::Regex::new(
-        r"(?i)http\s*402|insufficient[\s_-]*(?:quota|balance|credits?)|(?:quota|credits?|balance)[\s_-]*(?:is\s+)?(?:exhausted|exceeded|depleted|ran\s+out|used\s+up)|balance[\s_-]*insufficient|usage exceeds this limit",
+        r"(?i)http\s*402|insufficient[\s_-]*(?:quota|balance|credits?)|(?:quota|credits?|balance)[\s_-]*(?:is\s+)?(?:exhausted|exceeded|depleted|ran\s+out|used\s+up)|balance[\s_-]*insufficient",
     )
     .unwrap();
-    re.is_match(&t)
+    if re.is_match(&t) {
+        return true;
+    }
+    // "your usage exceeds this limit" alone is ambiguous: providers also use it for request
+    // limits (input tokens, context length, invalid parameters). It counts as exhausted only
+    // with an explicit rate-limit / requests-per-day quota context and without those limits.
+    if !t.contains("usage exceeds this limit") {
+        return false;
+    }
+    if regex::Regex::new(r"input|token|prompt|context|parameter")
+        .unwrap()
+        .is_match(&t)
+    {
+        return false;
+    }
+    regex::Regex::new(r"rate[\s_-]*limit|requests?\s*(?:per|/)\s*(?:day|week|month)")
+        .unwrap()
+        .is_match(&t)
 }
 
 /// What to do with a model whose own retries are finished, given its billing. A quota model
@@ -483,6 +500,7 @@ mod switch_tests {
             "m/a: HTTP 402 insufficient balance",
             "m/a: HTTP 429 {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota\"}}",
             "m/a: HTTP 400 rate limit: your usage exceeds this limit (1000 requests/day)",
+            "m/a: HTTP 429 rate limit: your usage exceeds this limit (1000 requests/day)",
             "quota exhausted; retry tomorrow",
             "m/a: insufficient-quota",
             "insufficient balance",
@@ -517,6 +535,10 @@ mod switch_tests {
             "401 Invalid API key. Unable to retrieve balance.",
             "503 Service unavailable. Credit service timeout.",
             "400 Maximum context length exceeded. Reduce token usage.",
+            "m/a: HTTP 400 your usage exceeds this limit for input tokens",
+            "m/a: HTTP 400 maximum context length exceeded: your usage exceeds this limit",
+            "m/a: HTTP 400 invalid parameter: your usage exceeds this limit",
+            "m/a: HTTP 429 your usage exceeds this limit",
         ] {
             assert!(!quota_exhausted(miss), "{miss} is not quota exhaustion");
             assert_eq!(
