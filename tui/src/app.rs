@@ -5189,6 +5189,16 @@ impl App {
                 self.chat_last_click = None;
                 return;
             }
+            // Background completion notices are single-click disclosures. Resolve the
+            // displayed row back to its source even when another turn is folded.
+            if let Some((li, _, _)) = self.chat_line_hit(row, column, chat_y)
+                && let Some(line) = self.chat_lines().get(li)
+                && line.notice && line.call.is_some()
+            {
+                self.open_line_viewer_quiet(line.source_index);
+                self.chat_last_click = None;
+                return;
+            }
             // a click on a ⚙ sub-agent task row toggles its inline log window
             if let Some(key) = self.task_row_key_at(row, chat_y) {
                 self.toggle_task_log(&key);
@@ -6229,38 +6239,21 @@ impl App {
     /// The one-line chat notice for a live finish: ✓ for Done, ✗ for Failed/Stopped/Unknown,
     /// the display id and the redacted title — never the log. Redacted like the other
     /// notices serve sends, so a title that echoed a secret is not shown raw.
-    fn background_finish_notice(item: &BgWorkItem) -> String {
+    fn background_finish_notice(item: &BgWorkItem) -> (String, String) {
         let id = if item.id.is_empty() {
             item.uid.as_str()
         } else {
             item.id.as_str()
         };
-        let title = item.title.as_str();
-        let text = match item.status {
-            BgStatus::Done => tr!(
-                "✓ 后台 {id} 完成：{title}" | "✓ background {id} done: {title}",
-                id = id,
-                title = title
-            ),
-            BgStatus::Failed => tr!(
-                "✗ 后台 {id} 失败：{title}" | "✗ background {id} failed: {title}",
-                id = id,
-                title = title
-            ),
-            BgStatus::Stopped => tr!(
-                "✗ 后台 {id} 已停止：{title}" | "✗ background {id} stopped: {title}",
-                id = id,
-                title = title
-            ),
-            _ => tr!(
-                "✗ 后台 {id} 已结束（状态未知）：{title}"
-                    | "✗ background {id} ended (unknown status): {title}",
-                id = id,
-                title = title
-            ),
+        let head = match item.status {
+            BgStatus::Done => tr!("✓ 后台 {id} 完成：" | "✓ background {id} done: "),
+            BgStatus::Failed => tr!("✗ 后台 {id} 失败：" | "✗ background {id} failed: "),
+            BgStatus::Stopped => tr!("✗ 后台 {id} 已停止：" | "✗ background {id} stopped: "),
+            _ => tr!("✗ 后台 {id} 已结束（状态未知）：" | "✗ background {id} ended (unknown status): "),
         };
         let secrets = tango_core::redact::known_secrets();
-        tango_core::redact::redact_text(&text, &secrets)
+        (tango_core::redact::redact_text(&head, &secrets),
+         tango_core::redact::redact_text(&item.title, &secrets))
     }
 
     /// A live Background Center transition from serve's `background` frame. The item is in
@@ -6342,12 +6335,15 @@ impl App {
         }
         self.background_items.insert(uid, item);
         self.background_keep_selection(sel);
-        if let Some(text) = notice {
-            let from = self.lines.len();
+        if let Some((head, command)) = notice {
             let tone = if done { Tone::Success } else { Tone::Warning };
-            self.push(text, tone);
-            for line in &mut self.lines[from..] {
+            // Keep a single source row. `call` is available to the full viewer even
+            // at density 2, and `frame` refits the preview when the terminal resizes.
+            self.push_tool(format!("{head}{}", fit_call(&command, BRIEF_CHARS)), tone, None);
+            if let Some(line) = self.lines.last_mut() {
                 line.notice = true;
+                line.frame = Some((head, " · Ctrl+O".into()));
+                line.call = Some(command);
             }
             self.jump_to_bottom();
         }
@@ -22041,7 +22037,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let ts = if self.timestamps { 8 } else { 0 };
                     let avail =
                         width.saturating_sub(display_width(head) + display_width(tail) + ts + 1);
-                    format!("{head}{}{tail}", fit_call(call, avail))
+                    let brief = format!("{head}{}{tail}", fit_call(call, avail));
+                    if line.notice {
+                        // Even the line count and shortcut may not fit a narrow pane.
+                        fit_call(&brief, width.saturating_sub(ts + 1))
+                    } else {
+                        brief
+                    }
                 } else {
                     line.text.clone()
                 };
@@ -39512,6 +39514,39 @@ mod tests {
         assert!(serve.sent.is_empty());
     }
 
+    #[test]
+    fn bg_command_notice_collapses_and_opens_by_click_or_ctrl_o() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("build");
+        app.density = 2;
+        let command = "cd /tmp && set -euo pipefail\ncargo test --locked\necho finished";
+        for (event, status) in [("started", "running"), ("finished", "done")] {
+            app.frame(json!({"type":"background", "event":event,
+                "item":bg_item("process:125:1", "p125", "process", command, "/w", status)}), &mut serve);
+        }
+        assert_eq!(app.lines.iter().filter(|l| l.notice).count(), 1);
+        let mut term = Terminal::new(TestBackend::new(66, 18)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let lines = app.chat_lines();
+        assert!(!lines.iter().any(|l| l.text.contains("cargo test")));
+        let row = app.chat_rows.iter().position(|r| lines[r.line].text.contains("p125")).unwrap() as u16;
+        app.chat_press(row, 4);
+        app.chat_release(0, row, 4);
+        assert!(app.viewer.as_ref().expect("one click opens the command").text.contains(command));
+        app.viewer = None;
+        ctrl_key(&mut app, 'o', &mut serve);
+        assert!(app.viewer.as_ref().unwrap().text.contains(command));
+        ctrl_key(&mut app, 'o', &mut serve);
+        assert!(app.viewer.is_none());
+        let mut narrow = Terminal::new(TestBackend::new(34, 18)).unwrap();
+        narrow.draw(|f| app.draw(f)).unwrap();
+        let lines = app.chat_lines();
+        let notice = lines.iter().position(|l| l.notice).unwrap();
+        assert_eq!(app.chat_rows.iter().filter(|r| r.line == notice).count(), 1);
+    }
+
     /// A live finish serve stamped read (a done `continue` result, a task worker, a stop)
     /// stays in History: the frame updates the cache and appends its ✓/✗ notice, but never
     /// raises an unread marker or the `BG ✓n` badge — the TUI does not invent a second rule.
@@ -39908,6 +39943,18 @@ mod tests {
             std::fs::create_dir_all("/tmp/tango-shots").unwrap();
             std::fs::write(format!("/tmp/tango-shots/{name}.html"), html).unwrap();
         };
+
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("Run the release checks");
+        let command = "cd /tmp/release && set -euo pipefail\ncargo test --locked --workspace\ncargo build --release";
+        for (event, status) in [("started", "running"), ("finished", "done")] {
+            app.frame(json!({"type":"background", "event":event,
+                "item":bg_item("process:125:1", "p125", "process", command, "/w", status)}), &mut serve);
+        }
+        shot("bg-command-folded", &mut app);
+        ctrl_key(&mut app, 'o', &mut serve);
+        shot("bg-command-expanded", &mut app);
 
         // empty: the panel is open and nothing is in it
         let mut app = App::new();

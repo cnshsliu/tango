@@ -670,7 +670,7 @@ transition is an event.
 The TUI applies the frame at once, without a prompt: `started` puts the item (running) in the
 cache, the badge and the panel (no notice); `finished` updates it and appends one chat notice,
 `✓` for `done` or `✗` for `failed`/`stopped`/`unknown`,
-with the display id and the redacted title, never the log (only for a shell process or a `/bg`
+with the display id and a one-row preview of the redacted title, never the log. Single-click the notice or press Ctrl+O for the latest expandable entry to view the full redacted command; Esc closes it (only for a shell process or a `/bg`
 task: `/subagent` and `task` workers keep the serve's own richer notice — `⑂ subagent … 完成：…`
 summary, `⑂ 后台 … 完成 · … /resume …` — as the single line, so a completion never prints two). A `finished` frame for an item not
 seen live (old-history replay) updates the cache/history quietly, and a repeated `finished` frame
