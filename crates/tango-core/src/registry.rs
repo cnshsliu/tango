@@ -18,8 +18,12 @@ pub fn platform_of(m: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// A zero-cost model (input AND output priced 0). Unknown cost is NOT free.
+/// A model with zero marginal cost. Explicit free/quota plans need no rate table; a metered
+/// zero-price table also qualifies, while an unpriced metered model is not free.
 pub fn is_free_model(m: &Value) -> bool {
+    if crate::modelutil::billing_kind(m) != crate::modelutil::BillingKind::Metered {
+        return true;
+    }
     match m.get("cost") {
         Some(c) if c.is_object() => {
             c.get("input").and_then(Value::as_f64) == Some(0.0)
@@ -93,6 +97,9 @@ mod tests {
         assert!(is_free_model(&json!({"cost":{"input":0,"output":0}})));
         assert!(!is_free_model(&json!({"cost":{"input":0,"output":1}})));
         assert!(!is_free_model(&json!({})));
+        assert!(is_free_model(&json!({"billing":"free"})));
+        assert!(is_free_model(&json!({"billing":"quota","cost":{"input":1,"output":1}})));
+        assert!(!is_free_model(&json!({"billing":"metered","cost":{"input":0,"output":1}})));
     }
     #[test]
     fn api_kinds() {

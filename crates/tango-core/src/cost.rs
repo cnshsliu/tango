@@ -20,6 +20,10 @@ pub const DEFAULT_CNY_RATE: f64 = 6.66;
 /// priced-at-zero plan. A missing or null `cost` means the cost is unknown, and the UI must say
 /// 「未定价」/ "unpriced" rather than show a confident `0.00`.
 pub fn priced(spec: &Value) -> bool {
+    if crate::modelutil::billing_kind(spec) != crate::modelutil::BillingKind::Metered {
+        // Free and quota plans have a known zero marginal cost even without a rate table.
+        return true;
+    }
     spec.get("cost").is_some_and(|c| !c.is_null())
 }
 
@@ -68,6 +72,9 @@ pub fn label(usd_amount: f64, rate: f64, known: bool, zh: bool) -> String {
 }
 
 pub fn cost_usd(spec: &Value, u: &Value) -> f64 {
+    if crate::modelutil::billing_kind(spec) != crate::modelutil::BillingKind::Metered {
+        return 0.0;
+    }
     let Some(cost) = spec.get("cost") else {
         return 0.0;
     };
@@ -139,6 +146,20 @@ mod tests {
         );
         // and a normal table is priced
         assert!(priced(&json!({"cost": {"input": 1.0}})));
+    }
+
+    #[test]
+    fn free_and_quota_are_priced_zero_even_with_a_stale_price_table() {
+        for kind in ["free", "quota"] {
+            let bare = json!({"billing":kind});
+            let stale = json!({"billing":kind,"cost":{"input":100.0,"output":500.0}});
+            assert!(priced(&bare), "{kind}");
+            assert!(priced(&stale), "{kind}");
+            assert_eq!(cost_usd(&bare, &json!({"input":9000,"output":1000})), 0.0);
+            assert_eq!(cost_usd(&stale, &json!({"input":9000,"output":1000})), 0.0);
+            assert_eq!(estimate(&stale, 600_000, 8_192), 0.0);
+        }
+        assert!(!priced(&json!({"billing":"metered"})));
     }
 
     #[test]
