@@ -689,9 +689,7 @@ pub fn pick_model_with_catalogs(
     match pick_model(&models, cfg, wanted) {
         Ok(model) => Ok((models, model)),
         Err(first_error) => {
-            let keyed = crate::gateways::gateways().iter().any(|g| {
-                resolve_api_key(&serde_json::json!({"id": g.id, "apiKey": g.key_env})).is_ok()
-            });
+            let keyed = crate::gateways::any_catalog_key();
             if !keyed {
                 return Err(first_error);
             }
@@ -997,6 +995,7 @@ mod tests {
             "HUB_TKNET_API_KEY",
             "TKNET_API_KEY",
             "HUB_RUAARA_API_KEY",
+            "KIMI_CODE_API_KEY",
             "NO_PROXY",
             "no_proxy",
         ];
@@ -1011,6 +1010,7 @@ mod tests {
         std::env::set_var("HUB_TKNET_API_KEY", "hub-test-key");
         std::env::remove_var("TKNET_API_KEY");
         std::env::remove_var("HUB_RUAARA_API_KEY");
+        std::env::remove_var("KIMI_CODE_API_KEY");
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         std::env::set_var("no_proxy", "127.0.0.1,localhost");
 

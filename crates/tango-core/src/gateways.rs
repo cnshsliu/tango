@@ -1,4 +1,5 @@
-//! The three gateway sources and their live catalogs (cache-first). Mirrors src/core/gateways.ts.
+//! The three gateway sources, Kimi Code, and their live catalogs (cache-first).
+//! Mirrors src/core/gateways.ts for the three gateways; Kimi Code is a fourth live catalog.
 use crate::hygiene::est_tokens;
 use crate::paths::tango_dir;
 use serde_json::{json, Value};
@@ -12,6 +13,31 @@ pub struct Gateway {
     pub key_env: &'static str,
     /// where an account and its API key are created
     pub site: &'static str,
+}
+
+/// One live `/models` source: a gateway, or Kimi Code.
+#[derive(Clone)]
+struct CatalogSource {
+    id: &'static str,
+    label: &'static str,
+    base_url: &'static str,
+    key_env: &'static str,
+    region: &'static str,
+    /// `/models` already carries context, vision, reasoning and efforts (Kimi Code).
+    rich_models: bool,
+}
+
+impl From<Gateway> for CatalogSource {
+    fn from(g: Gateway) -> Self {
+        Self {
+            id: g.id,
+            label: g.label,
+            base_url: g.base_url,
+            key_env: g.key_env,
+            region: "gateway",
+            rich_models: false,
+        }
+    }
 }
 
 /// The context window models of a gateway's live catalog are listed with.
@@ -41,22 +67,55 @@ pub const GATEWAYS: &[Gateway] = &[
     },
 ];
 
-/// The two hub sources whose model catalog tango fetches automatically once their key is set:
-/// (key variable, hub host), in the order the startup notice names them.
-const HUB_KEYS: [(&str, &str); 2] = [
+/// Kimi Code: a coding-plan catalog, not one of the three tknet-family gateways.
+/// China endpoint; overseas is `api.kimi.ai`, which this key does not use.
+pub const KIMI_CODE: Gateway = Gateway {
+    id: "kimi-code",
+    label: "Kimi Code",
+    base_url: "https://api.kimi.com/coding/v1",
+    key_env: "KIMI_CODE_API_KEY",
+    site: "https://www.kimi.com/code",
+};
+
+/// Output cap for a Kimi Code catalog row. `/models` does not publish one; the
+/// hand-written `models.json` rows used this so a reply cannot consume the window.
+pub const KIMI_CODE_MAX_TOKENS: u64 = 32_768;
+
+/// Sources whose model catalog tango fetches automatically once their key is set:
+/// (key variable, host), in the order the startup notice names them.
+const AUTO_CATALOG_KEYS: [(&str, &str); 3] = [
     ("HUB_RUAARA_API_KEY", "hub.ruaara.com"),
     ("HUB_TKNET_API_KEY", "hub.tknet.ai"),
+    ("KIMI_CODE_API_KEY", "api.kimi.com"),
 ];
 
-/// The startup notice when a hub key is found: which hubs will load their models on their own.
-/// `(zh, en)`; `None` when neither hub key is set.
+fn catalog_sources() -> Vec<CatalogSource> {
+    let mut out: Vec<CatalogSource> = gateways().into_iter().map(CatalogSource::from).collect();
+    out.push(CatalogSource {
+        id: KIMI_CODE.id,
+        label: KIMI_CODE.label,
+        base_url: KIMI_CODE.base_url,
+        key_env: KIMI_CODE.key_env,
+        region: "cn",
+        rich_models: true,
+    });
+    out
+}
+
+/// Whether any live-catalog source has a key, including Kimi Code.
+pub fn any_catalog_key() -> bool {
+    catalog_sources()
+        .iter()
+        .any(|s| crate::config::resolve_api_key(&json!({"id": s.id, "apiKey": s.key_env})).is_ok())
+}
+
+/// The startup notice when a hub or Kimi Code key is found: which catalogs will load on their own.
+/// `(zh, en)`; `None` when none of those keys is set.
 pub fn hub_key_notice() -> Option<(String, String)> {
-    let found: Vec<(&str, &str)> = HUB_KEYS
+    let found: Vec<(&str, &str)> = AUTO_CATALOG_KEYS
         .iter()
         .copied()
-        .filter(|(env, _)| {
-            crate::env_file::env_value(env).is_some_and(|v| !v.trim().is_empty())
-        })
+        .filter(|(env, _)| crate::env_file::env_value(env).is_some_and(|v| !v.trim().is_empty()))
         .collect();
     if found.is_empty() {
         return None;
@@ -115,7 +174,10 @@ pub fn gateways() -> Vec<Gateway> {
 
 /// Which of the known sources a key variable belongs to.
 pub fn by_key_env(env: &str) -> Option<Gateway> {
-    gateways().into_iter().find(|g| g.key_env == env)
+    gateways()
+        .into_iter()
+        .find(|g| g.key_env == env)
+        .or_else(|| (env == KIMI_CODE.key_env).then_some(KIMI_CODE))
 }
 
 /// How to get a key for a known source and hand it to tango (both places it is read from).
@@ -143,6 +205,10 @@ pub fn no_key_help() -> String {
     for g in gateways() {
         m.push_str(&format!("  {:<9} {:<24} {}\n", g.label, g.site, g.key_env));
     }
+    m.push_str(&format!(
+        "  {:<9} {:<24} {}\n",
+        KIMI_CODE.label, KIMI_CODE.site, KIMI_CODE.key_env
+    ));
     m.push_str(&format!(
         "Set the variable in your system environment (export {}=..., e.g. in ~/.zshrc)\nor in tango's own env file (a line {}=... in {}).\nAny other service: add it yourself in ~/.tango/models.json (docs/reference.md, \"Model presets\").\nRun `tango --models` to see what is available.",
         gateways()[0].key_env,
@@ -226,7 +292,7 @@ pub fn catalog_specs() -> Vec<Value> {
     let cache = read_catalog_cache();
     let cfg = crate::config::load_config();
     let mut out = Vec::new();
-    for g in gateways() {
+    for g in catalog_sources() {
         let Some(c) = cache.get(g.id) else { continue };
         let Some(ids) = c["ids"].as_array() else {
             continue;
@@ -241,12 +307,14 @@ pub fn catalog_specs() -> Vec<Value> {
             if gateway_model_hidden(id, &cfg) {
                 continue;
             }
+            let meta = c["meta"].get(id);
+            if g.rich_models {
+                out.push(kimi_catalog_spec(&g, id, meta));
+                continue;
+            }
             // the gateway's own metadata when the pricing endpoint gave it: a real window, a real
             // max-output, and a real price. Falling back to the old guess only when it did not.
-            let meta = c["meta"].get(id);
-            let (window, max_out) = meta
-                .map(limits_from_meta)
-                .unwrap_or((None, None));
+            let (window, max_out) = meta.map(limits_from_meta).unwrap_or((None, None));
             let rate = crate::cost::cny_rate();
             let mut spec = json!({
                 "id": format!("{}/{id}", g.id),
@@ -257,7 +325,7 @@ pub fn catalog_specs() -> Vec<Value> {
                 "baseUrl": g.base_url,
                 "apiKey": g.key_env,
                 "contextWindow": window.unwrap_or(GATEWAY_CONTEXT_WINDOW),
-                "region": "gateway",
+                "region": g.region,
             });
             if let Some(mo) = max_out {
                 spec["maxTokens"] = json!(mo);
@@ -272,6 +340,80 @@ pub fn catalog_specs() -> Vec<Value> {
         }
     }
     out
+}
+
+/// One Kimi Code `/models` row, using the metadata that endpoint already publishes.
+fn kimi_catalog_spec(g: &CatalogSource, id: &str, meta: Option<&Value>) -> Value {
+    let window = meta
+        .and_then(|m| m["context_length"].as_u64())
+        .unwrap_or(GATEWAY_CONTEXT_WINDOW);
+    let mut spec = json!({
+        "id": format!("{}/{id}", g.id),
+        "provider": g.id,
+        "platform": g.label,
+        "model": id,
+        "api": "openai-completions",
+        "baseUrl": g.base_url,
+        "apiKey": g.key_env,
+        "contextWindow": window,
+        "maxTokens": KIMI_CODE_MAX_TOKENS,
+        "region": g.region,
+    });
+    if meta.is_some_and(|m| m["supports_reasoning"].as_bool() == Some(true)) {
+        spec["reasoning"] = json!(true);
+    }
+    if meta.is_some_and(|m| m["supports_image_in"].as_bool() == Some(true)) {
+        spec["vision"] = json!(true);
+    }
+    if let Some(efforts) = meta
+        .and_then(|m| m["efforts"].as_array())
+        .filter(|a| !a.is_empty())
+    {
+        spec["efforts"] = json!(efforts);
+    }
+    spec
+}
+
+/// Ids and per-model metadata from a Kimi Code `/models` body.
+pub fn parse_kimi_models(body: &Value) -> (Vec<String>, serde_json::Map<String, Value>) {
+    let mut ids = Vec::new();
+    let mut meta = serde_json::Map::new();
+    let Some(data) = body["data"].as_array() else {
+        return (ids, meta);
+    };
+    for m in data {
+        let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        ids.push(id.to_string());
+        let mut row = json!({});
+        if let Some(n) = m["context_length"]
+            .as_u64()
+            .or_else(|| m["limit"]["context"].as_u64())
+        {
+            row["context_length"] = json!(n);
+        }
+        if m["supports_reasoning"].as_bool() == Some(true) {
+            row["supports_reasoning"] = json!(true);
+        }
+        if m["supports_image_in"].as_bool() == Some(true) {
+            row["supports_image_in"] = json!(true);
+        }
+        let efforts = m["think_efforts"]["valid_efforts"]
+            .as_array()
+            .or_else(|| m["reasoning"]["effort"]["valid"].as_array());
+        if let Some(a) = efforts {
+            let levels: Vec<String> = a
+                .iter()
+                .filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(String::from))
+                .collect();
+            if !levels.is_empty() {
+                row["efforts"] = json!(levels);
+            }
+        }
+        meta.insert(id.to_string(), row);
+    }
+    (ids, meta)
 }
 
 const TTL_MS: u64 = 10 * 60_000;
@@ -358,9 +500,7 @@ fn fetch_pricing(base_url: &str, key: &str) -> Result<serde_json::Map<String, Va
             })
         }
     };
-    let body: Value = res
-        .into_json()
-        .map_err(|_| "invalid JSON".to_string())?;
+    let body: Value = res.into_json().map_err(|_| "invalid JSON".to_string())?;
     let data = body["data"].as_array().ok_or("no data")?;
     let mut out = serde_json::Map::new();
     for m in data {
@@ -371,8 +511,8 @@ fn fetch_pricing(base_url: &str, key: &str) -> Result<serde_json::Map<String, Va
     Ok(out)
 }
 
-/// GET {base}/models with the key: the ids, or the fetch error text the TS side would show.
-fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
+/// GET {base}/models with the key: the JSON body, or the fetch error text the TS side would show.
+fn fetch_models_body(base_url: &str, key: &str) -> Result<Value, String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let t = std::time::Duration::from_millis(FETCH_MS);
     let agent = crate::net::agent_for(&url, t, t).timeout(t).build();
@@ -391,7 +531,12 @@ fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
             })
         }
     };
-    let body: Value = res.into_json().map_err(|e| e.to_string())?;
+    res.into_json().map_err(|e| e.to_string())
+}
+
+/// GET {base}/models with the key: the ids, or the fetch error text the TS side would show.
+fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
+    let body = fetch_models_body(base_url, key)?;
     Ok(body["data"]
         .as_array()
         .map(|a| {
@@ -427,7 +572,7 @@ pub fn catalogs_now(now: u64) -> Vec<Value> {
 
 fn catalog_statuses(now: u64, fetch: bool) -> Vec<Value> {
     let cache = std::sync::Arc::new(std::sync::Mutex::new(read_catalog_cache()));
-    let handles: Vec<_> = gateways()
+    let handles: Vec<_> = catalog_sources()
         .into_iter()
         .map(|g| {
             let cache = cache.clone();
@@ -438,11 +583,21 @@ fn catalog_statuses(now: u64, fetch: bool) -> Vec<Value> {
                 let fresh = c.as_ref().and_then(|c| crate::liveness::parse_iso_ms(c["fetchedAt"].as_str().unwrap_or(""))).map(|t| (now as f64 - t) < TTL_MS as f64).unwrap_or(false);
                 let mut error = c.as_ref().and_then(|c| c["error"].as_str()).map(String::from);
                 if let (Some(key), false, true) = (&key, fresh, fetch) {
-                    match fetch_ids(g.base_url, key) {
-                        Ok(ids) => {
+                    let fetched = if g.rich_models {
+                        fetch_models_body(g.base_url, key).map(|body| {
+                            let (ids, meta) = parse_kimi_models(&body);
+                            (ids, meta)
+                        })
+                    } else {
+                        fetch_ids(g.base_url, key).map(|ids| {
                             // the metadata is a separate endpoint and best-effort: losing it must
                             // not lose the ids, which are what the picker needs to work at all
                             let meta = fetch_pricing(g.base_url, key).unwrap_or_default();
+                            (ids, meta)
+                        })
+                    };
+                    match fetched {
+                        Ok((ids, meta)) => {
                             cache.lock().unwrap()[g.id] = json!({ "fetchedAt": crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now)), "ids": ids, "meta": meta });
                             error = None;
                         }
@@ -509,13 +664,22 @@ mod tests {
         let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
         assert!(near(cost["input"].as_f64().unwrap(), 0.4 / 6.66), "{cost}");
         assert!(near(cost["output"].as_f64().unwrap(), 1.6 / 6.66), "{cost}");
-        assert!(near(cost["cacheRead"].as_f64().unwrap(), 0.008 / 6.66), "{cost}");
-        assert!(near(cost["cacheWrite"].as_f64().unwrap(), 0.4 / 6.66), "{cost}");
+        assert!(
+            near(cost["cacheRead"].as_f64().unwrap(), 0.008 / 6.66),
+            "{cost}"
+        );
+        assert!(
+            near(cost["cacheWrite"].as_f64().unwrap(), 0.4 / 6.66),
+            "{cost}"
+        );
         // the window and the output cap come out too — this is what replaces the 128K guess
         let (window, max_out) = limits_from_meta(&m);
         assert_eq!(window, Some(1_048_576));
         assert_eq!(max_out, Some(128_000));
-        assert!(vision_from_meta(&m), "the pricing row's meta.vision is the mark");
+        assert!(
+            vision_from_meta(&m),
+            "the pricing row's meta.vision is the mark"
+        );
         assert!(!vision_from_meta(&json!({"type":"llm"})));
     }
 
@@ -524,10 +688,14 @@ mod tests {
     #[test]
     fn a_non_llm_or_unpriced_row_yields_no_table() {
         assert!(price_from_meta(&json!({"type":"image","input_mc":0.0}), 6.66).is_none());
-        assert!(price_from_meta(&json!({"type":"llm","input_mc":0.0,"output_mc":0.0}), 6.66).is_none());
+        assert!(
+            price_from_meta(&json!({"type":"llm","input_mc":0.0,"output_mc":0.0}), 6.66).is_none()
+        );
         assert!(price_from_meta(&json!({"type":"llm"}), 6.66).is_none());
         // and a table with only an output price is still a table
-        assert!(price_from_meta(&json!({"type":"llm","input_mc":0.0,"output_mc":1.0}), 6.66).is_some());
+        assert!(
+            price_from_meta(&json!({"type":"llm","input_mc":0.0,"output_mc":1.0}), 6.66).is_some()
+        );
         // no metadata: no window claimed (the caller falls back)
         let (w, mo) = limits_from_meta(&json!({"type":"llm"}));
         assert_eq!(w, None);
@@ -538,11 +706,23 @@ mod tests {
     #[test]
     fn the_pricing_url_is_at_the_site_root_not_under_v1() {
         // verified live: /v1/pricing is a 404 on both hubs; /api/v1/pricing answers
-        assert_eq!(pricing_url("https://hub.tknet.ai/v1"), "https://hub.tknet.ai/api/v1/pricing");
-        assert_eq!(pricing_url("https://hub.tknet.ai/v1/"), "https://hub.tknet.ai/api/v1/pricing");
-        assert_eq!(pricing_url("https://hub.ruaara.com/v1"), "https://hub.ruaara.com/api/v1/pricing");
+        assert_eq!(
+            pricing_url("https://hub.tknet.ai/v1"),
+            "https://hub.tknet.ai/api/v1/pricing"
+        );
+        assert_eq!(
+            pricing_url("https://hub.tknet.ai/v1/"),
+            "https://hub.tknet.ai/api/v1/pricing"
+        );
+        assert_eq!(
+            pricing_url("https://hub.ruaara.com/v1"),
+            "https://hub.ruaara.com/api/v1/pricing"
+        );
         // a base without the /v1 suffix still resolves to the root form
-        assert_eq!(pricing_url("https://example.com"), "https://example.com/api/v1/pricing");
+        assert_eq!(
+            pricing_url("https://example.com"),
+            "https://example.com/api/v1/pricing"
+        );
     }
 
     #[test]
@@ -731,7 +911,10 @@ mod tests {
             .iter()
             .find(|m| m["id"] == "ruaara/deepseek-v4.1-flash-1214-test")
             .expect("the test id is in the catalog");
-        assert_eq!(vision["vision"], true, "pricing meta.vision becomes the catalog mark");
+        assert_eq!(
+            vision["vision"], true,
+            "pricing meta.vision becomes the catalog mark"
+        );
         let text = specs
             .iter()
             .find(|m| m["id"] == "ruaara/text-only-chat")
@@ -756,10 +939,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let _g = crate::env_guard();
-        let saved: Vec<_> = ["TANGO_HOME", "TANGO_GATEWAYS_JSON", "TANGO_TEST_GW_KEY"]
-            .iter()
-            .map(|k| (*k, std::env::var_os(k)))
-            .collect();
+        let saved: Vec<_> = [
+            "TANGO_HOME",
+            "TANGO_GATEWAYS_JSON",
+            "TANGO_TEST_GW_KEY",
+            "KIMI_CODE_API_KEY",
+        ]
+        .iter()
+        .map(|k| (*k, std::env::var_os(k)))
+        .collect();
         // answers each request after 1.5s: slow, but inside the fetch timeout
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -777,6 +965,7 @@ mod tests {
         });
         std::env::set_var("TANGO_HOME", &dir);
         std::env::set_var("TANGO_TEST_GW_KEY", "k");
+        std::env::remove_var("KIMI_CODE_API_KEY");
         std::env::set_var(
             "TANGO_GATEWAYS_JSON",
             json!([{"id": "slow", "label": "Slow", "baseUrl": format!("http://{addr}/v1"), "keyEnv": "TANGO_TEST_GW_KEY"}]).to_string(),
@@ -788,13 +977,24 @@ mod tests {
         .unwrap();
         let t = std::time::Instant::now();
         let st = catalogs_now(1_800_000_000_000);
-        assert!(t.elapsed() < std::time::Duration::from_millis(500), "waited {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(500),
+            "waited {:?}",
+            t.elapsed()
+        );
         assert_eq!(st[0]["count"], 1, "the cached catalog: {st:?}");
         let ids = |v: Value| v["slow"]["ids"].clone();
-        assert_eq!(ids(read_catalog_cache()), json!(["old-model"]), "nothing fetched yet");
+        assert_eq!(
+            ids(read_catalog_cache()),
+            json!(["old-model"]),
+            "nothing fetched yet"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while ids(read_catalog_cache()) != json!(["new-model"]) {
-            assert!(std::time::Instant::now() < deadline, "the background fetch never landed");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the background fetch never landed"
+            );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         for (k, v) in saved {
@@ -806,7 +1006,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The startup notice names the hub keys that are set — both, one, or none.
+    /// The startup notice names the hub and Kimi Code keys that are set.
     #[test]
     fn hub_keys_found_give_the_startup_notice() {
         let _g = crate::env_guard();
@@ -818,6 +1018,7 @@ mod tests {
             "TANGO_ENV_FROM_FILE",
             "HUB_TKNET_API_KEY",
             "HUB_RUAARA_API_KEY",
+            "KIMI_CODE_API_KEY",
         ];
         let saved: Vec<_> = names
             .iter()
@@ -827,24 +1028,118 @@ mod tests {
         std::env::remove_var("TANGO_ENV_FROM_FILE");
         std::env::remove_var("HUB_TKNET_API_KEY");
         std::env::remove_var("HUB_RUAARA_API_KEY");
+        std::env::remove_var("KIMI_CODE_API_KEY");
         assert!(hub_key_notice().is_none(), "no hub key: no notice");
         std::env::set_var("HUB_TKNET_API_KEY", "sk-tg-one");
         let (zh, en) = hub_key_notice().unwrap();
         assert!(en.contains("Found env HUB_TKNET_API_KEY"), "{en}");
-        assert!(en.contains("load models from hub.tknet.ai automatically"), "{en}");
-        assert!(!en.contains("HUB_RUAARA_API_KEY") && !en.contains("hub.ruaara.com"), "{en}");
-        assert!(zh.contains("HUB_TKNET_API_KEY") && zh.contains("hub.tknet.ai"), "{zh}");
+        assert!(
+            en.contains("load models from hub.tknet.ai automatically"),
+            "{en}"
+        );
+        assert!(
+            !en.contains("HUB_RUAARA_API_KEY") && !en.contains("hub.ruaara.com"),
+            "{en}"
+        );
+        assert!(
+            zh.contains("HUB_TKNET_API_KEY") && zh.contains("hub.tknet.ai"),
+            "{zh}"
+        );
         std::env::set_var("HUB_RUAARA_API_KEY", "sk-tg-two");
         let (_, both) = hub_key_notice().unwrap();
         assert_eq!(
             both,
             "Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY — will load models from hub.ruaara.com / hub.tknet.ai automatically"
         );
+        std::env::set_var("KIMI_CODE_API_KEY", "sk-kimi-three");
+        let (_, all) = hub_key_notice().unwrap();
+        assert_eq!(
+            all,
+            "Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY, KIMI_CODE_API_KEY — will load models from hub.ruaara.com / hub.tknet.ai / api.kimi.com automatically"
+        );
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(k, v),
                 None => std::env::remove_var(k),
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kimi_models_body_becomes_catalog_rows() {
+        let body = json!({
+            "data": [
+                {
+                    "id": "k3.2-flash",
+                    "context_length": 1048576,
+                    "supports_reasoning": true,
+                    "supports_image_in": true,
+                    "think_efforts": {"valid_efforts": ["low", "high", "max"]}
+                },
+                {
+                    "id": "kimi-for-coding-highspeed",
+                    "context_length": 262144,
+                    "supports_reasoning": true,
+                    "supports_image_in": true
+                },
+                {
+                    "id": "k3-256k",
+                    "limit": {"context": 262144},
+                    "supports_reasoning": true,
+                    "supports_image_in": false,
+                    "reasoning": {"effort": {"valid": ["low", "high", "max"]}}
+                }
+            ]
+        });
+        let (ids, meta) = parse_kimi_models(&body);
+        assert_eq!(ids, ["k3.2-flash", "kimi-for-coding-highspeed", "k3-256k"]);
+        assert_eq!(meta["k3.2-flash"]["context_length"], 1048576);
+        assert_eq!(meta["k3.2-flash"]["efforts"], json!(["low", "high", "max"]));
+        assert!(meta["kimi-for-coding-highspeed"].get("efforts").is_none());
+        assert_eq!(meta["k3-256k"]["context_length"], 262144);
+        assert!(meta["k3-256k"].get("supports_image_in").is_none());
+
+        let dir = std::env::temp_dir().join(format!("tango-kimi-catalog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::env_guard();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        std::fs::write(
+            cache_file(),
+            json!({"kimi-code": {"fetchedAt": "2026-12-29T00:00:00.000Z", "ids": ids, "meta": meta}}).to_string(),
+        )
+        .unwrap();
+        let specs = catalog_specs();
+        let flash = specs
+            .iter()
+            .find(|m| m["id"] == "kimi-code/k3.2-flash")
+            .expect("flash");
+        assert_eq!(flash["provider"], "kimi-code");
+        assert_eq!(flash["platform"], "Kimi Code");
+        assert_eq!(flash["apiKey"], "KIMI_CODE_API_KEY");
+        assert_eq!(flash["baseUrl"], "https://api.kimi.com/coding/v1");
+        assert_eq!(flash["region"], "cn");
+        assert_eq!(flash["contextWindow"], 1048576);
+        assert_eq!(flash["maxTokens"], KIMI_CODE_MAX_TOKENS);
+        assert_eq!(flash["vision"], true);
+        assert_eq!(flash["reasoning"], true);
+        assert_eq!(flash["efforts"], json!(["low", "high", "max"]));
+        let fast = specs
+            .iter()
+            .find(|m| m["id"] == "kimi-code/kimi-for-coding-highspeed")
+            .expect("highspeed");
+        assert_eq!(fast["contextWindow"], 262144);
+        assert!(fast.get("efforts").is_none());
+        let k3256 = specs
+            .iter()
+            .find(|m| m["id"] == "kimi-code/k3-256k")
+            .expect("k3-256k");
+        assert!(k3256.get("vision").is_none() || k3256["vision"] != true);
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

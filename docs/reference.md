@@ -195,8 +195,9 @@ recommendations. `tango --models` lists these together with gateway catalogs and
 
 **No other vendor ships as a static preset.** Add another OpenAI-compatible or Anthropic-compatible
 service yourself in `~/.tango/models.json`; tango does not scan environment-variable names to infer
-providers. TokenHub and Ruaara remain built-in **gateway sources**, not hardcoded model lists: once
-their keys are set, their live `/models` catalogs are merged into the picker as described below.
+providers, except the built-in live catalogs below. TokenHub and Ruaara remain built-in **gateway
+sources**, not hardcoded model lists: once their keys are set, their live `/models` catalogs are
+merged into the picker as described below. Kimi Code works the same way from `KIMI_CODE_API_KEY`.
 
 The default model is the first available preset with a key, normally `tknet/claude-sonnet-5-5`.
 If the saved model is no longer in the catalog, tango still starts on another available model and
@@ -270,6 +271,17 @@ answers) fills each live row's context window, max output, USD price and `vision
 it the row stays at a 128k context default and no list price. Described presets keep their
 checked prices. The built-in tknet presets above remain the offline, price-checked recommendation
 and the default.
+
+**Kimi Code** is a fourth live catalog, not a tknet-family gateway. With `KIMI_CODE_API_KEY` set,
+tango asks `https://api.kimi.com/coding/v1/models` the same cache-first way and lists the answer
+as `kimi-code/…` (platform **Kimi Code**, region `cn`, OpenAI completions, key variable
+`KIMI_CODE_API_KEY`). That `/models` body already carries `context_length`, `supports_reasoning`,
+`supports_image_in` and `think_efforts.valid_efforts`, so those fields are copied onto the row;
+output is capped at 32768 because the endpoint does not publish a max. A fetched Kimi row
+replaces a `models.json` row with the same id whole, the same rule as the gateways. Without the
+key, existing `models.json` Kimi rows stay as written. `TANGO_GATEWAYS_JSON` still replaces only
+the three gateway sources; Kimi Code stays on its own key.
+
 A source's `/models` carries no type field, so a model that is not a chat model is recognised by
 its name: an id containing one of `image`, `imagine`, `seedream`, `dall-e`, `flux`, `sdxl`,
 `stable-diffusion`, `sora`, `veo`, `kling`, `tts`, `whisper`, `speech`, `audio`, `embed`, `rerank`,
@@ -283,7 +295,7 @@ If a required key is missing, model selection and `tango doctor` name the provid
 variable, and both ways to set it. For example, for Tknet either export it in your shell (and persist
 it in `~/.zshrc` if desired), or put it in tango's own env file. `tango --models` always refreshes
 the catalogs of the keyed sources first, and a start whose offline list has no keyed model (a fresh
-install holding only a TokenHub or Ruaara key) fetches them once before it selects a model:
+install holding only a TokenHub, Ruaara, or Kimi Code key) fetches them once before it selects a model:
 
 ```sh
 export TKNET_API_KEY=...
@@ -293,11 +305,13 @@ export TKNET_API_KEY=...
 
 TokenHub uses `HUB_TKNET_API_KEY` from [hub.tknet.ai](https://hub.tknet.ai), and Ruaara uses
 `HUB_RUAARA_API_KEY` from [hub.ruaara.com](https://hub.ruaara.com). Tknet keys are created at
-[tknet.ai](https://tknet.ai). The env file is reread when it changes; exported values win over it.
-When a hub key is found, tango says so at start — a TUI notice (under the splash) and a one-shot
-stderr line: `Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY — will load models from
-hub.ruaara.com / hub.tknet.ai automatically` — naming the keys present and the hubs whose
-catalogs will be fetched without further setup.
+[tknet.ai](https://tknet.ai). Kimi Code uses `KIMI_CODE_API_KEY` from
+[kimi.com/code](https://www.kimi.com/code). The env file is reread when it changes; exported values win over it.
+When a hub or Kimi Code key is found, tango says so at start — a TUI notice (under the splash) and a one-shot
+stderr line: `Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY, KIMI_CODE_API_KEY — will load models from
+hub.ruaara.com / hub.tknet.ai / api.kimi.com automatically` — naming the keys present and the
+hosts whose catalogs will be fetched without further setup. A start whose offline list has no
+keyed model also fetches Kimi Code once when `KIMI_CODE_API_KEY` is the only key.
 
 ### Builtin models
 
@@ -971,6 +985,7 @@ The ones tango reads (beyond the model keys above):
 | `TANGO_KITTY_KEYS` | the Kitty keyboard protocol switch the terminal reports |
 | `TANGO_ENV_FROM_FILE` | names the variables tango itself took from the project `.env` or `~/.tango/env` (the child runs trust the files, not a copy of it) |
 | `TKNET_API_KEY`, `HUB_TKNET_API_KEY`, `HUB_RUAARA_API_KEY` | the three gateway keys (see "Model presets") |
+| `KIMI_CODE_API_KEY` | Kimi Code live catalog (`kimi-code/…` from `https://api.kimi.com/coding/v1/models`) |
 | `TANGO_VERSION`, `TANGO_INSTALL_DIR`, `TANGO_RELEASES_URL`, `TANGO_NO_SHA`, `GITHUB_TOKEN` | the installers (README, "Install") |
 | `COLORFGBG`, `COLORTERM` | terminal background / colour capability detection (`/theme auto`, truecolor) |
 | `APPDATA`, `USERPROFILE`, `PATH`, `GOPATH` | Windows paths, the executable search, the Go toolchain (`lsp`) |
@@ -2277,7 +2292,7 @@ crates/tango-core/src/        the core: a Rust library (tango-core), no UI
   diagnostics.rs  after write/edit → project checker (tsc/pyright/ruff/go vet/cargo) → tool result
   scheduler.rs    tango task: due-check, leader lock, per-run sessions, Feishu webhook
   remote_presets.rs  the signed living preset file: fetch, verify, cache, merge
-  gateways.rs     the three gateway sources and their live /models catalogs
+  gateways.rs     the three gateway sources, Kimi Code, and their live /models catalogs
   config.rs       ~/.tango loading, key resolution, model picking
   permissions.rs  ask / auto / readonly gate on before_tool, allow rules
   hooks.rs        lifecycle hooks: matchers, the ordered runner, exit-2 blocking

@@ -23,7 +23,9 @@ the [README](../README.md) and the [reference](reference.md).
    options are in the reference's CLI section.
 1. Set one API key. tango ships with three sources — **Tknet** (`TKNET_API_KEY`, create the key at
      <https://tknet.ai>), **TokenHub** (`HUB_TKNET_API_KEY`, <https://hub.tknet.ai>) and **Ruaara**
-     (`HUB_RUAARA_API_KEY`, <https://hub.ruaara.com>). Set the variable either in your system
+     (`HUB_RUAARA_API_KEY`, <https://hub.ruaara.com>). **Kimi Code** is a fourth live catalog:
+     set `KIMI_CODE_API_KEY` (create the key at <https://www.kimi.com/code>) and tango lists
+     `kimi-code/…` from `https://api.kimi.com/coding/v1/models`. Set the variable either in your system
      environment (`export TKNET_API_KEY=...`, e.g. a line in `~/.zshrc`) or in tango's own env file
      (a `TKNET_API_KEY=...` line in `~/.tango/env`, or in a `.env` in the project folder, which
      takes precedence; `KEY=VALUE` lines, chmod 600). Those files are read
@@ -34,7 +36,7 @@ the [README](../README.md) and the [reference](reference.md).
    `tango --models` shows every preset and which variable it reads.
    The shipped table is `shared/builtin-models.json`, compiled into the binary. Tango does not
    fetch a remote model file. Your own `models.json` wins over a built-in preset — but when a
-   keyed gateway source (Tknet / TokenHub / Ruaara) answers `/models`, a fetched row with the
+   keyed gateway source (Tknet / TokenHub / Ruaara) or Kimi Code answers `/models`, a fetched row with the
    same id replaces your `models.json` row whole (your file is not edited), except an explicit
    `billing` policy, which stays on the fetched row.
    If the saved model is gone, tango still opens and names it: pick another with `/model`, or add

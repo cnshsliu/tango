@@ -49,7 +49,8 @@ a permission dialog for every risky call, session picker, model picker, time tra
 
 **💬 Every model that speaks** — Anthropic and OpenAI-compatible APIs behind one interface, with
 three hosted gateways (Tknet, TokenHub, Ruaara) whose live model catalogs merge into the picker.
-Add any other service in `~/.tango/models.json`. Local inference servers (Ollama, vLLM,
+With `KIMI_CODE_API_KEY` set, Kimi Code models are listed the same way from
+`https://api.kimi.com/coding/v1`. Add any other service in `~/.tango/models.json`. Local inference servers (Ollama, vLLM,
 llama.cpp, LM Studio …) found by the `local-models` skill land in `~/.tango/local-models.json`
 and appear as `local/…` ids. Fuzzy model matching: `sonnet` finds
 `tknet/claude-sonnet-5-5`; a saved model that disappeared never bricks a start. On a model
