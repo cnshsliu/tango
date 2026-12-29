@@ -1930,7 +1930,7 @@ fn maybe_pause_exhausted_swarm(
     .map_err(tx_err)?;
     let blocked_reason =
         "no progressable tasks remain; all remaining work is blocked by retry-exhausted tasks";
-    let hint = "call task.retry for one exhausted task (or raise its maxAttempts), then resume the Swarm; other tasks and budgets are preserved";
+    let hint = "Fix the failure, then call task.retry with an exhausted taskId to grant one attempt and resume. Launch missing workers with swarm launch. Resume alone cannot add attempts.";
     let detail = json!({
         "reason": "attempts_exhausted",
         "swarmId": swarm_id,
@@ -6208,6 +6208,12 @@ fn resume_swarm(
             }),
             Vec::new(),
         ));
+    }
+    if state == "paused" && swarm_paused_for_exhausted(tx, swarm_id)?
+        && !retry_exhausted_task_ids(tx, swarm_id)?.is_empty()
+        && !swarm_has_progressable_work(tx, swarm_id)?
+    {
+        return Err(conflict("Retries exhausted; fix the cause and use task.retry for a blocked task before resuming"));
     }
     if state == "pause_requested" {
         // Cancel a cooperative pause request; existing leases stay valid because the old worker
@@ -14777,6 +14783,9 @@ mod exhausted_retry_tests {
         assert_eq!(swarm["swarm"]["pauseReason"], "attempts_exhausted");
         assert!(swarm["swarm"]["blockedReason"].as_str().is_some());
         assert_eq!(swarm["swarm"]["pauseDetail"]["exhaustedTaskIds"][0], task_a);
+        let err = resume_swarm(&tx, &json!({"swarmId":"sw-1"}), 1_300).unwrap_err();
+        assert!(err.message.contains("task.retry"));
+        assert_eq!(swarm_detail(&tx, "sw-1")["swarm"]["state"], "paused");
         // Tasks and budgets are preserved; only the Swarm state changes.
         let a = task_detail(&tx, &task_a);
         assert_eq!(a["task"]["status"], "paused");

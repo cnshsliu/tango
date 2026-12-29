@@ -1610,6 +1610,9 @@ independent `task.review` or review-worker decision. An exhausted task with no r
 that can advance pauses the swarm. Idle assignment loops exit on `worker.assignment` returning
 `stopReason: "attempts_exhausted"` so they do not prevent that pause. `task.retry {taskId, reason?}` explicitly grants one more
 attempt, preserving history and fencing; it does not increase the monetary budget.
+When retries are exhausted and nothing can advance, the TUI pins the blocked task ID and
+`task.retry` guidance above every view. `swarm.resume` alone returns `CONFLICT` rather than
+reporting a false `running` state. Check Activity for the cause before granting another attempt.
 
 ### Protocol (v1)
 

@@ -210,9 +210,19 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
         pending,
         truncate(&goal, width.saturating_sub(58))
     );
-    lines.push(truncate(&header, width));
-    lines.push(tabs);
-    lines.push("─".repeat(width.min(120)));
+    let exhausted = data.swarm_detail.as_ref().map(|detail| &detail["swarm"])
+        .filter(|swarm| swarm["state"] == "paused" && swarm["pauseReason"] == "attempts_exhausted"
+            && swarm["swarmId"].as_str() == data.selected_swarm_id().as_deref());
+    if let Some(swarm) = exhausted {
+        let task = swarm["pauseDetail"]["exhaustedTaskIds"][0].as_str().unwrap_or("see Tasks");
+        lines.push(truncate(&format!("Paused: Retries exhausted · {task}"), width));
+        lines.push(tabs);
+        lines.push(truncate("Action: task.retry · Fix the cause, then grant one more attempt", width));
+    } else {
+        lines.push(truncate(&header, width));
+        lines.push(tabs);
+        lines.push("─".repeat(width.min(120)));
+    }
 
     let body_rows = height.saturating_sub(5);
     let selected = match data.view {
@@ -332,6 +342,8 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             ),
             width,
         ));
+    } else if exhausted.is_some() {
+        lines.push(truncate("q quit · 2 Tasks · 4 Activity · Resume alone cannot add attempts", width));
     } else {
         lines.push(truncate(
             &format!(
@@ -674,6 +686,25 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exhausted_pause_explains_intervention_on_every_tab() {
+        let mut data = TuiData::default();
+        data.swarms.push(json!({"swarmId":"sw-test", "state":"paused"}));
+        data.swarm_detail = Some(json!({"swarm":{
+            "swarmId":"sw-test", "state":"paused", "pauseReason":"attempts_exhausted",
+            "pauseDetail":{"exhaustedTaskIds":["t-failed"]}
+        }}));
+        for view in 0..4 {
+            data.view = view;
+            let rows = render_lines(&data, 80, 10);
+            assert!(rows[0].contains("Retries exhausted") && rows[0].contains("t-failed"));
+            assert!(rows[2].contains("task.retry"));
+            assert!(!rows[9].contains("pause/resume"));
+        }
+        data.swarm_detail = None;
+        assert!(!render_lines(&data, 80, 10)[0].contains("exhausted"));
+    }
 
     #[test]
     fn pinned_tabs_and_footer_survive_long_rows_and_scrolling() {
