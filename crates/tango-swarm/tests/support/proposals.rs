@@ -728,3 +728,92 @@ fn proactive_reasoning_budget_rejects_over_budget_proposals() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn risk_reports_bypass_proactive_budget_and_dedupe_repeated_alerts() {
+    let t = TestRoot::new("proposals-risk-priority");
+    let root = SwarmRoot::at(&t.path);
+    let cfg = SwarmConfig {
+        proactive_message_budget: 1,
+        ..SwarmConfig::default()
+    };
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "risk reporting", "autonomy": "autonomous", "budgetCny": 5 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "worker", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let normal = c
+        .request(
+            "proposal.create",
+            json!({"swarmId": swarm_id, "proposerMemberId": member, "kind": "report_blocker",
+                   "payload": {"blocker": "build is red"}}),
+        )
+        .unwrap();
+    assert_eq!(normal["priority"], 0);
+    let over_budget = c
+        .request(
+            "proposal.create",
+            json!({"swarmId": swarm_id, "proposerMemberId": member, "kind": "report_blocker",
+                   "payload": {"blocker": "another blocker"}}),
+        )
+        .unwrap_err();
+    assert_eq!(over_budget.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    let risk = c
+        .request(
+            "proposal.create",
+            json!({"swarmId": swarm_id, "proposerMemberId": member, "kind": "report_risk",
+                   "payload": {"summary": "credential leaked in log"}}),
+        )
+        .unwrap();
+    assert_eq!(risk["priority"], 10);
+    assert_eq!(risk["highPriority"], true);
+    let risk_id = risk["proposalId"].as_str().unwrap().to_string();
+
+    // Repeated identical risk alerts merge into one record instead of flooding notifications.
+    let duplicate = c
+        .request(
+            "proposal.create",
+            json!({"swarmId": swarm_id, "proposerMemberId": member, "kind": "report_risk",
+                   "payload": {"summary": "credential leaked in log"}}),
+        )
+        .unwrap();
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["proposalId"], risk_id);
+    let list = c
+        .request("proposal.list", json!({"swarmId": swarm_id}))
+        .unwrap();
+    let risks: Vec<_> = list["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["kind"] == "report_risk")
+        .collect();
+    assert_eq!(risks.len(), 1);
+    assert_eq!(risks[0]["highPriority"], true);
+    let muted = c
+        .request(
+            "proposal.decide",
+            json!({"proposalId": risk_id, "decision": "mute", "reason": "tracked in incident channel"}),
+        )
+        .unwrap();
+    assert_eq!(muted["status"], "muted");
+
+    c.request("runtime.shutdown", json!({"graceMs": 500})).unwrap();
+    srv.wait().unwrap();
+}

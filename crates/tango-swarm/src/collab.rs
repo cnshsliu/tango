@@ -8762,6 +8762,12 @@ fn create_proposal(
     if !payload.is_object() {
         return Err(invalid("proposal payload must be an object"));
     }
+    let is_risk_report = kind == "report_risk";
+    let priority = if is_risk_report {
+        opt_i64(object, "priority", 10)?.max(10)
+    } else {
+        opt_i64(object, "priority", 0)?
+    };
     let task_id = opt_str(object, "taskId").map(str::to_string);
     let related = string_list(object.get("relatedTaskIds"), "relatedTaskIds")?;
     for id in task_id.iter().chain(related.iter()) {
@@ -8785,7 +8791,7 @@ fn create_proposal(
         .optional()
         .map_err(internal)?
         .unwrap_or(0);
-    if budget > 0 {
+    if !is_risk_report && budget > 0 {
         let used: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE swarm_id=?1 AND intent='proposal'",
@@ -8809,7 +8815,7 @@ fn create_proposal(
         .map_err(internal)?
         .and_then(|value| value.parse::<f64>().ok())
         .unwrap_or(0.0);
-    if reasoning_budget > 0.0 {
+    if !is_risk_report && reasoning_budget > 0.0 {
         let requested = payload
             .get("estimatedCostCny")
             .and_then(Value::as_f64)
@@ -8838,11 +8844,6 @@ fn create_proposal(
             )));
         }
     }
-    let priority = if kind == "report_risk" {
-        opt_i64(object, "priority", 10)?.max(10)
-    } else {
-        opt_i64(object, "priority", 0)?
-    };
     // Workspace feature unification can enable serde_json/preserve_order.
     // Object insertion order, including nested fields, is not proposal identity.
     let mut canonical = payload.clone();
@@ -8924,6 +8925,7 @@ fn create_proposal(
         "payload": payload,
         "contentDigest": digest,
         "priority": priority,
+        "highPriority": is_risk_report,
         "status": "open",
         "createdAtMs": now_ms,
         "updatedAtMs": now_ms,
@@ -9021,6 +9023,7 @@ fn create_proposal(
             "relatedTaskIds": related,
             "contentDigest": digest,
             "priority": priority,
+            "highPriority": is_risk_report,
             "status": "open",
             "routedMembers": routed,
         }),
@@ -9031,6 +9034,7 @@ fn create_proposal(
             "status": "open",
             "duplicate": false,
             "priority": priority,
+            "highPriority": is_risk_report,
             "routedMembers": routed,
         }),
         vec![event],

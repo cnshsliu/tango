@@ -1880,7 +1880,10 @@ Proactive proposals (`proposal.create` for `share_context`, etc.) are also route
 messages to assignees/active lease holders of the related task(s), excluding the proposer, without
 broadcasting to unrelated members; the response includes `routedMembers`. Proposals remain limited
 by `proactiveMessageBudget`; summed `payload.estimatedCostCny` is bounded by
-`proactiveReasoningBudgetCny`. `propose_split` accepts only plans valid under Swarm maxAttempts,
+`proactiveReasoningBudgetCny`. `report_risk` is the safety exception: it is accepted even when
+those proactive budgets are exhausted, carries `priority >= 10` and `highPriority: true`, and is
+queued ahead of ordinary messages; identical repeat alerts dedupe into the same record and can be
+muted or escalated through `proposal.decide`. `propose_split` accepts only plans valid under Swarm maxAttempts,
 and `request_help` tasks go through normal `create_task`/dispatch validation (dependency,
 capability, grant, concurrency and hard-budget checks).
 `action.begin` accepts optional `compensationFor` linking a new compensating action to an existing
