@@ -12,7 +12,7 @@ pub struct RiskPolicy {
     pub require_approval_kinds: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelProxyConfig {
     /// Sole upstream OpenAI-compatible chat-completions endpoint.
@@ -33,6 +33,11 @@ pub struct ModelProxyConfig {
     pub max_retries: u64,
     pub retry_base_delay_ms: u64,
     pub retry_max_delay_ms: u64,
+    /// Optional billing price in CNY per million input (prompt) tokens.
+    /// Zero disables billing when both rates are zero (historical behavior).
+    pub input_price_cny_per_million_tokens: f64,
+    /// Optional billing price in CNY per million output (completion) tokens.
+    pub output_price_cny_per_million_tokens: f64,
 }
 
 impl Default for ModelProxyConfig {
@@ -51,11 +56,22 @@ impl Default for ModelProxyConfig {
             max_retries: 2,
             retry_base_delay_ms: 50,
             retry_max_delay_ms: 5_000,
+            input_price_cny_per_million_tokens: 0.0,
+            output_price_cny_per_million_tokens: 0.0,
         }
     }
 }
 
 impl ModelProxyConfig {
+    /// Billing pricing when at least one rate is positive; `None` keeps the
+    /// historical unconfigured billing behavior.
+    pub fn model_pricing(&self) -> Option<crate::model_proxy::ModelPricing> {
+        crate::model_proxy::ModelPricing::from_rates(
+            self.input_price_cny_per_million_tokens,
+            self.output_price_cny_per_million_tokens,
+        )
+    }
+
     pub(crate) fn upstream_guard(&self) -> Result<crate::model_proxy::UpstreamGuard, ConfigError> {
         use crate::model_proxy::{UpstreamAdmission, UpstreamGuard, UpstreamRetryPolicy};
         UpstreamGuard::new(
@@ -242,6 +258,22 @@ impl SwarmConfig {
                 return Err(ConfigError::Invalid(
                     "modelProxy.maxResponseBytes must be smaller than maxFrameBytes".into(),
                 ));
+            }
+            for (field, value) in [
+                (
+                    "modelProxy.inputPriceCnyPerMillionTokens",
+                    proxy.input_price_cny_per_million_tokens,
+                ),
+                (
+                    "modelProxy.outputPriceCnyPerMillionTokens",
+                    proxy.output_price_cny_per_million_tokens,
+                ),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(ConfigError::Invalid(format!(
+                        "{field} must be a finite non-negative number"
+                    )));
+                }
             }
         }
         Ok(())

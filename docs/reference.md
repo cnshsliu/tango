@@ -1593,6 +1593,24 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
 
+`swarm.modelProxy.inputPriceCnyPerMillionTokens` and `outputPriceCnyPerMillionTokens`
+are nonnegative CNY per million prompt and completion tokens. Both zero (default) leaves the
+relay unmetered. With pricing enabled the runtime checks budget before dispatch, reserves for
+concurrent requests, and charges reported SSE `usage` (full prompt rate including cached input).
+Missing usage fails closed; this is an estimate, not reconciliation with provider invoices.
+`swarm.setBudget {swarmId, budgetCny: 0}` removes a root Swarm's cap even after charges have
+accrued. `budget.status` reports `remainingCny: -1`; metering and any task/member caps remain.
+Delegated Swarms still require a positive budget within their parent allocation.
+
+`software-delivery` with a project directory waits for a fresh heartbeat from an ephemeral local
+worker before leasing work. `swarm launch <swarmId>` starts supervised tester and implementer
+agent loops with the configured relay, not a model guessed from goal text. It requires `tango`
+on PATH, an OS sandbox, and an available host-authorized secret reference. Review remains an
+independent `task.review` or review-worker decision. An exhausted task with no remaining work
+that can advance pauses the swarm. Idle assignment loops exit on `worker.assignment` returning
+`stopReason: "attempts_exhausted"` so they do not prevent that pause. `task.retry {taskId, reason?}` explicitly grants one more
+attempt, preserving history and fencing; it does not increase the monetary budget.
+
 ### Protocol (v1)
 
 Every IPC frame is one compact UTF-8 JSON object on a line (`\n` terminated); frames larger than
@@ -2085,7 +2103,7 @@ user's branch.
 CLI additions:
 
 ```text
-tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
+tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>] [--launch]
                                  [--project <dir>] [--base-ref <ref>] [--template <id|auto>]
                                  [--file <json|->] [--root <dir>]
 tango-swarm-runtime swarm define --goal <text> [--template <id|auto>] [--project <dir>]
@@ -2099,6 +2117,7 @@ tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
 tango-swarm-runtime swarm list [--json] [--root <dir>]
 tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
+tango-swarm-runtime swarm launch <swarmId> [--root <dir>]
 tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]

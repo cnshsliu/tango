@@ -58,6 +58,14 @@ struct Fixture {
 }
 
 fn setup(cfg: SwarmConfig, tag: &str) -> (TestRoot, RunningServer, Fixture) {
+    setup_with_budget(cfg, tag, 20.0)
+}
+
+fn setup_with_budget(
+    cfg: SwarmConfig,
+    tag: &str,
+    budget_cny: f64,
+) -> (TestRoot, RunningServer, Fixture) {
     let t = TestRoot::new(tag);
     let root = SwarmRoot::at(t.path.join("runtime"));
     let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
@@ -65,7 +73,7 @@ fn setup(cfg: SwarmConfig, tag: &str) -> (TestRoot, RunningServer, Fixture) {
     let swarm_id = c
         .request(
             "swarm.create",
-            json!({"goal":"model proxy","autonomy":"autonomous","budgetCny":20}),
+            json!({"goal":"model proxy","autonomy":"autonomous","budgetCny":budget_cny}),
         )
         .unwrap()["swarmId"]
         .as_str()
@@ -864,4 +872,459 @@ fn guarded_proxy_denied_authorization_never_reaches_upstream() {
     std::thread::sleep(Duration::from_millis(100));
     drop(provider);
     assert_eq!(guard.in_flight(), 0);
+}
+
+fn sse_response(sse: &str) -> String {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        sse.len(),
+        sse
+    )
+}
+
+#[test]
+fn model_request_bills_sse_usage_in_cny_and_updates_ledgers() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(sse_response(sse).as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    let var = format!("TANGO_TEST_MODEL_KEY_BILL_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-bill");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            input_price_cny_per_million_tokens: 2.0,
+            output_price_cny_per_million_tokens: 10.0,
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup_with_budget(cfg, "model-proxy-billing", 20.0);
+    register_secret(&fx.client, &fx, port, &var);
+    let result = fx
+        .client
+        .request(
+            "model.request",
+            model_params(
+                &fx,
+                json!({
+                    "model":"swarm/runtime","stream":true,"max_tokens":600,
+                    "messages":[{"role":"user","content":"bill me"}]
+                }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(result["status"], 200, "{result}");
+    provider.join().unwrap();
+    let expected_cost: f64 = 1000.0 * 2.0 / 1_000_000.0 + 500.0 * 10.0 / 1_000_000.0;
+    assert!((expected_cost - 0.007).abs() < 1e-12);
+    let status = fx
+        .client
+        .request("budget.status", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    assert!(
+        (status["spentCny"].as_f64().unwrap() - expected_cost).abs() < 1e-9,
+        "{status}"
+    );
+    assert!(
+        (status["remainingCny"].as_f64().unwrap() - (20.0 - expected_cost)).abs() < 1e-9,
+        "{status}"
+    );
+    assert!(
+        (status["members"][0]["spentCny"].as_f64().unwrap() - expected_cost).abs() < 1e-9,
+        "{status}"
+    );
+    // Removing a root cap must not erase accrued model charges.
+    fx.client.request("swarm.setBudget", json!({"swarmId":fx.swarm_id,"budgetCny":0})).unwrap();
+    let uncapped = fx.client.request("budget.status", json!({"swarmId":fx.swarm_id})).unwrap();
+    assert_eq!(uncapped["remainingCny"], -1.0);
+    assert_eq!(uncapped["spentCny"], status["spentCny"]);
+    let task_row = status["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["taskId"] == fx.task_id.as_str())
+        .unwrap();
+    assert!(
+        (task_row["spentCny"].as_f64().unwrap() - expected_cost).abs() < 1e-9,
+        "{status}"
+    );
+    let actions = fx
+        .client
+        .request("action.list", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    let action = &actions["actions"][0];
+    assert_eq!(action["result"]["inputTokens"], 1000);
+    assert_eq!(action["result"]["outputTokens"], 500);
+    assert!(
+        (action["result"]["costCny"].as_f64().unwrap() - expected_cost).abs() < 1e-9,
+        "{actions}"
+    );
+    let events = fx
+        .client
+        .request("audit.query", json!({"swarmId": fx.swarm_id, "limit": 500}))
+        .unwrap();
+    let events = events["events"].as_array().unwrap();
+    let charged = events
+        .iter()
+        .find(|e| e["kind"] == "cost.recorded")
+        .expect("cost.recorded event");
+    assert_eq!(charged["payload"]["kind"], "model");
+    assert!(
+        (charged["payload"]["amountCny"].as_f64().unwrap() - expected_cost).abs() < 1e-9,
+        "{charged}"
+    );
+    let completed = events
+        .iter()
+        .find(|e| e["kind"] == "model.request_completed")
+        .expect("model.request_completed event");
+    assert_eq!(completed["payload"]["inputTokens"], 1000);
+    assert_eq!(completed["payload"]["outputTokens"], 500);
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+#[test]
+fn model_request_missing_sse_usage_fails_closed_and_stops_task() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"free?\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(sse_response(sse).as_bytes()).unwrap();
+        stream.flush().unwrap();
+        listener
+    });
+    let var = format!("TANGO_TEST_MODEL_KEY_NOUSAGE_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-nousage");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            input_price_cny_per_million_tokens: 2.0,
+            output_price_cny_per_million_tokens: 10.0,
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup_with_budget(cfg, "model-proxy-nousage", 20.0);
+    register_secret(&fx.client, &fx, port, &var);
+    let err = fx
+        .client
+        .request(
+            "model.request",
+            model_params(
+                &fx,
+                json!({
+                    "model":"swarm/runtime","stream":true,"max_tokens":64,
+                    "messages":[{"role":"user","content":"no usage"}]
+                }),
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert_eq!(err.details["usageMissing"], true, "{err:?}");
+    let listener = provider.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "missing usage must not trigger another upstream call"
+    );
+    let task = fx.client.request("task.get", json!({"taskId": fx.task_id})).unwrap();
+    assert_eq!(task["task"]["status"], "paused", "{task}");
+    for lease in task["leases"].as_array().unwrap() {
+        assert_eq!(lease["status"], "revoked", "{task}");
+    }
+    let status = fx
+        .client
+        .request("budget.status", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    assert_eq!(status["spentCny"], 0.0, "{status}");
+    let events = fx
+        .client
+        .request("audit.query", json!({"swarmId": fx.swarm_id, "limit": 500}))
+        .unwrap();
+    let kinds: Vec<String> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str().map(str::to_string))
+        .collect();
+    assert!(kinds.iter().any(|k| k == "model.usage_missing"), "{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "model.request_completed"), "{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "cost.recorded"), "{kinds:?}");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+#[test]
+fn model_request_checks_budget_before_contacting_upstream() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(sse_response(sse).as_bytes()).unwrap();
+        stream.flush().unwrap();
+        listener
+    });
+    let var = format!("TANGO_TEST_MODEL_KEY_EXHAUST_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-exhaust");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            input_price_cny_per_million_tokens: 1000.0,
+            output_price_cny_per_million_tokens: 1000.0,
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    // First request costs exactly 1000*1000/1e6 + 500*1000/1e6 = 1.5 CNY.
+    let (_t, srv, fx) = setup_with_budget(cfg, "model-proxy-exhaust", 1.5);
+    register_secret(&fx.client, &fx, port, &var);
+    let body = json!({
+        "model":"swarm/runtime","stream":true,"max_tokens":1000,
+        "messages":[{"role":"user","content":"spend it all"}]
+    });
+    let first = fx
+        .client
+        .request("model.request", model_params(&fx, body.clone()))
+        .unwrap();
+    assert_eq!(first["status"], 200, "{first}");
+    let status = fx
+        .client
+        .request("budget.status", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    assert!((status["spentCny"].as_f64().unwrap() - 1.5).abs() < 1e-9, "{status}");
+    let listener = provider.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Budget is exhausted: the second request must fail before upstream.
+    let err = fx
+        .client
+        .request("model.request", model_params(&fx, body))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(
+        err.message.to_lowercase().contains("budget"),
+        "{err:?}"
+    );
+    assert_eq!(err.details["budgetExhausted"], true, "{err:?}");
+    assert!(
+        listener.accept().is_err(),
+        "exhausted budget request must never reach upstream"
+    );
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+#[test]
+fn model_request_concurrent_admission_reserves_budget() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = std::sync::mpsc::channel::<()>();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        accepted_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":100}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(sse_response(sse).as_bytes()).unwrap();
+        stream.flush().unwrap();
+        listener
+    });
+    let var = format!("TANGO_TEST_MODEL_KEY_CONC_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-conc");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            input_price_cny_per_million_tokens: 1000.0,
+            output_price_cny_per_million_tokens: 1000.0,
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    // Reservation for max_tokens=1000 is ~1.0 CNY output + tiny input; two
+    // concurrent requests would together exceed the 1.3 CNY swarm cap.
+    let (t, srv, fx) = setup_with_budget(cfg, "model-proxy-conc", 1.3);
+    register_secret(&fx.client, &fx, port, &var);
+    let body = json!({
+        "model":"swarm/runtime","stream":true,"max_tokens":1000,
+        "messages":[{"role":"user","content":"concurrent"}]
+    });
+    let params = model_params(&fx, body.clone());
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let client2 = Client::connect_local(&root).unwrap();
+    let first = std::thread::spawn(move || client2.request("model.request", params));
+    accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let second = fx
+        .client
+        .request("model.request", model_params(&fx, body))
+        .unwrap_err();
+    assert_eq!(second.code, ErrorCode::Conflict, "{second:?}");
+    assert!(
+        second.message.to_lowercase().contains("budget"),
+        "{second:?}"
+    );
+    let first_result = first.join().unwrap().unwrap();
+    assert_eq!(first_result["status"], 200, "{first_result}");
+    let listener = provider.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert!(
+        listener.accept().is_err(),
+        "reserved concurrent request must not reach upstream"
+    );
+    let status = fx
+        .client
+        .request("budget.status", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    // Actual cost = 100*1000/1e6 + 100*1000/1e6 = 0.2 CNY.
+    assert!((status["spentCny"].as_f64().unwrap() - 0.2).abs() < 1e-9, "{status}");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+#[test]
+fn model_request_without_pricing_keeps_legacy_behavior_without_usage() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_request(&mut stream);
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"legacy-ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        stream.write_all(sse_response(sse).as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    let var = format!("TANGO_TEST_MODEL_KEY_LEGACY_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-legacy");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-legacy");
+    register_secret(&fx.client, &fx, port, &var);
+    let result = fx
+        .client
+        .request(
+            "model.request",
+            model_params(
+                &fx,
+                json!({
+                    "model":"swarm/runtime","stream":true,
+                    "messages":[{"role":"user","content":"no pricing"}]
+                }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(result["status"], 200, "{result}");
+    assert!(result["body"].as_str().unwrap().contains("legacy-ok"), "{result}");
+    provider.join().unwrap();
+    let status = fx
+        .client
+        .request("budget.status", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    assert_eq!(status["spentCny"], 0.0, "{status}");
+    let actions = fx
+        .client
+        .request("action.list", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    assert!(actions["actions"][0]["result"].get("costCny").is_none(), "{actions}");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+#[test]
+fn model_request_checks_task_budget_before_upstream() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let var = format!("TANGO_TEST_MODEL_KEY_TASKBUDGET_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-taskbudget");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            input_price_cny_per_million_tokens: 1000.0,
+            output_price_cny_per_million_tokens: 1000.0,
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-taskbudget");
+    register_secret(&fx.client, &fx, port, &var);
+    fx.client
+        .request(
+            "task.setBudget",
+            json!({"taskId": fx.task_id, "budgetCny": 0.5}),
+        )
+        .unwrap();
+    let err = fx
+        .client
+        .request(
+            "model.request",
+            model_params(
+                &fx,
+                json!({
+                    "model":"swarm/runtime","stream":true,"max_tokens":1000,
+                    "messages":[{"role":"user","content":"too expensive"}]
+                }),
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.to_lowercase().contains("budget"), "{err:?}");
+    assert_eq!(err.details["scope"], "task", "{err:?}");
+    assert!(
+        listener.accept().is_err(),
+        "task budget rejection must not contact upstream"
+    );
+    let status = fx
+        .client
+        .request("budget.status", json!({"swarmId": fx.swarm_id}))
+        .unwrap();
+    assert_eq!(status["spentCny"], 0.0, "{status}");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
 }

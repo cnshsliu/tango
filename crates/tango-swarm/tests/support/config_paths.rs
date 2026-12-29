@@ -367,6 +367,28 @@ fn model_proxy_config_parses_defaults_and_rejects_invalid_targets() {
     assert_eq!(proxy.model, "provider-model");
     assert_eq!(proxy.max_response_bytes, 524_288);
     assert_eq!(proxy.read_timeout_ms, 180_000);
+    assert_eq!(proxy.input_price_cny_per_million_tokens, 0.0);
+    assert_eq!(proxy.output_price_cny_per_million_tokens, 0.0);
+    assert!(proxy.model_pricing().is_none());
+
+    write_config(
+        &home,
+        &serde_json::json!({"swarm": {"modelProxy": {
+            "url": "https://api.example.com/v1/chat/completions",
+            "secretName": "provider-key",
+            "model": "provider-model",
+            "inputPriceCnyPerMillionTokens": 2.5,
+            "outputPriceCnyPerMillionTokens": 10.0
+        }}})
+        .to_string(),
+    );
+    let priced = SwarmConfig::load_from_home(&home).unwrap();
+    let proxy = priced.model_proxy.expect("model proxy configured");
+    assert_eq!(proxy.input_price_cny_per_million_tokens, 2.5);
+    assert_eq!(proxy.output_price_cny_per_million_tokens, 10.0);
+    let pricing = proxy.model_pricing().expect("pricing enabled");
+    assert_eq!(pricing.input_cny_per_million_tokens, 2.5);
+    assert_eq!(pricing.output_cny_per_million_tokens, 10.0);
 
     for bad in [
         serde_json::json!({"url": "http://api.example.com/v1", "secretName": "k", "model": "m"}),
@@ -375,6 +397,8 @@ fn model_proxy_config_parses_defaults_and_rejects_invalid_targets() {
         serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "maxResponseBytes": 2_000_000}),
         serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "maxResponseBytes": 1_048_576}),
         serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "unknown": true}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "inputPriceCnyPerMillionTokens": -1.0}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "outputPriceCnyPerMillionTokens": -0.5}),
     ] {
         write_config(&home, &serde_json::json!({"swarm": {"modelProxy": bad}}).to_string());
         assert!(SwarmConfig::load_from_home(&home).is_err(), "{bad}");

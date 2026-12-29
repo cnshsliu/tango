@@ -86,6 +86,10 @@ pub enum ProxyErrorKind {
     /// A rate/concurrency guard rejected the request without contacting the
     /// upstream (currently unused by the built-in policy, which waits).
     RateLimited,
+    /// Billing is enabled but the successful SSE response carried no valid
+    /// `usage` report; the request must fail closed instead of being charged
+    /// as zero.
+    MissingUsage,
 }
 
 impl ProxyErrorKind {
@@ -100,6 +104,7 @@ impl ProxyErrorKind {
             ProxyErrorKind::Worker => "worker",
             ProxyErrorKind::RetriesExhausted => "retries_exhausted",
             ProxyErrorKind::RateLimited => "rate_limited",
+            ProxyErrorKind::MissingUsage => "missing_usage",
         }
     }
 }
@@ -161,6 +166,10 @@ impl ProxyError {
 
     pub fn rate_limited(message: impl Into<String>) -> Self {
         Self::new(ProxyErrorKind::RateLimited, message)
+    }
+
+    pub fn missing_usage(message: impl Into<String>) -> Self {
+        Self::new(ProxyErrorKind::MissingUsage, message)
     }
 }
 
@@ -310,6 +319,104 @@ impl ProxyResponse {
     pub fn body_text_lossy(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
+}
+
+/// Token usage reported by a successful upstream SSE response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Optional CNY pricing for model-proxy requests, in CNY per million tokens.
+///
+/// Both rates default to zero, which disables billing entirely and preserves
+/// the historical proxy behavior (no budget lookups, no usage requirement).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub input_cny_per_million_tokens: f64,
+    pub output_cny_per_million_tokens: f64,
+}
+
+impl ModelPricing {
+    /// Returns `None` when both rates are zero (billing disabled).
+    pub fn from_rates(input_cny_per_million_tokens: f64, output_cny_per_million_tokens: f64) -> Option<Self> {
+        if input_cny_per_million_tokens <= 0.0 && output_cny_per_million_tokens <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            input_cny_per_million_tokens,
+            output_cny_per_million_tokens,
+        })
+    }
+
+    /// Cost of one reported usage in CNY.
+    pub fn cost_cny(&self, usage: TokenUsage) -> f64 {
+        (usage.input_tokens as f64 * self.input_cny_per_million_tokens
+            + usage.output_tokens as f64 * self.output_cny_per_million_tokens)
+            / 1_000_000.0
+    }
+}
+
+/// Extract the final `usage` report from an SSE body.
+///
+/// OpenAI-compatible streams commonly put `"usage": null` on every chunk and
+/// the real object on the final chunk, so null/absent usage is skipped and the
+/// last complete report wins. Both `prompt_tokens`/`completion_tokens` and the
+/// `input_tokens`/`output_tokens` aliases are accepted. A missing or partial
+/// report returns [`ProxyErrorKind::MissingUsage`] so callers can fail closed.
+pub fn parse_sse_usage(body: &[u8]) -> Result<TokenUsage, ProxyError> {
+    let text = String::from_utf8_lossy(body);
+    let mut usage: Option<TokenUsage> = None;
+    // Support both event-stream lines and a plain JSON document body.
+    let mut candidates: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(data) = line.strip_prefix("data:") {
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            candidates.push(data);
+        } else if line.trim_start().starts_with('{') {
+            candidates.push(line.trim());
+        }
+    }
+    if candidates.is_empty() && text.trim_start().starts_with('{') {
+        candidates.push(text.trim());
+    }
+    for candidate in candidates {
+        let Ok(value) = serde_json::from_str::<Value>(candidate) else {
+            continue;
+        };
+        let Some(report) = value.get("usage").and_then(Value::as_object) else {
+            continue;
+        };
+        let input = report
+            .get("prompt_tokens")
+            .or_else(|| report.get("input_tokens"))
+            .and_then(Value::as_u64);
+        let completion = report
+            .get("completion_tokens")
+            .or_else(|| report.get("output_tokens"))
+            .and_then(Value::as_u64);
+        let total = report.get("total_tokens").and_then(Value::as_u64);
+        let input_tokens = match input {
+            Some(value) => value,
+            None => continue,
+        };
+        let output_tokens = match (completion, total) {
+            (Some(value), Some(total)) => value.max(total.saturating_sub(input_tokens)),
+            (Some(value), None) => value,
+            (None, Some(total)) if total >= input_tokens => total - input_tokens,
+            _ => continue,
+        };
+        usage = Some(TokenUsage {
+            input_tokens,
+            output_tokens,
+        });
+    }
+    usage.ok_or_else(|| ProxyError::missing_usage("upstream SSE response has no complete usage report"))
 }
 
 /// Configured upstream model provider endpoint.
@@ -2106,5 +2213,59 @@ mod tests {
         // No guard: historical unbounded behavior.
         let plain = ProviderTarget::new("https://api.example.com/v1/chat").unwrap();
         assert!(plain.guard.is_none());
+    }
+
+    #[test]
+    fn sse_usage_parses_final_report_and_prices_in_cny() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let usage = parse_sse_usage(body.as_bytes()).unwrap();
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input_tokens: 3,
+                output_tokens: 2
+            }
+        );
+        let pricing = ModelPricing::from_rates(2.0, 10.0).unwrap();
+        assert!((pricing.cost_cny(usage) - 0.000026).abs() < 1e-12);
+
+        // input/output aliases and total_tokens fallback
+        let alias = b"data: {\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"total_tokens\":14}}\n\n";
+        assert_eq!(
+            parse_sse_usage(alias).unwrap(),
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 4
+            }
+        );
+        let total_only = b"data: {\"usage\":{\"prompt_tokens\":10,\"total_tokens\":15}}\n\n";
+        assert_eq!(
+            parse_sse_usage(total_only).unwrap(),
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 5
+            }
+        );
+        // Zero rates mean billing is disabled.
+        assert!(ModelPricing::from_rates(0.0, 0.0).is_none());
+        assert!(ModelPricing::from_rates(0.0, 1.0).is_some());
+    }
+
+    #[test]
+    fn sse_usage_missing_or_partial_fails_closed() {
+        for body in [
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":3}}\n\n",
+            "data: {\"usage\":null}\n\n",
+            "data: [DONE]\n\n",
+            "",
+        ] {
+            let error = parse_sse_usage(body.as_bytes()).unwrap_err();
+            assert_eq!(error.kind, ProxyErrorKind::MissingUsage, "{body}");
+        }
     }
 }

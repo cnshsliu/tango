@@ -31,6 +31,20 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
+fn launch_requires_proxy_before_worker_spawn() {
+    let t = TestRoot::new("launch-preflight");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = SwarmRoot::at(&t.path);
+    let out = run(&home, &root, &["swarm", "launch", "sw-test"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("modelProxy"), "{}", text(&out));
+    let out = run(&home, &root, &["swarm", "create", "--goal", "code", "--launch"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("modelProxy"), "{}", text(&out));
+}
+
+#[test]
 fn cli_connect_status_doctor_backup_stop_workflow() {
     let t = TestRoot::new("cli-flow");
     let home = t.config_home();

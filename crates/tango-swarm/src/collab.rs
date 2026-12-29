@@ -185,6 +185,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.create"
             | "task.setBudget"
             | "task.setMaxAttempts"
+            | "task.retry"
             | "task.dispatch"
             | "task.progress"
             | "task.complete"
@@ -669,6 +670,7 @@ pub fn handle(
         "task.create" => create_task(tx, params, now_ms),
         "task.setBudget" => set_task_budget(tx, params, now_ms),
         "task.setMaxAttempts" => set_task_max_attempts(tx, params, now_ms),
+        "task.retry" => retry_task(tx, params, now_ms),
         "task.dispatch" => dispatch(tx, params, now_ms),
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
@@ -1689,6 +1691,7 @@ fn finish_create_swarm(
             "state": "running",
             "integrationBranch": integration_branch,
             "criteria": normalized,
+            "workerAction": if stored_template_id == Some("software-delivery") && child_project_root.is_some() && !created_members.is_empty() && plan_tasks.is_some() { Some("swarm launch") } else { None },
             "tasks": plan_tasks.unwrap_or_default(),
             "template": template.map(|t| json!({
                 "id": t.id,
@@ -1714,6 +1717,311 @@ fn swarm_state(
     .optional()
     .map_err(internal)?
     .ok_or_else(|| not_found("swarm not found"))
+}
+
+const SWARM_PAUSE_REASON_KEY_PREFIX: &str = "swarm_pause_reason:";
+
+fn swarm_pause_reason_key(swarm_id: &str) -> String {
+    format!("{SWARM_PAUSE_REASON_KEY_PREFIX}{swarm_id}")
+}
+
+fn store_swarm_pause_detail(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    detail: &Value,
+) -> Result<(), RpcError> {
+    tx.execute(
+        "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![swarm_pause_reason_key(swarm_id), detail.to_string()],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn clear_swarm_pause_detail(tx: &Transaction<'_>, swarm_id: &str) -> Result<(), RpcError> {
+    tx.execute(
+        "DELETE FROM runtime_meta WHERE key=?1",
+        params![swarm_pause_reason_key(swarm_id)],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn load_swarm_pause_detail(conn: &Connection, swarm_id: &str) -> Result<Option<Value>, RpcError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM runtime_meta WHERE key=?1",
+            params![swarm_pause_reason_key(swarm_id)],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(raw.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+fn swarm_paused_for_exhausted(tx: &Transaction<'_>, swarm_id: &str) -> Result<bool, RpcError> {
+    Ok(load_swarm_pause_detail(tx, swarm_id)?
+        .and_then(|detail| {
+            detail
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|reason| reason == "attempts_exhausted")
+        })
+        .unwrap_or(false))
+}
+
+/// Paused tasks whose attempt count has reached their effective attempt cap.
+fn retry_exhausted_task_ids(tx: &Connection, swarm_id: &str) -> Result<Vec<String>, RpcError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT t.id FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
+             WHERE t.swarm_id=?1 AND t.status='paused' \
+               AND t.attempt >= COALESCE(t.max_attempts, s.max_attempts) \
+             ORDER BY t.created_at_ms ASC, t.id ASC",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![swarm_id], |r| r.get::<_, String>(0))
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    Ok(rows)
+}
+
+/// True when at least one task can still make progress without user intervention:
+/// an active lease, an in-flight task, an active child Swarm, or a dependency-satisfied
+/// pending/ready/rework task within its attempt and hard-budget limits.
+fn swarm_has_progressable_work(tx: &Connection, swarm_id: &str) -> Result<bool, RpcError> {
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if active_leases > 0 {
+        return Ok(true);
+    }
+    let active_children: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarms WHERE parent_swarm_id=?1 \
+             AND state IN ('running','created','pause_requested')",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if active_children > 0 {
+        return Ok(true);
+    }
+    let in_flight: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE swarm_id=?1 \
+             AND status IN ('assigned','in_progress','review')",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if in_flight > 0 {
+        return Ok(true);
+    }
+    let (swarm_budget, swarm_spent): (f64, f64) = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    if swarm_budget > 0.0 && swarm_spent >= swarm_budget - 1e-9 {
+        return Ok(false);
+    }
+    let candidates: Vec<(String, i64, i64, f64, f64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT t.id,t.attempt,COALESCE(t.max_attempts,s.max_attempts),\
+                 t.budget_cny,t.spent_cny FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
+                 WHERE t.swarm_id=?1 AND t.status IN ('pending','ready','rework') \
+                 ORDER BY t.created_at_ms ASC, t.id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![swarm_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for (task_id, attempt, max_attempts, task_budget, task_spent) in candidates {
+        if attempt >= max_attempts {
+            continue;
+        }
+        if task_budget > 0.0 && task_spent >= task_budget - 1e-9 {
+            continue;
+        }
+        if task_ready(tx, &task_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Pauses a running Swarm once no task can progress and at least one paused task has
+/// exhausted its retry allowance. Tasks, attempts, fencing history and budgets are left
+/// untouched so an explicit `task.retry` can reopen one selected task.
+fn maybe_pause_exhausted_swarm(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<bool, RpcError> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if state.as_deref() != Some("running") {
+        return Ok(false);
+    }
+    let exhausted = retry_exhausted_task_ids(tx, swarm_id)?;
+    if exhausted.is_empty() {
+        return Ok(false);
+    }
+    // Safety: never race live leases, registered writers, supervised processes or a
+    // delegation that already blocks continuation.
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if active_leases > 0 {
+        return Ok(false);
+    }
+    if active_writers(tx, swarm_id)? || supervised_writers(tx, swarm_id)? {
+        return Ok(false);
+    }
+    if delegation_block_reason(tx, swarm_id, now_ms)?.is_some() {
+        return Ok(false);
+    }
+    if swarm_has_progressable_work(tx, swarm_id)? {
+        return Ok(false);
+    }
+    let changed = tx
+        .execute(
+            "UPDATE swarms SET state='paused', pause_requested_at_ms=NULL, \
+             pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2 AND state='running'",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE swarm_members SET status='paused', updated_at_ms=?1 \
+         WHERE swarm_id=?2 AND status='busy'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let blocked_reason =
+        "no progressable tasks remain; all remaining work is blocked by retry-exhausted tasks";
+    let hint = "call task.retry for one exhausted task (or raise its maxAttempts), then resume the Swarm; other tasks and budgets are preserved";
+    let detail = json!({
+        "reason": "attempts_exhausted",
+        "swarmId": swarm_id,
+        "blockedReason": blocked_reason,
+        "exhaustedTaskIds": exhausted,
+        "actionRequired": "task.retry",
+        "hint": hint,
+        "atMs": now_ms,
+    });
+    store_swarm_pause_detail(tx, swarm_id, &detail)?;
+    events.push(NewEvent::new(
+        "swarm.paused",
+        json!({
+            "swarmId": swarm_id,
+            "state": "paused",
+            "revokedLeases": 0,
+            "reason": "attempts_exhausted",
+            "blockedReason": blocked_reason,
+            "exhaustedTaskIds": detail["exhaustedTaskIds"],
+            "actionRequired": "task.retry",
+            "hint": hint,
+            "atMs": now_ms,
+        }),
+    ));
+    Ok(true)
+}
+
+/// Reopens a Swarm that was auto-paused only because every remaining task was retry-exhausted.
+/// It never touches tasks or budgets itself; callers requeue the task(s) they selected.
+fn resume_auto_paused_swarm(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<bool, RpcError> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if state.as_deref() != Some("paused") || !swarm_paused_for_exhausted(tx, swarm_id)? {
+        return Ok(false);
+    }
+    if has_non_running_ancestor(tx, swarm_id)? {
+        return Ok(false);
+    }
+    if delegation_block_reason(tx, swarm_id, now_ms)?.is_some() {
+        return Ok(false);
+    }
+    if supervised_writers(tx, swarm_id)? || active_writers(tx, swarm_id)? {
+        return Ok(false);
+    }
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if active_leases > 0 {
+        return Ok(false);
+    }
+    let changed = tx
+        .execute(
+            "UPDATE swarms SET state='running', pause_requested_at_ms=NULL, \
+             pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2 AND state='paused'",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    clear_swarm_pause_detail(tx, swarm_id)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
+         WHERE swarm_id=?2 AND status='paused'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    events.push(NewEvent::new(
+        "swarm.resumed",
+        json!({
+            "swarmId": swarm_id,
+            "reason": "attempts_exhausted_recovered",
+            "atMs": now_ms,
+        }),
+    ));
+    Ok(true)
 }
 
 fn add_member(
@@ -3200,7 +3508,7 @@ fn set_task_budget(
     ))
 }
 
-fn task_ready(tx: &Transaction<'_>, task_id: &str) -> Result<bool, RpcError> {
+fn task_ready(tx: &Connection, task_id: &str) -> Result<bool, RpcError> {
     let unsatisfied: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on_task_id \
@@ -3237,6 +3545,15 @@ pub(crate) fn schedule_swarm_fair(
     schedule_swarm_impl(tx, swarm_id, now_ms, events, false)
 }
 
+// A generated role is not an executor. Keep explicit/manual RPC teams compatible,
+// but never burn a project template's retries before a local worker checks in.
+fn software_project(tx: &Transaction<'_>, swarm_id: &str) -> Result<bool, RpcError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM swarms WHERE id=?1 AND template_id='software-delivery' AND project_root IS NOT NULL)",
+        params![swarm_id], |r| r.get(0),
+    ).map_err(internal)
+}
+
 fn schedule_swarm_impl(
     tx: &Transaction<'_>,
     swarm_id: &str,
@@ -3244,6 +3561,7 @@ fn schedule_swarm_impl(
     events: &mut Vec<NewEvent>,
     fair_mode: bool,
 ) -> Result<(), RpcError> {
+    let needs_worker = software_project(tx, swarm_id)?;
     let (state, budget_cny, spent_cny, _max_members, max_concurrency, swarm_max_attempts) =
         swarm_state(tx, swarm_id)?;
     if !matches!(state.as_str(), "running" | "created") {
@@ -3531,11 +3849,12 @@ fn schedule_swarm_impl(
             let mut stmt = tx
                 .prepare(
                     "SELECT id,capabilities_json,role,budget_cny,spent_cny,model,allowed_dirs_json,allowed_tools_json FROM swarm_members \
-                     WHERE swarm_id=?1 AND status='idle' AND node_id IS NULL ORDER BY created_at_ms ASC, id ASC",
+                     WHERE swarm_id=?1 AND status='idle' AND node_id IS NULL \
+                     AND (NOT ?2 OR kind!='ephemeral' OR last_heartbeat_ms>=?3) ORDER BY created_at_ms ASC, id ASC",
                 )
                 .map_err(internal)?;
             let rows = stmt
-                .query_map(params![swarm_id], |r| {
+                .query_map(params![swarm_id, needs_worker, now_ms.saturating_sub(5000)], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -3629,7 +3948,11 @@ fn schedule_swarm_impl(
                         "hint": if infeasible {
                             "grant the missing capabilities to a member or adjust the task; Runtime will not widen permissions implicitly"
                         } else {
-                            "wait for a capable idle member or adjust grants/budgets"
+                            if needs_worker {
+                                "run tango-swarm-runtime swarm launch <swarmId> or check worker heartbeats, grants and budgets"
+                            } else {
+                                "wait for a capable idle member or adjust grants/budgets"
+                            }
                         },
                     }),
                 ));
@@ -3744,6 +4067,7 @@ fn schedule_swarm_impl(
             }),
         ));
     }
+    maybe_pause_exhausted_swarm(tx, swarm_id, now_ms, events)?;
     Ok(())
 }
 
@@ -4637,7 +4961,18 @@ fn heartbeat(
     if updated == 0 {
         return Err(not_found("member not found"));
     }
-    Ok((json!({ "memberId": member_id, "atMs": now_ms }), Vec::new()))
+    let ready: Option<String> = tx.query_row(
+        "SELECT swarm_id FROM swarm_members m WHERE m.id=?1 AND m.status='idle' \
+         AND EXISTS(SELECT 1 FROM tasks t WHERE t.swarm_id=m.swarm_id AND t.status='ready')",
+        params![member_id], |r| r.get(0),
+    ).optional().map_err(internal)?;
+    let mut events = Vec::new();
+    if let Some(id) = ready {
+        if software_project(tx, &id)? {
+            schedule_swarm(tx, &id, now_ms, &mut events)?;
+        }
+    }
+    Ok((json!({ "memberId": member_id, "atMs": now_ms }), events))
 }
 
 fn add_deliverable(
@@ -5175,6 +5510,7 @@ fn fail_task(
                 "maxAttempts": max_attempts,
             }),
         ));
+        maybe_pause_exhausted_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
     } else {
         schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
     }
@@ -5347,6 +5683,7 @@ fn review_task(
                 "task.attempts_exhausted",
                 json!({ "swarmId": swarm_id, "taskId": task_id, "attempts": attempt, "maxAttempts": max_attempts }),
             ));
+            maybe_pause_exhausted_swarm(tx, &swarm_id, now_ms, &mut events)?;
         }
         Ok((
             json!({ "taskId": task_id, "status": new_status, "exhausted": exhausted }),
@@ -5808,6 +6145,40 @@ fn pause_swarm(
     ))
 }
 
+fn requeue_resumable_paused_tasks(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+) -> Result<u64, RpcError> {
+    let (swarm_budget, swarm_spent, swarm_max_attempts): (f64, f64, i64) = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny,max_attempts FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(internal)?;
+    // Only tasks paused by the Swarm pause itself become pending again. Retry-exhausted
+    // tasks, hard-budget-exhausted tasks and tasks awaiting a cooperative pause ack stay
+    // exactly as they are: resuming must not grant retries or mutate budgets implicitly.
+    let changed = tx
+        .execute(
+            "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, updated_at_ms=?1 \
+             WHERE swarm_id=?2 AND status='paused' AND pause_requested_at_ms IS NULL \
+               AND attempt < COALESCE(max_attempts, ?3) \
+               AND (budget_cny <= 0 OR spent_cny < budget_cny - 1e-9) \
+               AND (?4 <= 0 OR ?5 < ?4 - 1e-9)",
+            params![
+                now_ms,
+                swarm_id,
+                swarm_max_attempts,
+                swarm_budget,
+                swarm_spent
+            ],
+        )
+        .map_err(tx_err)?;
+    Ok(changed as u64)
+}
+
 fn resume_swarm(
     tx: &Transaction<'_>,
     params: &Value,
@@ -5825,6 +6196,17 @@ fn resume_swarm(
     if supervised_writers(tx, swarm_id)? || active_writers(tx, swarm_id)? {
         return Err(conflict(
             "cannot resume until supervised workers and registered writers have stopped",
+        ));
+    }
+    if state == "running" {
+        return Ok((
+            json!({
+                "swarmId": swarm_id,
+                "state": "running",
+                "alreadyRunning": true,
+                "cascadedSwarmIds": [],
+            }),
+            Vec::new(),
         ));
     }
     if state == "pause_requested" {
@@ -5852,18 +6234,14 @@ fn resume_swarm(
                 params![now_ms, resumed_id],
             )
             .map_err(tx_err)?;
+            clear_swarm_pause_detail(tx, resumed_id)?;
             tx.execute(
                 "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
                  WHERE swarm_id=?2 AND status='paused'",
                 params![now_ms, resumed_id],
             )
             .map_err(tx_err)?;
-            tx.execute(
-                "UPDATE tasks SET status='pending', updated_at_ms=?1 \
-                 WHERE swarm_id=?2 AND status='paused'",
-                params![now_ms, resumed_id],
-            )
-            .map_err(tx_err)?;
+            requeue_resumable_paused_tasks(tx, resumed_id, now_ms)?;
         }
         let mut events = Vec::new();
         for resumed_id in &resumed {
@@ -5919,16 +6297,13 @@ fn resume_swarm(
             params![now_ms, resumed_id],
         )
         .map_err(tx_err)?;
+        clear_swarm_pause_detail(tx, resumed_id)?;
         tx.execute(
             "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE swarm_id=?2 AND status='paused'",
             params![now_ms, resumed_id],
         )
         .map_err(tx_err)?;
-        tx.execute(
-            "UPDATE tasks SET status='pending', updated_at_ms=?1 WHERE swarm_id=?2 AND status='paused'",
-            params![now_ms, resumed_id],
-        )
-        .map_err(tx_err)?;
+        requeue_resumable_paused_tasks(tx, resumed_id, now_ms)?;
     }
     let mut events = Vec::new();
     for resumed_id in &resumed {
@@ -6231,11 +6606,15 @@ fn set_swarm_max_attempts(
             .map_err(tx_err)?;
             resumed.push(json!({"taskId": task_id, "previousAttempts": attempt}));
         }
-        if !resumed.is_empty()
-            && matches!(state.as_str(), "running" | "created")
-            && !has_non_running_ancestor(tx, swarm_id)?
-        {
-            schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+        if !resumed.is_empty() && !has_non_running_ancestor(tx, swarm_id)? {
+            let can_run = if matches!(state.as_str(), "running" | "created") {
+                true
+            } else {
+                resume_auto_paused_swarm(tx, swarm_id, now_ms, &mut events)?
+            };
+            if can_run {
+                schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+            }
         }
     }
     Ok((
@@ -6297,19 +6676,22 @@ fn set_task_max_attempts(
         }),
     )];
     let mut resumed = false;
-    if status == "paused"
-        && attempt < requested
-        && matches!(swarm_state_name.as_str(), "running" | "created")
-        && !has_non_running_ancestor(tx, &swarm_id)?
-    {
-        tx.execute(
-            "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
-             updated_at_ms=?1 WHERE id=?2",
-            params![now_ms, task_id],
-        )
-        .map_err(tx_err)?;
-        resumed = true;
-        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    if status == "paused" && attempt < requested && !has_non_running_ancestor(tx, &swarm_id)? {
+        let can_run = if matches!(swarm_state_name.as_str(), "running" | "created") {
+            true
+        } else {
+            resume_auto_paused_swarm(tx, &swarm_id, now_ms, &mut events)?
+        };
+        if can_run {
+            tx.execute(
+                "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
+                 updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            resumed = true;
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        }
     }
     Ok((
         json!({
@@ -6319,6 +6701,207 @@ fn set_task_max_attempts(
             "maxAttempts": requested,
             "attempt": attempt,
             "resumed": resumed,
+        }),
+        events,
+    ))
+}
+
+fn retry_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let row: Option<(
+        String,
+        String,
+        i64,
+        Option<i64>,
+        f64,
+        f64,
+        Option<i64>,
+    )> = tx
+        .query_row(
+            "SELECT swarm_id,status,attempt,max_attempts,budget_cny,spent_cny,pause_requested_at_ms \
+             FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((
+        swarm_id,
+        status,
+        attempt,
+        task_override,
+        task_budget,
+        task_spent,
+        task_pause_requested,
+    )) = row
+    else {
+        return Err(not_found("task not found"));
+    };
+    let (
+        swarm_state_name,
+        swarm_budget,
+        swarm_spent,
+        _max_members,
+        _max_concurrency,
+        swarm_max_attempts,
+    ) = swarm_state(tx, &swarm_id)?;
+    if status != "paused" {
+        return Err(conflict(format!(
+            "task is {status}, not a paused retry-exhausted task"
+        )));
+    }
+    if task_pause_requested.is_some() {
+        return Err(conflict(
+            "task has a pending cooperative pause request; finish or cancel it before retrying",
+        ));
+    }
+    let effective_max = task_override.unwrap_or(swarm_max_attempts);
+    if attempt < effective_max {
+        return Err(conflict(format!(
+            "task is not retry-exhausted (attempt {attempt} of {effective_max})"
+        )));
+    }
+    if effective_max >= 10_000 {
+        return Err(conflict("task retry limit reached"));
+    }
+    if !matches!(swarm_state_name.as_str(), "running" | "created" | "paused") {
+        return Err(conflict(format!(
+            "cannot retry a task while swarm is {swarm_state_name}"
+        )));
+    }
+    if has_non_running_ancestor(tx, &swarm_id)? {
+        return Err(conflict("an ancestor swarm is paused or terminal"));
+    }
+    if let Some(reason) = delegation_block_reason(tx, &swarm_id, now_ms)? {
+        return Err(conflict(reason));
+    }
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE task_id=?1 AND status='active'",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if active_leases > 0 {
+        return Err(conflict(
+            "task still holds an active lease; retry refuses to race it",
+        ));
+    }
+    if active_writer_on_task(tx, task_id)? {
+        return Err(conflict(
+            "task has a registered writer; stop and unregister it before retrying",
+        ));
+    }
+    if swarm_budget > 0.0 && swarm_spent >= swarm_budget - 1e-9 {
+        return Err(conflict(
+            "swarm budget is exhausted; raise the budget before retrying",
+        ));
+    }
+    if task_budget > 0.0 && task_spent >= task_budget - 1e-9 {
+        return Err(conflict(
+            "task budget is exhausted; raise the task budget before retrying",
+        ));
+    }
+    if swarm_state_name == "paused" {
+        if supervised_writers(tx, &swarm_id)? || active_writers(tx, &swarm_id)? {
+            return Err(conflict(
+                "cannot resume swarm until supervised workers and registered writers have stopped",
+            ));
+        }
+        let swarm_leases: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if swarm_leases > 0 {
+            return Err(conflict("cannot resume swarm while active leases remain"));
+        }
+    }
+    // Safety checks passed; mutate atomically. Historical attempts and leases stay intact.
+    let new_max = effective_max + 1;
+    tx.execute(
+        "UPDATE tasks SET max_attempts=?1, updated_at_ms=?2 WHERE id=?3",
+        params![new_max, now_ms, task_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "task.retry",
+        json!({
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "beforeMaxAttempts": effective_max,
+            "maxAttempts": new_max,
+            "attempt": attempt,
+            "previousStatus": "paused",
+            "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+            "reason": opt_str(object, "reason").unwrap_or(""),
+            "atMs": now_ms,
+        }),
+    )];
+    let mut resumed = false;
+    let mut swarm_resumed = false;
+    let mut final_swarm_state = swarm_state_name.clone();
+    if matches!(swarm_state_name.as_str(), "running" | "created") {
+        tx.execute(
+            "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
+             pause_requested_at_ms=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        resumed = true;
+        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    } else if swarm_paused_for_exhausted(tx, &swarm_id)?
+        && resume_auto_paused_swarm(tx, &swarm_id, now_ms, &mut events)?
+    {
+        swarm_resumed = true;
+        final_swarm_state = "running".to_string();
+        tx.execute(
+            "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
+             pause_requested_at_ms=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        resumed = true;
+        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    }
+    let (final_status, final_attempt, final_lease): (String, i64, Option<String>) = tx
+        .query_row(
+            "SELECT status,attempt,lease_id FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(internal)?;
+    Ok((
+        json!({
+            "taskId": task_id,
+            "swarmId": swarm_id,
+            "beforeMaxAttempts": effective_max,
+            "maxAttempts": new_max,
+            "attempt": attempt,
+            "currentAttempt": final_attempt,
+            "status": final_status,
+            "leaseId": final_lease,
+            "resumed": resumed,
+            "swarmState": final_swarm_state,
+            "swarmResumed": swarm_resumed,
+            "requiresSwarmResume": !resumed,
         }),
         events,
     ))
@@ -6717,7 +7300,7 @@ fn set_budget(
         return Err(invalid("budgetCny is required"));
     }
     let (state, old_budget, spent, ..) = swarm_state(tx, swarm_id)?;
-    if budget < spent {
+    if budget != 0.0 && budget < spent {
         return Err(conflict("new budget is below already-spent amount"));
     }
     let delegated: Option<(f64, f64)> = tx
@@ -6766,7 +7349,7 @@ fn set_budget(
         }),
     )];
     if matches!(state.as_str(), "running" | "created")
-        && budget > old_budget
+        && (budget > old_budget || (budget == 0.0 && old_budget > 0.0))
         && !has_non_running_ancestor(tx, swarm_id)?
     {
         schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
@@ -12809,7 +13392,7 @@ fn list_swarms(conn: &Connection) -> Result<Value, RpcError> {
 fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
-    let swarm = conn
+    let mut swarm = conn
         .query_row(
             "SELECT id,goal,goal_version,acceptance_json,autonomy,topology,state,budget_cny,spent_cny,\
              max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,integration_branch,\
@@ -12845,6 +13428,22 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .optional()
         .map_err(internal)?
         .ok_or_else(|| not_found("swarm not found"))?;
+    let pause_detail = if swarm["state"] == "paused" {
+        load_swarm_pause_detail(conn, &swarm_id)?
+    } else {
+        None
+    };
+    swarm["pauseReason"] = pause_detail
+        .as_ref()
+        .and_then(|detail| detail.get("reason"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    swarm["blockedReason"] = pause_detail
+        .as_ref()
+        .and_then(|detail| detail.get("blockedReason"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    swarm["pauseDetail"] = pause_detail.unwrap_or(Value::Null);
     let members = list_rows(
         conn,
         "SELECT id,role,kind,name,capabilities_json,allowed_dirs_json,allowed_tools_json,model,status,\
@@ -13203,6 +13802,33 @@ fn list_handoffs(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     };
     Ok(json!({ "taskId": task_id, "swarmId": swarm_id, "handoffs": rows }))
 }
+pub(crate) fn sweep_exhausted_swarms(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let running: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.id FROM swarms s WHERE s.state='running' AND EXISTS( \
+                 SELECT 1 FROM tasks t WHERE t.swarm_id=s.id AND t.status='paused' \
+                 AND t.attempt>=COALESCE(t.max_attempts,s.max_attempts)) \
+                 ORDER BY s.created_at_ms ASC, s.id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for swarm_id in running {
+        maybe_pause_exhausted_swarm(tx, &swarm_id, now_ms, events)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn sweep_expired_leases(
     tx: &Transaction<'_>,
     now_ms: i64,
@@ -13271,10 +13897,12 @@ pub(crate) fn sweep_expired_leases(
                 "task.attempts_exhausted",
                 json!({ "swarmId": swarm_id, "taskId": task_id, "attempts": attempt, "maxAttempts": max_attempts }),
             ));
+            maybe_pause_exhausted_swarm(tx, &swarm_id, now_ms, events)?;
         } else {
             schedule_swarm(tx, &swarm_id, now_ms, events)?;
         }
     }
+    sweep_exhausted_swarms(tx, now_ms, events)?;
     Ok(())
 }
 
@@ -13377,9 +14005,15 @@ fn worker_assignment(
     let mut assignment = match row {
         Some(value) => value,
         None => {
-            return Ok(
-                json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": Value::Null }),
-            )
+            let mut idle = json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": Value::Null });
+            // Idle loops are supervised processes too. Let them drain before the
+            // maintenance sweep changes state; never stop an active assignment.
+            if !retry_exhausted_task_ids(conn, swarm_id)?.is_empty()
+                && !swarm_has_progressable_work(conn, swarm_id)?
+            {
+                idle["stopReason"] = json!("attempts_exhausted");
+            }
+            return Ok(idle);
         }
     };
     // Non-code DAGs hand work forward through published reports. A general-work
@@ -13936,4 +14570,711 @@ pub(crate) fn sweep_pending_pauses(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod exhausted_retry_tests {
+    use super::*;
+    use crate::config::RiskPolicy;
+    use crate::paths::SwarmRoot;
+    use crate::protocol::ErrorCode;
+    use crate::store::migrations::MIGRATIONS;
+    use crate::util::uuid_v4;
+
+    fn setup() -> (Connection, SwarmRoot, std::path::PathBuf) {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            for migration in MIGRATIONS {
+                tx.execute_batch(migration.sql).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "tango-collab-retry-{}-{}",
+            std::process::id(),
+            uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn disconnected_project_worker_does_not_consume_remaining_retries() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        let created = write(&tx, &root, "swarm.create", json!({
+            "goal": "test delivery", "templateId": "software-delivery", "projectRoot": dir
+        }), 1000).unwrap().0;
+        let id = created["swarmId"].as_str().unwrap();
+        let member: String = tx.query_row("SELECT id FROM swarm_members WHERE role='implementer'", [], |r| r.get(0)).unwrap();
+        let beat = json!({"memberId": member});
+        write(&tx, &root, "member.heartbeat", beat.clone(), 1100).unwrap();
+        let mut events = Vec::new();
+        for now in [32_000, 64_000, 96_000] {
+            sweep_expired_leases(&tx, now, &mut events).unwrap();
+            schedule_swarm(&tx, id, now, &mut events).unwrap();
+        }
+        let attempts = || tx.query_row("SELECT count(*) FROM task_attempts", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(attempts(), 1);
+        assert_eq!(events.iter().filter(|e| e.kind == "lease.expired").count(), 1);
+        write(&tx, &root, "member.heartbeat", beat, 97_000).unwrap();
+        assert_eq!(attempts(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn seed_swarm(tx: &Transaction<'_>, swarm_id: &str, max_attempts: i64) {
+        tx.execute(
+            "INSERT INTO swarms(id,goal,autonomy,state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,created_at_ms,updated_at_ms) \
+             VALUES(?1,'test goal','guarded','running',50,0,16,4,?2,1000,1000)",
+            params![swarm_id, max_attempts],
+        )
+        .unwrap();
+    }
+
+    fn write(
+        tx: &Transaction<'_>,
+        root: &SwarmRoot,
+        method: &str,
+        params: Value,
+        now_ms: i64,
+    ) -> Result<(Value, Vec<NewEvent>), RpcError> {
+        handle(tx, root, method, &params, now_ms, &RiskPolicy::default())
+    }
+
+    fn add_member(tx: &Transaction<'_>, root: &SwarmRoot, swarm_id: &str, name: &str) -> String {
+        write(
+            tx,
+            root,
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": name,
+                "capabilities": ["code"],
+            }),
+            1_000,
+        )
+        .unwrap()
+        .0["memberId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn create_task(
+        tx: &Transaction<'_>,
+        root: &SwarmRoot,
+        swarm_id: &str,
+        title: &str,
+        extra: Value,
+        now_ms: i64,
+    ) -> String {
+        let mut params = json!({
+            "swarmId": swarm_id,
+            "title": title,
+            "requiredCapabilities": ["code"],
+        });
+        if let (Some(target), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                target.insert(k.clone(), v.clone());
+            }
+        }
+        write(tx, root, "task.create", params, now_ms).unwrap().0["taskId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn task_detail(tx: &Transaction<'_>, task_id: &str) -> Value {
+        get_task(tx, &json!({ "taskId": task_id })).unwrap()
+    }
+
+    fn swarm_detail(tx: &Transaction<'_>, swarm_id: &str) -> Value {
+        get_swarm(tx, &json!({ "swarmId": swarm_id })).unwrap()
+    }
+
+    fn active_lease(detail: &Value) -> (String, i64) {
+        let lease = detail["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["status"] == "active")
+            .expect("active lease");
+        (
+            lease["leaseId"].as_str().unwrap().to_string(),
+            lease["fencingToken"].as_i64().unwrap(),
+        )
+    }
+
+    fn fail_active(
+        tx: &Transaction<'_>,
+        root: &SwarmRoot,
+        task_id: &str,
+        now_ms: i64,
+    ) -> (Value, Vec<NewEvent>) {
+        let detail = task_detail(tx, task_id);
+        let (lease_id, token) = active_lease(&detail);
+        write(
+            tx,
+            root,
+            "task.fail",
+            json!({
+                "leaseId": lease_id,
+                "fencingToken": token,
+                "reason": "worker failed",
+            }),
+            now_ms,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn exhausted_only_swarm_auto_pauses_with_reason() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-1", 1);
+        add_member(&tx, &root, "sw-1", "m1");
+        let task_a = create_task(
+            &tx,
+            &root,
+            "sw-1",
+            "implement",
+            json!({"maxAttempts": 1}),
+            1_100,
+        );
+        // A dependent task that can only run after A completes must not keep the Swarm Running.
+        let task_b = create_task(
+            &tx,
+            &root,
+            "sw-1",
+            "verify",
+            json!({"dependsOn": [task_a]}),
+            1_150,
+        );
+        let (failed, events) = fail_active(&tx, &root, &task_a, 1_200);
+        assert_eq!(failed["status"], "paused");
+        assert_eq!(failed["exhausted"], true);
+        // An idle supervised loop must exit so exhaustion can quiesce the swarm.
+        tx.execute("UPDATE swarms SET state='running' WHERE id='sw-1'", []).unwrap();
+        let idle = worker_assignment(&tx, &root, &json!({"swarmId":"sw-1","memberId":"idle"})).unwrap();
+        assert_eq!(idle["stopReason"], "attempts_exhausted");
+        tx.execute("UPDATE swarms SET state='paused' WHERE id='sw-1'", []).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.kind == "swarm.paused"
+                    && e.payload["reason"] == "attempts_exhausted"
+                    && e.payload["exhaustedTaskIds"]
+                        .as_array()
+                        .map(|ids| ids.iter().any(|id| id == task_a.as_str()))
+                        .unwrap_or(false)
+            }),
+            "missing swarm.paused attempt-exhaustion reason: {events:?}"
+        );
+        let swarm = swarm_detail(&tx, "sw-1");
+        assert_eq!(swarm["swarm"]["state"], "paused");
+        assert_eq!(swarm["swarm"]["pauseReason"], "attempts_exhausted");
+        assert!(swarm["swarm"]["blockedReason"].as_str().is_some());
+        assert_eq!(swarm["swarm"]["pauseDetail"]["exhaustedTaskIds"][0], task_a);
+        // Tasks and budgets are preserved; only the Swarm state changes.
+        let a = task_detail(&tx, &task_a);
+        assert_eq!(a["task"]["status"], "paused");
+        assert_eq!(a["task"]["attempt"], 1);
+        assert_eq!(a["task"]["maxAttempts"], 1);
+        let b = task_detail(&tx, &task_b);
+        assert_eq!(b["task"]["status"], "pending");
+        let budget = budget_status(&tx, &json!({"swarmId": "sw-1"})).unwrap();
+        assert_eq!(budget["budgetCny"], 50.0);
+        assert_eq!(budget["spentCny"], 0.0);
+    }
+
+    #[test]
+    fn progressable_work_keeps_swarm_running() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-2", 1);
+        add_member(&tx, &root, "sw-2", "m1");
+        let task_a = create_task(
+            &tx,
+            &root,
+            "sw-2",
+            "first",
+            json!({"maxAttempts": 1}),
+            1_100,
+        );
+        // Blocked only by capacity, not by an exhausted dependency, so it is still progressable.
+        let task_ready = create_task(&tx, &root, "sw-2", "second", json!({}), 1_150);
+        let (_, events) = fail_active(&tx, &root, &task_a, 1_200);
+        assert!(
+            !events.iter().any(|e| e.kind == "swarm.paused"),
+            "progressable task must not auto-pause the Swarm: {events:?}"
+        );
+        assert_eq!(swarm_detail(&tx, "sw-2")["swarm"]["state"], "running");
+        assert_ne!(task_detail(&tx, &task_ready)["task"]["status"], "paused");
+    }
+
+    #[test]
+    fn sweep_pauses_legacy_running_swarm_with_exhausted_tasks() {
+        let (mut conn, _root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO swarms(id,goal,autonomy,state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,created_at_ms,updated_at_ms) \
+             VALUES('sw-legacy','legacy','guarded','running',50,12,16,4,2,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks(id,swarm_id,title,description,status,risk,attempt,max_attempts,required_capabilities_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms) \
+             VALUES('t-exhausted','sw-legacy','blocked','','paused','low',2,NULL,'[\"code\"]',0,0,1,0,0,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks(id,swarm_id,title,description,status,risk,attempt,max_attempts,required_capabilities_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms) \
+             VALUES('t-dependent','sw-legacy','waiting','','pending','low',0,3,'[\"code\"]',0,0,1,0,0,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO task_dependencies(task_id,depends_on_task_id) VALUES('t-dependent','t-exhausted')",
+            [],
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        sweep_expired_leases(&tx, 2_000, &mut events).unwrap();
+        assert!(
+            events.iter().any(|e| {
+                e.kind == "swarm.paused" && e.payload["reason"] == "attempts_exhausted"
+            }),
+            "legacy sweep did not pause the exhausted Swarm: {events:?}"
+        );
+        let swarm = swarm_detail(&tx, "sw-legacy");
+        assert_eq!(swarm["swarm"]["state"], "paused");
+        assert_eq!(swarm["swarm"]["pauseReason"], "attempts_exhausted");
+        assert_eq!(swarm["swarm"]["budgetCny"], 50.0);
+        assert_eq!(swarm["swarm"]["spentCny"], 12.0);
+        // A second sweep is a no-op and does not duplicate the pause event.
+        let mut again = Vec::new();
+        sweep_expired_leases(&tx, 2_100, &mut again).unwrap();
+        assert!(!again.iter().any(|e| e.kind == "swarm.paused"));
+    }
+
+    #[test]
+    fn task_retry_grants_one_attempt_preserves_history_fencing_and_budgets() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-3", 2);
+        let member_id = add_member(&tx, &root, "sw-3", "m1");
+        let task_id = create_task(&tx, &root, "sw-3", "flaky", json!({}), 1_100);
+        // Keep a second progressable task so the Swarm stays Running for this test.
+        let _keepalive = create_task(&tx, &root, "sw-3", "other", json!({}), 1_120);
+        fail_active(&tx, &root, &task_id, 1_200);
+        fail_active(&tx, &root, &task_id, 1_300);
+        let before = task_detail(&tx, &task_id);
+        assert_eq!(before["task"]["status"], "paused");
+        assert_eq!(before["task"]["attempt"], 2);
+        assert_eq!(swarm_detail(&tx, "sw-3")["swarm"]["state"], "running");
+        let old_tokens: Vec<i64> = before["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["fencingToken"].as_i64().unwrap())
+            .collect();
+        let old_lease = before["leases"][1]["leaseId"].as_str().unwrap().to_string();
+        let old_token = old_tokens[1];
+        tx.execute("UPDATE swarms SET spent_cny=4 WHERE id='sw-3'", [])
+            .unwrap();
+        tx.execute(
+            "UPDATE tasks SET budget_cny=10,spent_cny=1 WHERE id=?1",
+            params![task_id],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE swarm_members SET spent_cny=1 WHERE id=?1",
+            params![member_id],
+        )
+        .unwrap();
+        let attempts_before: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM task_attempts WHERE task_id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let (retried, events) = write(
+            &tx,
+            &root,
+            "task.retry",
+            json!({
+                "taskId": task_id,
+                "changedBy": "user",
+                "reason": "operator approved one more try",
+            }),
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(retried["beforeMaxAttempts"], 2);
+        assert_eq!(retried["maxAttempts"], 3);
+        assert_eq!(retried["resumed"], true);
+        assert_eq!(retried["status"], "assigned");
+        assert!(
+            events.iter().any(|e| {
+                e.kind == "task.retry" && e.payload["reason"] == "operator approved one more try"
+            }),
+            "missing task.retry audit event: {events:?}"
+        );
+        let after = task_detail(&tx, &task_id);
+        assert_eq!(after["task"]["status"], "assigned");
+        assert_eq!(after["task"]["attempt"], 3);
+        assert_eq!(after["task"]["maxAttempts"], 3);
+        let attempts = after["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len() as i64, attempts_before + 1);
+        assert_eq!(attempts[0]["attempt"], 1);
+        assert_eq!(attempts[0]["result"], "failed");
+        assert_eq!(attempts[1]["attempt"], 2);
+        assert_eq!(attempts[1]["result"], "failed");
+        assert_eq!(attempts[2]["attempt"], 3);
+        let (new_lease, new_token) = active_lease(&after);
+        assert_ne!(new_lease, old_lease);
+        assert!(new_token > *old_tokens.iter().max().unwrap());
+        // Old lease/token remains fenced out.
+        let stale = write(
+            &tx,
+            &root,
+            "task.progress",
+            json!({"leaseId": old_lease, "fencingToken": old_token, "stage": "progress"}),
+            2_100,
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict);
+        // Retrying never mutates budgets or spends.
+        let swarm = swarm_detail(&tx, "sw-3");
+        assert_eq!(swarm["swarm"]["budgetCny"], 50.0);
+        assert_eq!(swarm["swarm"]["spentCny"], 4.0);
+        assert_eq!(after["task"]["budgetCny"], 10.0);
+        assert_eq!(after["task"]["spentCny"], 1.0);
+        let member_row = swarm["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["memberId"] == member_id.as_str())
+            .unwrap();
+        assert_eq!(member_row["spentCny"], 1.0);
+    }
+
+    #[test]
+    fn task_retry_resumes_auto_paused_swarm_without_touching_other_tasks() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-4", 1);
+        add_member(&tx, &root, "sw-4", "m1");
+        let task_a = create_task(
+            &tx,
+            &root,
+            "sw-4",
+            "retry me",
+            json!({"maxAttempts": 1}),
+            1_100,
+        );
+        let task_b = create_task(
+            &tx,
+            &root,
+            "sw-4",
+            "dependent",
+            json!({"dependsOn": [task_a]}),
+            1_120,
+        );
+        let task_c = create_task(
+            &tx,
+            &root,
+            "sw-4",
+            "budget paused",
+            json!({"budgetCny": 5}),
+            1_140,
+        );
+        tx.execute(
+            "UPDATE tasks SET status='paused',attempt=1,spent_cny=5 WHERE id=?1",
+            params![task_c],
+        )
+        .unwrap();
+        let task_d = create_task(
+            &tx,
+            &root,
+            "sw-4",
+            "other exhausted",
+            json!({"maxAttempts": 1}),
+            1_160,
+        );
+        tx.execute(
+            "UPDATE tasks SET status='paused',attempt=1 WHERE id=?1",
+            params![task_d],
+        )
+        .unwrap();
+        fail_active(&tx, &root, &task_a, 1_200);
+        let paused_swarm = swarm_detail(&tx, "sw-4");
+        assert_eq!(paused_swarm["swarm"]["state"], "paused");
+        assert_eq!(paused_swarm["swarm"]["pauseReason"], "attempts_exhausted");
+        let budget_before = budget_status(&tx, &json!({"swarmId": "sw-4"})).unwrap();
+        let old_a = task_detail(&tx, &task_a);
+        let old_lease_row = old_a["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .max_by_key(|l| l["fencingToken"].as_i64().unwrap())
+            .unwrap();
+        let old_lease = old_lease_row["leaseId"].as_str().unwrap().to_string();
+        let old_token = old_lease_row["fencingToken"].as_i64().unwrap();
+        let retried = write(
+            &tx,
+            &root,
+            "task.retry",
+            json!({"taskId": task_a, "reason": "resume one task"}),
+            2_000,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(retried["swarmState"], "running");
+        assert_eq!(retried["swarmResumed"], true);
+        assert_eq!(retried["resumed"], true);
+        let swarm = swarm_detail(&tx, "sw-4");
+        assert_eq!(swarm["swarm"]["state"], "running");
+        assert!(swarm["swarm"]["pauseReason"].is_null());
+        let a = task_detail(&tx, &task_a);
+        assert_eq!(a["task"]["status"], "assigned");
+        assert_eq!(a["task"]["attempt"], 2);
+        assert_eq!(a["task"]["maxAttempts"], 2);
+        let (_, new_token) = active_lease(&a);
+        assert!(new_token > old_token);
+        let stale = write(
+            &tx,
+            &root,
+            "task.progress",
+            json!({"leaseId": old_lease, "fencingToken": old_token, "stage": "progress"}),
+            2_100,
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::Conflict);
+        // Other tasks are untouched.
+        let b = task_detail(&tx, &task_b);
+        assert_eq!(b["task"]["status"], "pending");
+        let c = task_detail(&tx, &task_c);
+        assert_eq!(c["task"]["status"], "paused");
+        assert_eq!(c["task"]["attempt"], 1);
+        assert_eq!(c["task"]["spentCny"], 5.0);
+        assert_eq!(c["task"]["budgetCny"], 5.0);
+        let d = task_detail(&tx, &task_d);
+        assert_eq!(d["task"]["status"], "paused");
+        assert_eq!(d["task"]["attempt"], 1);
+        assert_eq!(d["task"]["maxAttempts"], 1);
+        let budget_after = budget_status(&tx, &json!({"swarmId": "sw-4"})).unwrap();
+        assert_eq!(budget_after["spentCny"], budget_before["spentCny"]);
+        assert_eq!(budget_after["budgetCny"], budget_before["budgetCny"]);
+    }
+
+    #[test]
+    fn resume_paused_swarm_only_requeues_eligible_tasks() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO swarms(id,goal,autonomy,state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,created_at_ms,updated_at_ms) \
+             VALUES('sw-5','manual pause','guarded','paused',50,10,16,4,3,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO swarm_members(id,swarm_id,role,name,status,capabilities_json,allowed_dirs_json,allowed_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+             VALUES('m-5','sw-5','implementer','m1','paused','[\"code\"]','[]','[]',0,0,1000,1000)",
+            [],
+        )
+        .unwrap();
+        for (id, status, attempt, max_attempts, budget, spent) in [
+            ("t-eligible", "paused", 0, None, 0.0, 0.0),
+            ("t-exhausted", "paused", 2, Some(2), 0.0, 0.0),
+            ("t-budget", "paused", 1, Some(3), 5.0, 5.0),
+        ] {
+            tx.execute(
+                "INSERT INTO tasks(id,swarm_id,title,description,status,risk,attempt,max_attempts,required_capabilities_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms) \
+                 VALUES(?1,'sw-5',?1,'',?2,'low',?3,?4,'[\"code\"]',?5,?6,1,0,0,1000,1000)",
+                params![id, status, attempt, max_attempts, budget, spent],
+            )
+            .unwrap();
+        }
+        let resumed_events = write(
+            &tx,
+            &root,
+            "swarm.resume",
+            json!({"swarmId": "sw-5"}),
+            2_000,
+        )
+        .unwrap()
+        .1;
+        assert!(
+            !resumed_events.iter().any(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "task.attempts_exhausted" | "task.budget_exhausted"
+                )
+            }),
+            "resume must not re-dispatch or re-pause unrelated paused tasks: {resumed_events:?}"
+        );
+        assert_eq!(swarm_detail(&tx, "sw-5")["swarm"]["state"], "running");
+        let eligible = task_detail(&tx, "t-eligible");
+        assert_eq!(eligible["task"]["status"], "assigned");
+        let exhausted = task_detail(&tx, "t-exhausted");
+        assert_eq!(exhausted["task"]["status"], "paused");
+        assert_eq!(exhausted["task"]["attempt"], 2);
+        assert_eq!(exhausted["task"]["maxAttempts"], 2);
+        assert_eq!(exhausted["task"]["updatedAtMs"], 1000);
+        let budget = task_detail(&tx, "t-budget");
+        assert_eq!(budget["task"]["status"], "paused");
+        assert_eq!(budget["task"]["attempt"], 1);
+        assert_eq!(budget["task"]["spentCny"], 5.0);
+        assert_eq!(budget["task"]["budgetCny"], 5.0);
+        assert_eq!(budget["task"]["updatedAtMs"], 1000);
+        let swarm = swarm_detail(&tx, "sw-5");
+        assert_eq!(swarm["swarm"]["spentCny"], 10.0);
+        assert_eq!(swarm["swarm"]["budgetCny"], 50.0);
+    }
+
+    #[test]
+    fn task_retry_checks_safety_preconditions_before_mutating() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-6", 1);
+        let member_id = add_member(&tx, &root, "sw-6", "m1");
+        let task_a = create_task(
+            &tx,
+            &root,
+            "sw-6",
+            "retry target",
+            json!({"maxAttempts": 1}),
+            1_100,
+        );
+        fail_active(&tx, &root, &task_a, 1_200);
+        assert_eq!(swarm_detail(&tx, "sw-6")["swarm"]["state"], "paused");
+
+        // Unknown task.
+        let missing = write(
+            &tx,
+            &root,
+            "task.retry",
+            json!({"taskId": "t-missing"}),
+            1_300,
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::NotFound);
+
+        // A registered writer blocks resuming the paused Swarm; the retry fails closed without
+        // changing the attempt cap or Swarm state.
+        tx.execute(
+            "INSERT INTO task_writers(writer_id,swarm_id,member_id,task_id,kind,created_at_ms) \
+             VALUES('w-1','sw-6',?1,?2,'review',1000)",
+            params![member_id, task_a],
+        )
+        .unwrap();
+        let blocked =
+            write(&tx, &root, "task.retry", json!({"taskId": task_a}), 1_350).unwrap_err();
+        assert_eq!(blocked.code, ErrorCode::Conflict);
+        let unchanged = task_detail(&tx, &task_a);
+        assert_eq!(unchanged["task"]["maxAttempts"], 1);
+        assert_eq!(unchanged["task"]["status"], "paused");
+        assert_eq!(swarm_detail(&tx, "sw-6")["swarm"]["state"], "paused");
+        tx.execute("DELETE FROM task_writers WHERE writer_id='w-1'", [])
+            .unwrap();
+
+        // Without the writer the retry succeeds and schedules the task.
+        write(&tx, &root, "task.retry", json!({"taskId": task_a}), 1_400).unwrap();
+        // Task is now active; another retry is rejected as not paused/exhausted.
+        let active = write(&tx, &root, "task.retry", json!({"taskId": task_a}), 1_450).unwrap_err();
+        assert_eq!(active.code, ErrorCode::Conflict);
+
+        // Terminal Swarm rejects retries.
+        tx.execute("UPDATE swarms SET state='cancelled' WHERE id='sw-6'", [])
+            .unwrap();
+        tx.execute(
+            "UPDATE task_leases SET status='revoked' WHERE task_id=?1 AND status='active'",
+            params![task_a],
+        )
+        .unwrap();
+        tx.execute(
+            "UPDATE tasks SET status='paused',attempt=2,assignee_member_id=NULL,lease_id=NULL WHERE id=?1",
+            params![task_a],
+        )
+        .unwrap();
+        let cancelled =
+            write(&tx, &root, "task.retry", json!({"taskId": task_a}), 1_500).unwrap_err();
+        assert_eq!(cancelled.code, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn task_retry_on_manually_paused_swarm_waits_for_explicit_resume() {
+        let (mut conn, root, _dir) = setup();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO swarms(id,goal,autonomy,state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,created_at_ms,updated_at_ms) \
+             VALUES('sw-7','paused manually','guarded','paused',50,0,16,4,1,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO swarm_members(id,swarm_id,role,name,status,capabilities_json,allowed_dirs_json,allowed_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+             VALUES('m-7','sw-7','implementer','m1','paused','[\"code\"]','[]','[]',0,0,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks(id,swarm_id,title,description,status,risk,attempt,max_attempts,required_capabilities_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms) \
+             VALUES('t-paused','sw-7','exhausted','','paused','low',1,NULL,'[\"code\"]',0,0,1,0,0,1000,1000)",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO tasks(id,swarm_id,title,description,status,risk,attempt,max_attempts,required_capabilities_json,budget_cny,spent_cny,cpu,memory_mb,gpu,created_at_ms,updated_at_ms) \
+             VALUES('t-budget-paused','sw-7','budget','','paused','low',1,3,'[\"code\"]',5,5,1,0,0,1000,1000)",
+            [],
+        )
+        .unwrap();
+        // A paused task that has not exhausted attempts is not retryable.
+        let not_exhausted = write(
+            &tx,
+            &root,
+            "task.retry",
+            json!({"taskId": "t-budget-paused"}),
+            1_100,
+        )
+        .unwrap_err();
+        assert_eq!(not_exhausted.code, ErrorCode::Conflict);
+        let prepared = write(
+            &tx,
+            &root,
+            "task.retry",
+            json!({"taskId": "t-paused", "reason": "prepare one retry"}),
+            1_200,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(prepared["resumed"], false);
+        assert_eq!(prepared["requiresSwarmResume"], true);
+        assert_eq!(prepared["swarmState"], "paused");
+        let paused = task_detail(&tx, "t-paused");
+        assert_eq!(paused["task"]["status"], "paused");
+        assert_eq!(paused["task"]["maxAttempts"], 2);
+        let resumed = write(
+            &tx,
+            &root,
+            "swarm.resume",
+            json!({"swarmId": "sw-7"}),
+            1_300,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(resumed["state"], "running");
+        let assigned = task_detail(&tx, "t-paused");
+        assert_eq!(assigned["task"]["status"], "assigned");
+        assert_eq!(assigned["task"]["attempt"], 2);
+        let still_paused = task_detail(&tx, "t-budget-paused");
+        assert_eq!(still_paused["task"]["status"], "paused");
+        assert_eq!(still_paused["task"]["spentCny"], 5.0);
+    }
 }

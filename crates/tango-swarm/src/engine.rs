@@ -274,6 +274,27 @@ pub struct ModelJobMeta {
     pub model: String,
 }
 
+/// In-memory budget reservation held by an in-flight priced model request.
+/// Reservations are only tracked on the Engine thread and never persisted;
+/// they keep concurrent requests from each passing a stale pre-request check.
+#[derive(Clone)]
+struct ModelReservation {
+    job_id: u64,
+    /// The request's own swarm plus every ancestor swarm.
+    swarm_ids: Vec<String>,
+    task_id: String,
+    member_id: String,
+    amount_cny: f64,
+}
+
+struct ModelReservePlan {
+    /// Cost bound known before the upstream call (input upper bound + capped output).
+    fixed_cny: f64,
+    /// True when output pricing is positive and the request has no max-token cap,
+    /// so the reservation must cover the whole remaining allowance.
+    output_unbounded: bool,
+}
+
 pub struct ModelReply {
     pub status: u16,
     pub content_type: Option<String>,
@@ -632,6 +653,7 @@ impl Engine {
                     risk_policy,
                     model_proxy,
                     model_guard,
+                    model_reservations: Vec::new(),
                     max_frame_bytes,
                     engine_tx,
                     next_job_id: 0,
@@ -953,6 +975,7 @@ struct EngineCore {
     risk_policy: crate::config::RiskPolicy,
     model_proxy: Option<crate::config::ModelProxyConfig>,
     model_guard: Option<Arc<crate::model_proxy::UpstreamGuard>>,
+    model_reservations: Vec<ModelReservation>,
     max_frame_bytes: usize,
     engine_tx: Sender<EngineMsg>,
     next_job_id: u64,
@@ -967,6 +990,349 @@ struct EngineCore {
     upgrade_binary: Option<PathBuf>,
     upgrade_check_interval: Duration,
     last_upgrade_check: Instant,
+}
+
+/// Conservative pre-request cost bound derived from one normalized request body.
+///
+/// Input tokens are bounded above by the UTF-8 bytes of the serialized body
+/// plus fixed per-message chat-template overhead (tokenizers emit at most one
+/// token per byte, plus role/template control tokens). Output is capped by
+/// `max_completion_tokens`/`max_tokens` when present; without a cap and with a
+/// positive output price the request reserves the whole remaining allowance so
+/// only one uncapped request can be in flight against a capped budget.
+fn model_reserve_plan(
+    pricing: crate::model_proxy::ModelPricing,
+    body: &Value,
+    serialized_len: usize,
+) -> ModelReservePlan {
+    let message_count = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|messages| messages.len() as u64)
+        .unwrap_or(0);
+    let input_upper_bound = (serialized_len as u64)
+        .saturating_add(message_count.saturating_mul(64))
+        .saturating_add(64);
+    let output_cap = |key: &str| -> Option<u64> {
+        body.get(key).and_then(Value::as_u64)
+    };
+    let output_cap = output_cap("max_completion_tokens").or_else(|| output_cap("max_tokens"));
+    let fixed_cny = input_upper_bound as f64 * pricing.input_cny_per_million_tokens / 1_000_000.0
+        + output_cap.unwrap_or(0) as f64 * pricing.output_cny_per_million_tokens / 1_000_000.0;
+    ModelReservePlan {
+        fixed_cny,
+        output_unbounded: pricing.output_cny_per_million_tokens > 0.0 && output_cap.is_none(),
+    }
+}
+
+/// Atomically checks every budget ceiling touched by a model request against
+/// committed spend, delegated reservations and in-flight model reservations.
+/// Returns the amount to reserve and the swarm lineage the reservation covers.
+fn check_model_budget(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    member_id: &str,
+    task_id: &str,
+    plan: &ModelReservePlan,
+    reservations: &[ModelReservation],
+) -> Result<(f64, Vec<String>), RpcError> {
+    let internal = |context: &str, error: rusqlite::Error| {
+        RpcError::new(ErrorCode::Internal, format!("model budget {context}: {error}"))
+    };
+    let own: Option<(f64, f64)> = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| internal("swarm lookup", e))?;
+    let Some((swarm_budget, swarm_spent)) = own else {
+        return Err(RpcError::new(ErrorCode::NotFound, "swarm not found"));
+    };
+    let ancestors: Vec<(String, f64, f64)> = {
+        let mut stmt = tx
+            .prepare(
+                "WITH RECURSIVE ancestors(id) AS ( \
+                   SELECT parent_swarm_id FROM swarms WHERE id=?1 AND parent_swarm_id IS NOT NULL \
+                   UNION ALL \
+                   SELECT s.parent_swarm_id FROM swarms s JOIN ancestors a ON s.id=a.id \
+                   WHERE s.parent_swarm_id IS NOT NULL) \
+                 SELECT s.id,s.budget_cny,s.spent_cny FROM swarms s JOIN ancestors a ON s.id=a.id",
+            )
+            .map_err(|e| internal("ancestor prepare", e))?;
+        let rows = stmt
+            .query_map(params![swarm_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))
+            })
+            .map_err(|e| internal("ancestor query", e))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| internal("ancestor row", e))?);
+        }
+        out
+    };
+    let delegated_reserved: f64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(CASE WHEN d.budget_cny>c.spent_cny THEN d.budget_cny-c.spent_cny ELSE 0 END),0) \
+             FROM delegations d JOIN swarms c ON c.id=d.child_swarm_id \
+             WHERE d.parent_swarm_id=?1 AND d.status IN ('active','rework')",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| internal("delegation reserved lookup", e))?;
+    let task: Option<(f64, f64)> = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM tasks WHERE id=?1 AND swarm_id=?2",
+            params![task_id, swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| internal("task lookup", e))?;
+    let member: Option<(f64, f64)> = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| internal("member lookup", e))?;
+
+    let inflight_for_swarm = |id: &str| -> f64 {
+        reservations
+            .iter()
+            .filter(|reservation| reservation.swarm_ids.iter().any(|s| s == id))
+            .map(|reservation| reservation.amount_cny)
+            .sum()
+    };
+    let inflight_for_task: f64 = reservations
+        .iter()
+        .filter(|reservation| reservation.task_id == task_id)
+        .map(|reservation| reservation.amount_cny)
+        .sum();
+    let inflight_for_member: f64 = reservations
+        .iter()
+        .filter(|reservation| reservation.member_id == member_id)
+        .map(|reservation| reservation.amount_cny)
+        .sum();
+
+    let mut availables: Vec<(String, f64)> = Vec::new();
+    if swarm_budget > 0.0 {
+        availables.push((
+            format!("swarm {swarm_id}"),
+            swarm_budget - swarm_spent - delegated_reserved - inflight_for_swarm(swarm_id),
+        ));
+    }
+    for (id, budget, spent) in &ancestors {
+        if *budget > 0.0 {
+            availables.push((
+                format!("ancestor swarm {id}"),
+                budget - spent - inflight_for_swarm(id),
+            ));
+        }
+    }
+    if let Some((budget, spent)) = task {
+        if budget > 0.0 {
+            availables.push(("task".to_string(), budget - spent - inflight_for_task));
+        }
+    }
+    if let Some((budget, spent)) = member {
+        if budget > 0.0 {
+            availables.push(("member".to_string(), budget - spent - inflight_for_member));
+        }
+    }
+
+    for (scope, available) in &availables {
+        if *available <= 1e-9 {
+            return Err(RpcError::with_details(
+                ErrorCode::Conflict,
+                format!("model request blocked: {scope} budget exhausted"),
+                json!({ "budgetExhausted": true, "scope": scope }),
+            ));
+        }
+        if plan.fixed_cny > *available + 1e-9 {
+            return Err(RpcError::with_details(
+                ErrorCode::Conflict,
+                format!(
+                    "model request blocked: estimated cost {} CNY exceeds remaining {scope} budget {} CNY",
+                    plan.fixed_cny, available
+                ),
+                json!({
+                    "budgetExhausted": false,
+                    "scope": scope,
+                    "estimatedCostCny": plan.fixed_cny,
+                    "remainingCny": available,
+                }),
+            ));
+        }
+    }
+    let reserve_amount = if plan.output_unbounded {
+        availables
+            .iter()
+            .map(|(_, available)| *available)
+            .fold(plan.fixed_cny, f64::max)
+    } else {
+        plan.fixed_cny
+    };
+    let mut swarm_ids = vec![swarm_id.to_string()];
+    for (id, _, _) in ancestors {
+        swarm_ids.push(id);
+    }
+    Ok((reserve_amount, swarm_ids))
+}
+
+/// Records actual post-hoc usage cost into the single CNY ledger. Mirrors the
+/// `cost.record` ledger updates (swarm, ancestors, member, task, resource_usage
+/// and budget events) but never rejects an already-consumed upstream cost;
+/// admission control happens before dispatch.
+fn charge_model_usage(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    member_id: &str,
+    task_id: &str,
+    model: &str,
+    usage: crate::model_proxy::TokenUsage,
+    cost_cny: f64,
+    now_ms: i64,
+) -> Result<Vec<NewEvent>, StoreError> {
+    let tx_err = |error: rusqlite::Error| StoreError::Invalid(format!("model usage charge: {error}"));
+    let (budget, spent): (f64, f64) = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(tx_err)?
+        .unwrap_or((0.0, 0.0));
+    let task_row: Option<(f64, f64)> = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM tasks WHERE id=?1 AND swarm_id=?2",
+            params![task_id, swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET spent_cny=spent_cny+?1, updated_at_ms=?2 WHERE id=?3 AND swarm_id=?4",
+        params![cost_cny, now_ms, member_id, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarms SET direct_spent_cny=direct_spent_cny+?1, \
+         spent_cny=spent_cny+?1, updated_at_ms=?2 WHERE id=?3",
+        params![cost_cny, now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "WITH RECURSIVE ancestors(id) AS ( \
+           SELECT parent_swarm_id FROM swarms WHERE id=?1 AND parent_swarm_id IS NOT NULL \
+           UNION ALL \
+           SELECT s.parent_swarm_id FROM swarms s JOIN ancestors a ON s.id=a.id \
+           WHERE s.parent_swarm_id IS NOT NULL) \
+         UPDATE swarms SET spent_cny=spent_cny+?2,updated_at_ms=?3 \
+         WHERE id IN (SELECT id FROM ancestors)",
+        params![swarm_id, cost_cny, now_ms],
+    )
+    .map_err(tx_err)?;
+    let mut task_paused_by_budget = false;
+    let mut task_budget_state: Option<(f64, f64)> = None;
+    if let Some((task_budget, task_spent)) = task_row {
+        tx.execute(
+            "UPDATE tasks SET spent_cny=spent_cny+?1, updated_at_ms=?2 WHERE id=?3",
+            params![cost_cny, now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        let new_task_spent = task_spent + cost_cny;
+        task_budget_state = Some((task_budget, new_task_spent));
+        let task_status: String = tx
+            .query_row(
+                "SELECT status FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(tx_err)?;
+        if task_budget > 0.0
+            && new_task_spent >= task_budget - 1e-9
+            && matches!(
+                task_status.as_str(),
+                "assigned" | "in_progress" | "blocked" | "review"
+            )
+        {
+            let holder: Option<String> = tx
+                .query_row(
+                    "SELECT member_id FROM task_leases WHERE task_id=?1 AND status='active'",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 \
+                 WHERE task_id=?2 AND status='active'",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE tasks SET status='paused', assignee_member_id=NULL, lease_id=NULL, \
+                 updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            if let Some(holder) = holder {
+                tx.execute(
+                    "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
+                     WHERE id=?2 AND status='busy'",
+                    params![now_ms, holder],
+                )
+                .map_err(tx_err)?;
+            }
+            task_paused_by_budget = true;
+        }
+    }
+    tx.execute(
+        "INSERT INTO resource_usage(swarm_id,member_id,task_id,kind,amount,unit,at_ms) \
+         VALUES(?1,?2,?3,'model',?4,'CNY',?5)",
+        params![swarm_id, member_id, task_id, cost_cny, now_ms],
+    )
+    .map_err(tx_err)?;
+    let new_spent = spent + cost_cny;
+    let mut events = vec![NewEvent::new(
+        "cost.recorded",
+        json!({
+            "swarmId": swarm_id,
+            "memberId": member_id,
+            "taskId": task_id,
+            "kind": "model",
+            "model": model,
+            "amountCny": cost_cny,
+            "inputTokens": usage.input_tokens,
+            "outputTokens": usage.output_tokens,
+            "spentCny": new_spent,
+            "budgetCny": budget,
+        }),
+    )];
+    if budget > 0.0 && new_spent >= budget - 1e-9 {
+        events.push(NewEvent::new(
+            "budget.exhausted",
+            json!({ "swarmId": swarm_id, "spentCny": new_spent, "budgetCny": budget }),
+        ));
+    }
+    if let Some((task_budget, new_task_spent)) = task_budget_state {
+        if task_budget > 0.0 && new_task_spent >= task_budget - 1e-9 {
+            events.push(NewEvent::new(
+                "task.budget_exhausted",
+                json!({
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "spentCny": new_task_spent,
+                    "budgetCny": task_budget,
+                    "paused": task_paused_by_budget,
+                }),
+            ));
+        }
+    }
+    Ok(events)
 }
 
 impl EngineCore {
@@ -2348,38 +2714,159 @@ impl EngineCore {
                 }
             },
             JobOutcome::ModelResponse { meta, result } => {
+                self.model_reservations
+                    .retain(|reservation| reservation.job_id != job_id);
+                let pricing = self.model_proxy.as_ref().and_then(|p| p.model_pricing());
+                let mut usage_and_cost: Option<(crate::model_proxy::TokenUsage, f64)> = None;
+                let mut usage_missing_reason: Option<String> = None;
                 let checked = match result {
                     Ok(reply) => {
-                        let response = json!({
-                            "status": reply.status,
-                            "contentType": reply.content_type,
-                            "body": reply.body,
-                        });
-                        let fits = serde_json::to_vec(&response)
-                            .map(|bytes| bytes.len().saturating_add(256) <= self.max_frame_bytes)
-                            .unwrap_or(false);
-                        if fits {
-                            Ok((reply, response))
+                        let mut missing_error = None;
+                        if let Some(pricing) = pricing {
+                            if reply.status == 200 {
+                                match crate::model_proxy::parse_sse_usage(reply.body.as_bytes()) {
+                                    Ok(usage) => {
+                                        usage_and_cost = Some((usage, pricing.cost_cny(usage)));
+                                    }
+                                    Err(error) => {
+                                        usage_missing_reason = Some(error.message.clone());
+                                        missing_error = Some(RpcError::with_details(
+                                            ErrorCode::Conflict,
+                                            "model usage missing in upstream response",
+                                            json!({ "usageMissing": true }),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(error) = missing_error {
+                            Err(error)
                         } else {
-                            Err(RpcError::new(
-                                ErrorCode::Conflict,
-                                "model response exceeds the IPC frame limit",
-                            ))
+                            let response = json!({
+                                "status": reply.status,
+                                "contentType": reply.content_type,
+                                "body": reply.body,
+                            });
+                            let fits = serde_json::to_vec(&response)
+                                .map(|bytes| bytes.len().saturating_add(256) <= self.max_frame_bytes)
+                                .unwrap_or(false);
+                            if fits {
+                                Ok((reply, response))
+                            } else {
+                                Err(RpcError::new(
+                                    ErrorCode::Conflict,
+                                    "model response exceeds the IPC frame limit",
+                                ))
+                            }
                         }
                     }
                     Err(error) => Err(error),
                 };
-                match checked {
-                    Ok((reply, response)) => {
-                        let result_json = json!({
-                            "status": reply.status,
-                            "contentType": reply.content_type,
-                            "bodyBytes": reply.body_bytes,
-                        })
-                        .to_string();
-                        let event = NewEvent::new(
-                            "model.request_completed",
-                            json!({
+                if usage_missing_reason.is_some() {
+                    let reason = usage_missing_reason.unwrap_or_default();
+                    let meta_event = NewEvent::new(
+                        "model.usage_missing",
+                        json!({
+                            "actionId": meta.action_id,
+                            "swarmId": meta.swarm_id,
+                            "taskId": meta.task_id,
+                            "memberId": meta.member_id,
+                            "host": meta.host,
+                            "model": meta.model,
+                            "reason": reason,
+                        }),
+                    );
+                    let action_id = meta.action_id.clone();
+                    let swarm_id = meta.swarm_id.clone();
+                    let task_id = meta.task_id.clone();
+                    let now = now_ms();
+                    let error = RpcError::with_details(
+                        ErrorCode::Conflict,
+                        "model usage missing in upstream response; request stopped without billing",
+                        json!({ "usageMissing": true }),
+                    );
+                    let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                        tx.execute(
+                            "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            params![
+                                json!({
+                                    "errorCode": "Conflict",
+                                    "outcome": "usage_missing",
+                                    "reason": reason,
+                                })
+                                .to_string(),
+                                now,
+                                action_id
+                            ],
+                        )?;
+                        let task_status: Option<String> = tx
+                            .query_row(
+                                "SELECT status FROM tasks WHERE id=?1 AND swarm_id=?2",
+                                params![task_id, swarm_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| StoreError::Invalid(format!("model task lookup: {e}")))?;
+                        if let Some(task_status) = task_status {
+                            if matches!(
+                                task_status.as_str(),
+                                "assigned" | "in_progress" | "blocked" | "review"
+                            ) {
+                                let holder: Option<String> = tx
+                                    .query_row(
+                                        "SELECT member_id FROM task_leases WHERE task_id=?1 AND status='active'",
+                                        params![task_id],
+                                        |r| r.get(0),
+                                    )
+                                    .optional()
+                                    .map_err(|e| {
+                                        StoreError::Invalid(format!("model lease lookup: {e}"))
+                                    })?;
+                                tx.execute(
+                                    "UPDATE task_leases SET status='revoked', ended_at_ms=?1 \
+                                     WHERE task_id=?2 AND status='active'",
+                                    params![now, task_id],
+                                )
+                                .map_err(|e| {
+                                    StoreError::Invalid(format!("model lease revoke: {e}"))
+                                })?;
+                                tx.execute(
+                                    "UPDATE tasks SET status='paused', assignee_member_id=NULL, \
+                                     lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+                                    params![now, task_id],
+                                )
+                                .map_err(|e| {
+                                    StoreError::Invalid(format!("model task pause: {e}"))
+                                })?;
+                                if let Some(holder) = holder {
+                                    tx.execute(
+                                        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
+                                         WHERE id=?2 AND status='busy'",
+                                        params![now, holder],
+                                    )
+                                    .map_err(|e| {
+                                        StoreError::Invalid(format!("model member idle: {e}"))
+                                    })?;
+                                }
+                            }
+                        }
+                        Ok(((), vec![meta_event]))
+                    });
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn
+                            .respond_by_id(request_id, Response::err(request_id.clone(), error));
+                    }
+                } else {
+                    match checked {
+                        Ok((reply, response)) => {
+                            let mut result_value = json!({
+                                "status": reply.status,
+                                "contentType": reply.content_type,
+                                "bodyBytes": reply.body_bytes,
+                            });
+                            let mut completed = json!({
                                 "actionId": meta.action_id,
                                 "swarmId": meta.swarm_id,
                                 "taskId": meta.task_id,
@@ -2388,54 +2875,103 @@ impl EngineCore {
                                 "model": meta.model,
                                 "status": reply.status,
                                 "bodyBytes": reply.body_bytes,
-                            }),
-                        );
-                        let action_id = meta.action_id.clone();
-                        let now = now_ms();
-                        let _ = self.commit_write(Actor::runtime(), now, move |tx| {
-                            tx.execute(
-                                "UPDATE action_ledger SET state='succeeded', result_json=?1, updated_at_ms=?2 WHERE id=?3",
-                                params![result_json, now, action_id],
-                            )?;
-                            Ok(((), vec![event]))
-                        });
-                        if let (Some(conn), Some(request_id)) =
-                            (pending.conn.as_ref(), pending.request_id.as_ref())
-                        {
-                            let mut body = response;
-                            body["actionId"] = json!(meta.action_id);
-                            let _ = conn
-                                .respond_by_id(request_id, Response::ok(request_id.clone(), body));
+                            });
+                            if let Some((usage, cost_cny)) = usage_and_cost {
+                                result_value["inputTokens"] = json!(usage.input_tokens);
+                                result_value["outputTokens"] = json!(usage.output_tokens);
+                                result_value["costCny"] = json!(cost_cny);
+                                completed["inputTokens"] = json!(usage.input_tokens);
+                                completed["outputTokens"] = json!(usage.output_tokens);
+                                completed["costCny"] = json!(cost_cny);
+                            }
+                            let result_json = result_value.to_string();
+                            let event = NewEvent::new("model.request_completed", completed);
+                            let action_id = meta.action_id.clone();
+                            let charge_swarm = meta.swarm_id.clone();
+                            let charge_member = meta.member_id.clone();
+                            let charge_task = meta.task_id.clone();
+                            let charge_model = meta.model.clone();
+                            let now = now_ms();
+                            let commit_result =
+                                self.commit_write(Actor::runtime(), now, move |tx| {
+                                    let mut events = vec![event];
+                                    if let Some((usage, cost_cny)) = usage_and_cost {
+                                        let charge_events = charge_model_usage(
+                                            tx,
+                                            &charge_swarm,
+                                            &charge_member,
+                                            &charge_task,
+                                            &charge_model,
+                                            usage,
+                                            cost_cny,
+                                            now,
+                                        )?;
+                                        events.extend(charge_events);
+                                    }
+                                    tx.execute(
+                                        "UPDATE action_ledger SET state='succeeded', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                                        params![result_json, now, action_id],
+                                    )?;
+                                    Ok(((), events))
+                                });
+                            if let (Some(conn), Some(request_id)) =
+                                (pending.conn.as_ref(), pending.request_id.as_ref())
+                            {
+                                match commit_result {
+                                    Ok(_) => {
+                                        let mut body = response;
+                                        body["actionId"] = json!(meta.action_id);
+                                        let _ = conn.respond_by_id(
+                                            request_id,
+                                            Response::ok(request_id.clone(), body),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        let _ = conn.respond_by_id(
+                                            request_id,
+                                            Response::err(
+                                                request_id.clone(),
+                                                RpcError::new(
+                                                    ErrorCode::Internal,
+                                                    format!(
+                                                        "model usage could not be recorded: {error}"
+                                                    ),
+                                                ),
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                         }
-                    }
-                    Err(error) => {
-                        let event = NewEvent::new(
-                            "model.request_failed",
-                            json!({
-                                "actionId": meta.action_id,
-                                "swarmId": meta.swarm_id,
-                                "taskId": meta.task_id,
-                                "memberId": meta.member_id,
-                                "host": meta.host,
-                                "model": meta.model,
-                            }),
-                        );
-                        let action_id = meta.action_id.clone();
-                        let now = now_ms();
-                        let _ = self.commit_write(Actor::runtime(), now, move |tx| {
-                            tx.execute(
-                                "UPDATE action_ledger SET state='unknown', result_json=?1, updated_at_ms=?2 WHERE id=?3",
-                                params![json!({ "errorCode": format!("{:?}", error.code), "outcome": "unknown" }).to_string(), now, action_id],
-                            )?;
-                            Ok(((), vec![event]))
-                        });
-                        if let (Some(conn), Some(request_id)) =
-                            (pending.conn.as_ref(), pending.request_id.as_ref())
-                        {
-                            let _ = conn.respond_by_id(
-                                request_id,
-                                Response::err(request_id.clone(), error),
+                        Err(error) => {
+                            let event = NewEvent::new(
+                                "model.request_failed",
+                                json!({
+                                    "actionId": meta.action_id,
+                                    "swarmId": meta.swarm_id,
+                                    "taskId": meta.task_id,
+                                    "memberId": meta.member_id,
+                                    "host": meta.host,
+                                    "model": meta.model,
+                                }),
                             );
+                            let action_id = meta.action_id.clone();
+                            let now = now_ms();
+                            let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                                tx.execute(
+                                    "UPDATE action_ledger SET state='unknown', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                                    params![json!({ "errorCode": format!("{:?}", error.code), "outcome": "unknown" }).to_string(), now, action_id],
+                                )?;
+                                Ok(((), vec![event]))
+                            });
+                            if let (Some(conn), Some(request_id)) =
+                                (pending.conn.as_ref(), pending.request_id.as_ref())
+                            {
+                                let _ = conn.respond_by_id(
+                                    request_id,
+                                    Response::err(request_id.clone(), error),
+                                );
+                            }
                         }
                     }
                 }
@@ -3937,6 +4473,14 @@ impl EngineCore {
         let policy = self.risk_policy.clone();
         let mut rpc_error: Option<RpcError> = None;
         let mut model_rejected = false;
+        let reserve_plan = config.model_pricing().map(|pricing| {
+            let serialized_len = serde_json::to_vec(&normalized_body)
+                .map(|bytes| bytes.len())
+                .unwrap_or(0);
+            model_reserve_plan(pricing, &normalized_body, serialized_len)
+        });
+        let reservations_snapshot = self.model_reservations.clone();
+        let mut reserve_out: Option<(f64, Vec<String>)> = None;
         let token_hash = crate::objects::sha256_hex(session_token.as_bytes());
         let tx_result = self.commit_write(Actor::runtime(), now, |tx| {
             let session: Option<(i64, String)> = tx
@@ -4066,6 +4610,24 @@ impl EngineCore {
                             rpc_error = Some(error);
                             return Err(StoreError::Invalid("model action rejected".into()));
                         }
+                        if let Some(plan) = reserve_plan.as_ref() {
+                            match check_model_budget(
+                                tx,
+                                &swarm_id,
+                                &member_id,
+                                &task_id,
+                                plan,
+                                &reservations_snapshot,
+                            ) {
+                                Ok(found) => reserve_out = Some(found),
+                                Err(error) => {
+                                    rpc_error = Some(error);
+                                    return Err(StoreError::Invalid(
+                                        "model action rejected".into(),
+                                    ));
+                                }
+                            }
+                        }
                         tx.execute(
                             "UPDATE action_ledger SET state='dispatched', updated_at_ms=?1 WHERE id=?2",
                             params![now, action_id],
@@ -4141,6 +4703,22 @@ impl EngineCore {
                 rpc_error = Some(error);
                 return Err(StoreError::Invalid("model action rejected".into()));
             }
+            if let Some(plan) = reserve_plan.as_ref() {
+                match check_model_budget(
+                    tx,
+                    &swarm_id,
+                    &member_id,
+                    &task_id,
+                    plan,
+                    &reservations_snapshot,
+                ) {
+                    Ok(found) => reserve_out = Some(found),
+                    Err(error) => {
+                        rpc_error = Some(error);
+                        return Err(StoreError::Invalid("model action rejected".into()));
+                    }
+                }
+            }
             tx.execute(
                 "UPDATE action_ledger SET state='dispatched', updated_at_ms=?1 WHERE id=?2",
                 params![now, action_id],
@@ -4183,6 +4761,15 @@ impl EngineCore {
 
         self.next_job_id = self.next_job_id.wrapping_add(1);
         let job_id = self.next_job_id;
+        if let Some((amount_cny, swarm_ids)) = reserve_out {
+            self.model_reservations.push(ModelReservation {
+                job_id,
+                swarm_ids,
+                task_id: task_id.clone(),
+                member_id: member_id.clone(),
+                amount_cny,
+            });
+        }
         self.pending_jobs.insert(
             job_id,
             PendingJob {
@@ -4287,6 +4874,7 @@ impl EngineCore {
             });
         if let Err(error) = spawn_result {
             self.pending_jobs.remove(&job_id);
+            self.model_reservations.retain(|r| r.job_id != job_id);
             let message = format!("failed to start model worker: {error}");
             let action_for_fail = action_id;
             let now = now_ms();

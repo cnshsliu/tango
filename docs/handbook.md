@@ -870,6 +870,8 @@ or `/trust no` changes it and restarts the session's backend.
 
 ## Swarm Runtime (Phase 1 foundation and Phase 2 general work)
 
+For a Git project, `tango-swarm-runtime swarm create --template software-delivery --project <dir> --goal <text> --budget 50 --launch` opts into supervised agent execution. Set up `swarm.modelProxy`, pricing and its authorized secret first. For a new swarm-scoped reference, create without `--launch`, register the reference for that ID, then use `tango-swarm-runtime swarm launch <id>`. Creation alone only plans work: generated project members wait for a heartbeat before spending attempts. Check `swarm status <id>` for `pauseReason`, `blockedReason` and `pauseDetail`. After correcting the cause of retry exhaustion, use `rpc task.retry --file -` with `{"taskId":"...","reason":"..."}` and launch missing workers. This grants one attempt, not extra money or review approval. Arrange independent review before integration.
+
 The local Runtime now supports the Phase 1 single-machine orchestration and a Phase 2
 non-coding delivery slice: `research-analysis`, `documentation`, `localization`,
 `product-planning`, and `operations` templates use a non-Git task workspace and objective,

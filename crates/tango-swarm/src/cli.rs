@@ -67,6 +67,7 @@ pub enum Command {
         json: bool,
     },
     SwarmCreate {
+        launch: bool,
         root: Option<PathBuf>,
         goal: Option<String>,
         autonomy: Option<String>,
@@ -119,6 +120,10 @@ pub enum Command {
         json: bool,
     },
     SwarmPause {
+        root: Option<PathBuf>,
+        swarm_id: String,
+    },
+    SwarmLaunch {
         root: Option<PathBuf>,
         swarm_id: String,
     },
@@ -253,6 +258,7 @@ impl Command {
             Command::SwarmStatus { .. } => "swarm status",
             Command::SwarmPause { .. } => "swarm pause",
             Command::SwarmResume { .. } => "swarm resume",
+            Command::SwarmLaunch { .. } => "swarm launch",
             Command::SwarmTasks { .. } => "swarm tasks",
             Command::SwarmApprovals { .. } => "swarm approvals",
             Command::SwarmDecide { approved, .. } => {
@@ -307,7 +313,7 @@ USAGE:
     tango-swarm-runtime upgrade prepare [--root <dir>] --to-version <v>
     tango-swarm-runtime upgrade rollback [--root <dir>]
     tango-swarm-runtime upgrade status [--root <dir>] [--json]
-    tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
+    tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>] [--launch]
                                      [--project <dir>] [--base-ref <ref>] [--template <id|auto>]
                                      [--file <json|->] [--root <dir>]
     tango-swarm-runtime swarm define --goal <text> [--template <id|auto>] [--project <dir>]
@@ -322,6 +328,7 @@ USAGE:
     tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
     tango-swarm-runtime swarm resume <swarmId> [--root <dir>]
+    tango-swarm-runtime swarm launch <swarmId> [--root <dir>]
     tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
@@ -379,6 +386,7 @@ struct Opts {
     template: Option<String>,
     to: Option<String>,
     once: bool,
+    launch: bool,
     by: Option<String>,
     reason: Option<String>,
     after: Option<u64>,
@@ -422,6 +430,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             _ => (tok, None),
         };
         match name {
+            "--launch" if inline.is_none() => o.launch = true,
             "--root" => {
                 o.root = Some(PathBuf::from(take_value(tokens, &mut i, inline, "--root")?));
             }
@@ -540,7 +549,8 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 25] = [
+    let present = [
+        ("--launch", o.launch),
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -822,6 +832,7 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
             let o = match parse_simple(
                 rest,
                 &[
+                    "--launch",
                     "--goal",
                     "--autonomy",
                     "--budget",
@@ -840,6 +851,7 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 );
             }
             ParseOutcome::Run(Command::SwarmCreate {
+                launch: o.launch,
                 root: o.root,
                 goal: o.goal,
                 autonomy: o.autonomy,
@@ -923,7 +935,7 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 _ => ParseOutcome::UsageError("swarm status accepts only one <swarmId>".into()),
             }
         }
-        "pause" | "resume" => {
+        "pause" | "resume" | "launch" => {
             let o = match scan(rest) {
                 Ok(o) => o,
                 Err(e) => return ParseOutcome::UsageError(e),
@@ -937,6 +949,8 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                         root: o.root,
                         swarm_id: swarm_id.clone(),
                     }
+                } else if sub == "launch" {
+                    Command::SwarmLaunch { root: o.root, swarm_id: swarm_id.clone() }
                 } else {
                     Command::SwarmResume {
                         root: o.root,

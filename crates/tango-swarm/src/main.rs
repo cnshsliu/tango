@@ -127,7 +127,9 @@ fn run_command(command: Command) -> i32 {
             base_ref,
             template,
             file,
+            launch,
         } => run_swarm_create(
+            launch,
             root,
             goal,
             autonomy,
@@ -183,6 +185,10 @@ fn run_command(command: Command) -> i32 {
         } => run_swarm_status(root, &swarm_id, json),
         Command::SwarmPause { root, swarm_id } => run_swarm_action(root, &swarm_id, "pause"),
         Command::SwarmResume { root, swarm_id } => run_swarm_action(root, &swarm_id, "resume"),
+        Command::SwarmLaunch { root, swarm_id } => match launch_team(root, &swarm_id) {
+            Ok(result) => { print_json(&result, true); EXIT_OK }
+            Err(reason) => { eprintln!("swarm launch: {reason}"); EXIT_ERROR }
+        },
         Command::SwarmTasks {
             root,
             swarm_id,
@@ -311,6 +317,48 @@ fn ensure_and_connect(cmd_root: Option<PathBuf>) -> Result<(SwarmRoot, Client), 
     let client = tango_swarm::client::ensure_runtime(&root, &config)
         .map_err(|e| (EXIT_UNAVAILABLE, format!("runtime unavailable: {e}")))?;
     Ok((root, client))
+}
+
+fn launch_team(cmd_root: Option<PathBuf>, id: &str) -> Result<Value, String> {
+    let (root, config) = load_context(cmd_root)?;
+    let proxy = config.model_proxy.as_ref().ok_or("configure swarm.modelProxy first")?;
+    let endpoint = tango_swarm::broker::parse_http_url(&proxy.url)?;
+    let client = tango_swarm::client::ensure_runtime(&root, &config).map_err(|e| e.to_string())?;
+    let rpc = |method: &str, params| client.request(method, params).map_err(|e| e.to_string());
+    let query = json!({"swarmId":id});
+    let detail = rpc("swarm.get", query.clone())?;
+    let swarm = &detail["swarm"];
+    if swarm["templateId"] != "software-delivery" || swarm["state"] != "running" {
+        return Err("expected a running software-delivery swarm; retry exhausted tasks explicitly".into());
+    }
+    let budget = swarm["budgetCny"].as_f64().unwrap_or_default();
+    if budget > 0.0 && swarm["spentCny"].as_f64().unwrap_or_default() >= budget {
+        return Err("swarm budget exhausted".into());
+    }
+    let refs = rpc("secret.list", json!({}))?;
+    if !refs["secrets"].as_array().into_iter().flatten().any(|s| {
+        let hosts: Vec<String> = serde_json::from_value(s["allowedHosts"].clone()).unwrap_or_default();
+        s["name"] == proxy.secret_name && s["available"] == true && (s["swarmId"].is_null() || s["swarmId"] == id)
+            && tango_swarm::broker::host_allowed(&hosts, &endpoint)
+    }) {
+        return Err("modelProxy needs an available secret reference authorized for this swarm and host".into());
+    }
+    if !tango_swarm::sandbox::status().available { return Err("OS sandbox unavailable".into()); }
+    let program = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute()).map(|p| p.join(format!("tango{}", std::env::consts::EXE_SUFFIX)))
+        .find(|p| p.is_file()).ok_or("tango executable not found on PATH")?;
+    let workers = rpc("worker.list", query)?;
+    let mut started = Vec::new();
+    for role in ["tester", "implementer"] {
+        let member = workers["workers"].as_array().into_iter().flatten().find(|m| m["role"] == role)
+            .ok_or_else(|| format!("missing {role}"))?;
+        if !member["processId"].is_null() { continue; }
+        if member["status"] != "idle" { return Err(format!("{role} is not idle")); }
+        let mid = &member["memberId"];
+        rpc("worker.spawn", json!({"swarmId":id,"memberId":mid,"args":["worker","agent-loop","--root",root.path(),"--swarm",id,"--member",mid,"--program",program]}))?;
+        started.push(mid.clone());
+    }
+    Ok(json!({"swarmId":id,"started":started,"model":proxy.model,"review":"independent review required"}))
 }
 
 fn run_connect(root: Option<PathBuf>) -> i32 {
@@ -1901,6 +1949,7 @@ fn run_worker_assignment_loop(
             "worker.assignment",
             json!({ "swarmId": swarm_id, "memberId": member_id }),
         ) {
+            Ok(value) if value["stopReason"] == "attempts_exhausted" => return EXIT_OK,
             Ok(value) => value["assignment"].clone(),
             Err(_) => {
                 client = None;
@@ -2751,6 +2800,7 @@ fn build_create_params(
 }
 
 fn run_swarm_create(
+    launch: bool,
     cmd_root: Option<PathBuf>,
     goal: Option<String>,
     autonomy: Option<String>,
@@ -2776,7 +2826,17 @@ fn run_swarm_create(
             return 2;
         }
     };
-    let (_root, client) = match ensure_and_connect(cmd_root) {
+    if launch {
+        match load_context(cmd_root.clone()) {
+            Ok((_, cfg)) if cfg.model_proxy.is_some() => {}
+            _ => { eprintln!("swarm create --launch requires swarm.modelProxy"); return EXIT_ERROR; }
+        }
+        if !params["projectRoot"].is_string() || params["templateId"] != "software-delivery" {
+            eprintln!("--launch requires --project and --template software-delivery");
+            return 2;
+        }
+    }
+    let (root, client) = match ensure_and_connect(cmd_root) {
         Ok(value) => value,
         Err((code, message)) => {
             eprintln!("tango-swarm-runtime: {message}");
@@ -2784,7 +2844,18 @@ fn run_swarm_create(
         }
     };
     match client.request("swarm.create", params) {
-        Ok(result) => {
+        Ok(mut result) => {
+            if launch {
+                let id = result["swarmId"].as_str().unwrap_or_default();
+                match launch_team(Some(root.path().to_path_buf()), id) {
+                    Ok(started) => result["launch"] = started,
+                    Err(reason) => {
+                        eprintln!("created {id}, launch failed: {reason}; retry with swarm launch {id}");
+                        print_json(&result, true);
+                        return EXIT_ERROR;
+                    }
+                }
+            }
             print_json(&result, true);
             EXIT_OK
         }

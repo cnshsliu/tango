@@ -12,6 +12,25 @@ fn bin() -> &'static str {
 }
 
 #[test]
+fn software_project_waits_for_worker_before_spending_attempt() {
+    let t = TestRoot::new("software-ready");
+    let root = SwarmRoot::at(&t.path);
+    let _srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let created = c.request("swarm.create", json!({
+        "goal":"fix UI", "templateId":"software-delivery", "projectRoot":t.path
+    })).unwrap();
+    assert_eq!(created["workerAction"], "swarm launch");
+    let query = json!({"swarmId":created["swarmId"]});
+    let detail = || c.request("swarm.get", query.clone()).unwrap();
+    let initial = detail();
+    assert!(initial["tasks"].as_array().unwrap().iter().all(|t| t["attempt"] == 0));
+    let implementer = initial["members"].as_array().unwrap().iter().find(|m| m["role"] == "implementer").unwrap();
+    c.request("member.heartbeat", json!({"memberId":implementer["memberId"]})).unwrap();
+    assert!(detail()["tasks"].as_array().unwrap().iter().any(|t| t["attempt"] == 1 && t["status"] == "assigned"));
+}
+
+#[test]
 fn software_template_catalog_selects_roles_plan_and_respects_overrides() {
     let t = TestRoot::new("templates");
     let root = SwarmRoot::at(&t.path);
