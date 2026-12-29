@@ -1,6 +1,6 @@
 [package]
 name = "tango-guard"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
 description = "tango's repo guards: docs coverage, and the test-every-hook-event rule (no Node needed)"
 license = "MIT"
