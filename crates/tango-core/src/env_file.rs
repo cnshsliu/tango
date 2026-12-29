@@ -34,18 +34,30 @@ pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
 
 fn stamp_of(path: &std::path::Path) -> Option<String> {
     let md = std::fs::metadata(path).ok()?;
-    let mtime = md
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    let size = md.len();
+    let modified = md.modified().ok();
     #[cfg(unix)]
-    let ino = std::os::unix::fs::MetadataExt::ino(&md);
+    {
+        let mtime = modified?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis();
+        let size = md.len();
+        let ino = std::os::unix::fs::MetadataExt::ino(&md);
+        Some(format!("{mtime}:{size}:{ino}"))
+    }
     #[cfg(not(unix))]
-    let ino = 0u64;
-    Some(format!("{mtime}:{size}:{ino}"))
+    {
+        use std::hash::{Hash, Hasher};
+        // Windows metadata timestamps can be too coarse for rapid atomic rewrites of the same
+        // size (and rename keeps the path identity), so include the bytes in the stamp.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read(path).ok()?.hash(&mut hasher);
+        let mtime = modified
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Some(format!("{mtime}:{}:{:x}", md.len(), hasher.finish()))
+    }
 }
 
 struct Cache {

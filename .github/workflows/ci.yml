@@ -89,7 +89,12 @@ jobs:
           workspaces: . -> target
       - name: install bubblewrap sandbox (ubuntu)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: |
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04's AppArmor limits unprivileged user namespaces; allow bwrap to
+          # create its namespace on the hosted runner.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc true
       - run: cargo test --locked -p tango-swarm
       - run: cargo build --release --locked -p tango-swarm
 
