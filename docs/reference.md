@@ -1988,7 +1988,11 @@ bare prose summaries do not pass); medium/high risk tasks require independent re
 (implementer cannot self-review; reviewer must have a reviewer/evaluator role or the `review`
 capability, and high-risk tasks reject `implementer`-role reviewers even with review capability),
 and high-risk reviews require L3/L4 completion through integration plus independent acceptance
-evaluation;
+evaluation; repeated delivery calls are idempotent: `deliverable.add` accepts an optional
+`idempotencyKey` per task, identical retries (with or without a key) return the existing
+`deliverableId` with `duplicate: true` and no new event, and repeating a successful
+`task.complete` for the same released lease/token returns `duplicate: true` without emitting
+another `task.completed` event or repeating integration/scheduling side effects;
 and acceptance criteria must be satisfied by a non-implementer (or user) before the Swarm becomes
 `completed`. Review can be automated by a reviewer worker: `worker review` fetches a
 `worker.reviewAssignment` (tasks in `review` implemented by another member), runs its command in

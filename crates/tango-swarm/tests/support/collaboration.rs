@@ -982,3 +982,83 @@ fn l1_verification_evidence_is_required_for_task_completion() {
     assert_eq!(completed["status"], "completed");
     stop(srv, c);
 }
+
+#[test]
+fn repeated_deliverable_add_and_task_complete_are_idempotent() {
+    let (_t, _root, srv, c) = start("collab-idempotency");
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "idempotent delivery", "autonomy": "autonomous", "budgetCny": 10, "maxConcurrency": 1}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "member.add",
+        json!({"swarmId": swarm_id, "role": "implementer", "name": "worker", "capabilities": ["code"]}),
+    )
+    .unwrap();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "deliver once", "risk": "low", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    let lease_id = detail["leases"][0]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    let deliver = |body: serde_json::Value| {
+        let mut params = json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": token,
+            "kind": "test",
+            "summary": "cargo test passed",
+            "evidence": {"testsPassed": 3},
+        });
+        for (key, value) in body.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        params
+    };
+    let first = c
+        .request("deliverable.add", deliver(json!({"idempotencyKey": "deliver-once"})))
+        .unwrap();
+    let first_id = first["deliverableId"].as_str().unwrap().to_string();
+    let with_key = c
+        .request("deliverable.add", deliver(json!({"idempotencyKey": "deliver-once"})))
+        .unwrap();
+    assert_eq!(with_key["deliverableId"], first_id);
+    assert_eq!(with_key["duplicate"], true);
+    let by_content = c.request("deliverable.add", deliver(json!({}))).unwrap();
+    assert_eq!(by_content["deliverableId"], first_id);
+    assert_eq!(by_content["duplicate"], true);
+    let changed = json!({
+        "idempotencyKey": "deliver-once",
+        "summary": "a different result under the same key",
+    });
+    let err = c.request("deliverable.add", deliver(changed)).unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    let done = c
+        .request("task.complete", json!({"leaseId": lease_id, "fencingToken": token}))
+        .unwrap();
+    assert_eq!(done["status"], "completed");
+    let done_again = c
+        .request("task.complete", json!({"leaseId": lease_id, "fencingToken": token}))
+        .unwrap();
+    assert_eq!(done_again["duplicate"], true);
+    assert_eq!(done_again["taskId"], task_id);
+    let audit = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    let events = audit["events"].as_array().unwrap();
+    assert_eq!(events.iter().filter(|e| e["kind"] == "deliverable.added").count(), 1);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "task.completed").count(), 1);
+    stop(srv, c);
+}

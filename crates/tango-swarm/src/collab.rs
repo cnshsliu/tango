@@ -4668,22 +4668,89 @@ fn add_deliverable(
     if digest.is_none() && ref_uri.is_none() && summary.is_empty() {
         return Err(invalid("deliverable requires digest, refUri or summary"));
     }
+    let idempotency_key = opt_str(object, "idempotencyKey");
+    let evidence = object.get("evidence").cloned().unwrap_or_else(|| json!({}));
+    let evidence_json = evidence.to_string();
     let mut member_id = opt_str(object, "memberId").map(str::to_string);
-    if let (Some(lease_id), Some(token)) = (
+    let lease_ref = match (
         opt_str(object, "leaseId"),
         object.get("fencingToken").and_then(Value::as_i64),
     ) {
+        (Some(lease_id), Some(token)) => Some((lease_id, token)),
+        _ => None,
+    };
+    // Resolve the requesting member without requiring the lease to still be active,
+    // so an exact retry of an already stored deliverable is idempotent.
+    let retry_member = if let Some((lease_id, token)) = lease_ref {
+        tx.query_row(
+            "SELECT member_id FROM task_leases WHERE lease_id=?1 AND task_id=?2 AND fencing_token=?3",
+            params![lease_id, task_id, token],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .or(member_id.clone())
+    } else {
+        member_id.clone()
+    };
+    if let Some(key) = idempotency_key {
+        let existing: Option<(String, Option<String>, String, Option<String>, Option<String>, String, String)> = tx
+            .query_row(
+                "SELECT id,member_id,kind,digest,ref_uri,summary,evidence_json FROM deliverables \
+                 WHERE task_id=?1 AND idempotency_key=?2",
+                params![task_id, key],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some((existing_id, existing_member, existing_kind, existing_digest, existing_ref, existing_summary, existing_evidence)) = existing {
+            if existing_kind != kind
+                || existing_digest.as_deref() != digest
+                || existing_ref.as_deref() != ref_uri
+                || existing_summary != summary
+                || existing_member != retry_member
+                || existing_evidence != evidence_json
+            {
+                return Err(conflict("idempotency key belongs to another deliverable"));
+            }
+            return Ok((json!({ "deliverableId": existing_id, "duplicate": true }), Vec::new()));
+        }
+    }
+    // Content deduplication catches retries that omitted an explicit idempotency key.
+    let duplicate: Option<String> = tx
+        .query_row(
+            "SELECT id FROM deliverables WHERE task_id=?1 AND member_id IS ?2 AND kind=?3 \
+             AND digest IS ?4 AND ref_uri IS ?5 AND summary=?6 AND evidence_json=?7 \
+             ORDER BY created_at_ms LIMIT 1",
+            params![task_id, retry_member, kind, digest, ref_uri, summary, evidence_json],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some(existing_id) = duplicate {
+        return Ok((json!({ "deliverableId": existing_id, "duplicate": true }), Vec::new()));
+    }
+    if let Some((lease_id, token)) = lease_ref {
         let lease = validate_lease(tx, lease_id, token, now_ms)?;
         if lease.task_id != task_id {
             return Err(conflict("lease belongs to a different task"));
         }
         member_id = Some(lease.member_id);
     }
-    let evidence = object.get("evidence").cloned().unwrap_or_else(|| json!({}));
     let id = format!("d-{}", uuid_v4());
     tx.execute(
-        "INSERT INTO deliverables(id,swarm_id,task_id,member_id,kind,digest,ref_uri,summary,evidence_json,created_at_ms) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        "INSERT INTO deliverables(id,swarm_id,task_id,member_id,kind,digest,ref_uri,summary,evidence_json,created_at_ms,idempotency_key) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
         params![
             id,
             swarm_id,
@@ -4693,8 +4760,9 @@ fn add_deliverable(
             digest,
             ref_uri,
             summary,
-            evidence.to_string(),
-            now_ms
+            evidence_json,
+            now_ms,
+            idempotency_key
         ],
     )
     .map_err(tx_err)?;
@@ -4833,6 +4901,46 @@ fn complete_task(
         .get("fencingToken")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    if let Some((lease_status, lease_task, attempt, lease_token)) = tx
+        .query_row(
+            "SELECT status,task_id,attempt,fencing_token FROM task_leases WHERE lease_id=?1",
+            params![lease_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?
+    {
+        if lease_status == "released" && lease_token == token {
+            let attempt_result: Option<String> = tx
+                .query_row(
+                    "SELECT result FROM task_attempts WHERE task_id=?1 AND attempt=?2",
+                    params![lease_task, attempt],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?;
+            if attempt_result.as_deref() == Some("completed") {
+                let task_status: String = tx
+                    .query_row(
+                        "SELECT status FROM tasks WHERE id=?1",
+                        params![lease_task],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                return Ok((
+                    json!({ "taskId": lease_task, "status": task_status, "duplicate": true }),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
     let lease = validate_lease(tx, lease_id, token, now_ms)?;
     let (risk, task_acceptance): (String, String) = tx
         .query_row(
