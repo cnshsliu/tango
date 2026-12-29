@@ -1,0 +1,123 @@
+// Optional Playwright smoke test. Uses a loopback dashboard and synthetic RPC
+// responses only. No credentials, real project data or running workers required.
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
+const { chromium } = createRequire(resolve('package.json'))('playwright');
+const host = `http://127.0.0.1:${Number(process.argv[2] || 17868)}`;
+const shots = process.argv[3];
+if (shots) mkdirSync(shots, { recursive: true });
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || undefined,
+  args: ['--enable-unsafe-swiftshader'],
+});
+try {
+  const page = await browser.newPage({
+    viewport: { width: 1440, height: 900 },
+    reducedMotion: 'reduce',
+  });
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const shot = async (name) => {
+    if (!shots) return;
+    await page.evaluate(
+      () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))),
+    );
+    await page.screenshot({ path: resolve(shots, name + '.png') });
+  };
+  let offline = false,
+    calls = 0;
+  const swarm = { swarmId: 'sw-test', goal: 'Offline QA', state: 'running', spentCny: 2.5 };
+  await page.route('**/api/rpc', async (r) => {
+    calls++;
+    if (offline) return r.abort();
+    const { method } = r.request().postDataJSON();
+    const data = {
+      'runtime.status': { lastEventSeq: 1 },
+      'swarm.list': { swarms: [swarm] },
+      'approval.list': { approvals: [] },
+      'swarm.get': {
+        swarm,
+        members: [{ memberId: 'm-test', name: 'Rin', role: 'Tester', lastHeartbeatMs: Date.now() }],
+        tasks: [
+          {
+            taskId: 't-test',
+            status: 'in_progress',
+            title: 'Offline QA task',
+            assigneeMemberId: 'm-test',
+          },
+        ],
+      },
+      'audit.query': {
+        events: [
+          {
+            seq: 1,
+            occurredAtMs: Date.now(),
+            kind: 'task.progress',
+            payload: { swarmId: 'sw-test', memberId: 'm-test', taskId: 't-test', message: 'Running QA' },
+          },
+        ],
+      },
+    };
+    assert.ok(Object.hasOwn(data, method), method);
+    await r.fulfill({ json: { ok: true, result: data[method] } });
+  });
+  await page.goto(host + '/hq/demo');
+  await page.waitForFunction(() => document.querySelector('#aim').textContent.includes('Kai'));
+  assert.equal(await page.locator('#floor [data-seat]').count(), 3, 'one teleport marker per member');
+  await shot('office');
+  await page.locator('[data-seat="1"]').click();
+  await page.waitForFunction(
+    () =>
+      location.pathname.endsWith('/agent/1') &&
+      document.querySelector('#aim').textContent.includes('Mika'),
+  );
+  await shot('desk');
+  await page.keyboard.press('f');
+  await page.waitForSelector('#record[open]');
+  assert.match(await page.innerText('#details'), /实现快捷传送/);
+  await page.keyboard.press('Escape');
+  await page.click('#floor-board');
+  await page.waitForSelector('#record[open]');
+  assert.equal(await page.innerText('#title'), '项目白板');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('m');
+  assert.equal(await page.inputValue('#query'), '');
+  await page.fill('#query', 'Nora');
+  assert.equal(await page.locator('#results .selected').getAttribute('data-dest'), '/hq/demo/agent/3');
+  await page.keyboard.press('Enter');
+  assert.equal(new URL(page.url()).pathname, '/hq/demo/agent/3');
+  await page.keyboard.press('Alt+ArrowLeft');
+  await page.waitForURL('**/demo/board');
+  assert.equal(calls, 0, 'demo must not contact Runtime');
+  await page.goto(host + '/hq/swarm/sw-test/screen/m-test');
+  await page.waitForSelector('#record[open]');
+  assert.match(await page.innerText('#details'), /Running QA/);
+  offline = true;
+  await page.waitForFunction(() => document.querySelector('#live').textContent === 'OFFLINE');
+  assert.doesNotMatch(await page.innerText('#details'), /工作中/);
+  offline = false;
+  await page.waitForFunction(() => document.querySelector('#live').textContent.includes('1/1'));
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Home');
+  await page.waitForURL('**/hq');
+  await page.locator('#dock button').first().waitFor();
+  await shot('lobby');
+  await page.keyboard.press('m');
+  await page.click('[data-dest="/hq/ceo"]');
+  await page.waitForFunction(() => document.querySelector('#place').textContent.includes('总裁室'));
+  await shot('ceo');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(host + '/hq/demo');
+  await page.waitForFunction(() => document.querySelector('#live').textContent.includes('DEMO'));
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+  await page.click('#floor-toggle');
+  await page.waitForSelector('#floor [data-seat="2"]');
+  await shot('mobile');
+  assert.deepEqual(errors, []);
+  console.log('HQ browser checks passed');
+} finally {
+  await browser.close();
+}

@@ -978,7 +978,9 @@ In HQ, click **进入漫游** to capture the mouse, or drag to look around. Walk
 `Shift` to move faster, and press `E`/`F` or click a monitor, board or door. `Esc` dismisses a
 panel or releases the mouse. `V` toggles a raised viewpoint. Touch devices have directional
 buttons. `M` or `Cmd/Ctrl+K` opens search; type a project or member, use arrows and Enter,
-or star a destination. `Tab` lists this office's members. `Home` returns to the lobby;
+or star a destination. The office floor plan shows your heading and each desk's signal: mint for
+working, amber for waiting, grey for offline. Click a desk, board or entrance to teleport. On small
+screens tap **工位地图** to expand it. `Tab` lists this office's members. `Home` returns to the lobby;
 `Alt+Left`/`Alt+Right` revisit locations. The CEO room shows aggregate project status and spend.
 Open `/hq/demo` to explore an explicitly labeled three-person sample without any running jobs.
 Its desk data is illustrative and does not dispatch tasks or incur charges. In real offices,

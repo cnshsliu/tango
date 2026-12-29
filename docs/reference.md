@@ -2251,6 +2251,10 @@ to 120 seconds. Offline workers are not animated. Only the current room is rende
 recent destinations and transition preferences are local to the browser. See the handbook for controls.
 The engine license is served at `/hq-license.txt`; maintainers can rebuild the pinned, compressed
 engine with `sh crates/tango-swarm/vendor/build-hq-engine.sh`. Cargo builds use the checked-in bundle.
+The clickable floor plan tracks the camera and uses the same safe landing points as the directory.
+For the optional browser smoke test, run `node /path/to/crates/tango-swarm/tests/hq-browser.mjs <port> [screenshot-directory]`
+from a directory with Playwright installed (`CHROME_CHANNEL=chrome` for installed Chrome). It uses
+an isolated browser context and mock RPCs, including a simulated disconnect and recovery.
 
 ### Secret broker references and HTTP proxy
 

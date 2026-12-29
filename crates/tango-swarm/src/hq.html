@@ -230,8 +230,124 @@
         max-height: 48vh;
         overflow: auto;
       }
-      #close {
+      #floor {
+        position: fixed;
+        right: 22px;
+        bottom: 94px;
+        width: 246px;
+        padding: 10px;
+        border-radius: 16px;
+        background: #0b1d25e8;
+        border: 1px solid var(--edge);
+        backdrop-filter: blur(16px);
+        box-shadow: 0 12px 30px #00161833;
+      }
+      #floor-toggle {
+        width: 100%;
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 4px 5px;
+        color: var(--mint);
+        font-size: 12px;
+        font-weight: 650;
+        background: transparent;
+        border: 0;
+      }
+      #floor-toggle::after {
+        content: '−';
+      }
+      #floor-toggle[aria-expanded='false']::after {
+        content: '＋';
+      }
+      #floor:has([aria-expanded='false']) {
+        width: 142px;
+        padding: 6px;
+      }
+      #floor-grid {
+        position: relative;
+        margin: 8px 0 0;
+        height: 152px;
+        border: 1px solid #b8ffe548;
+        border-radius: 9px;
+        background-color: #122c34;
+        background-image:
+          linear-gradient(#fff1 1px, transparent 1px), linear-gradient(90deg, #fff1 1px, transparent 1px);
+        background-size: 16px 16px;
+      }
+      #floor-grid button {
+        position: absolute;
+        transform: translate(-50%, -50%);
+        font: 600 11px system-ui;
+        border-radius: 5px;
+        padding: 5px 3px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        line-height: 16px;
+        background: #314852;
+        border-color: #779298;
+        min-width: 32px;
+      }
+      #floor-grid button[data-signal='idle'] {
+        color: #ffdda1;
+        border-color: #eec781;
+        background: #493e2d;
+      }
+      #floor-grid button[data-signal='live'] {
+        color: #a9ffdf;
+        border-color: #7cdcb8;
+        background: #16473f;
+      }
+      #floor-grid button:hover,
+      #floor-grid button:focus-visible {
+        filter: brightness(1.4);
+        outline: 2px solid white;
+      }
+      #floor-board {
+        left: 50%;
+        top: 10%;
+        width: 44%;
+      }
+      #floor-door {
+        left: 50%;
+        top: 93%;
+        width: 30%;
+      }
+      #locator {
+        position: absolute;
+        width: 12px;
+        height: 15px;
+        background: white;
+        clip-path: polygon(50% 0, 100% 100%, 50% 80%, 0 100%);
+        pointer-events: none;
+        z-index: 2;
+      }
+      #floor-key {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #adc4cc;
+        margin: 9px 4px 0;
+      }
+      #floor-key span:first-child {
+        color: var(--mint);
+      }
+      #floor-key span:nth-child(2) {
+        color: #ffdda1;
+      }
+      #floor:has([aria-expanded='false']) #floor-key {
         display: none;
+      }
+      @media (max-width: 800px), (max-height: 550px) {
+        #floor {
+          right: 10px;
+          bottom: 148px;
+          max-height: 52vh;
+          overflow: auto;
+        }
+        #floor:has([aria-expanded='false']) {
+          bottom: 142px;
+        }
       }
       #license {
         position: fixed;
@@ -486,6 +602,13 @@
       ><button data-key="KeyS" aria-label="后退">↓</button
       ><button data-key="KeyD" aria-label="向右">→</button>
     </div>
+    <aside id="floor" hidden aria-label="办公室平面图">
+      <button id="floor-toggle" aria-controls="floor-grid" aria-expanded="true">工位地图 · 传送</button>
+      <div id="floor-grid"></div>
+      <div id="floor-key">
+        <span>● 工作中</span><span>● 等待</span><span>● 离线</span><span>▲ 你</span>
+      </div>
+    </aside>
     <div id="reticle"></div>
     <button id="notice" hidden></button><button id="aim"></button>
     <div id="error" role="alert"></div>

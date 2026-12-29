@@ -278,7 +278,13 @@ $('query').oninput = () => {
   renderDirectory();
 };
 $('query').onkeydown = (e) => {
-  if (e.key === 'Enter' && !e.isComposing && visible[index]) go(visible[index].path);
+  if (e.key === 'Enter' && !e.isComposing && visible[index]) {
+    // Closing the dialog restores focus to the trigger. Do not let Enter
+    // activate that button again after navigating to the selected desk.
+    e.preventDefault();
+    go(visible[index].path);
+    return;
+  }
   if (['ArrowDown', 'ArrowUp'].includes(e.key) && visible.length) {
     e.preventDefault();
     index = (index + (e.key === 'ArrowDown' ? 1 : -1) + visible.length) % visible.length;
@@ -399,6 +405,7 @@ function build(r, layout) {
   room.desks = desks;
   room.board = board;
   room.tick = buildRoom(B, scene, { ...room, desks, boards: [board], doors: [{ x: 0, z: -depth / 2 }] });
+  floorPlan();
   const box = (x, y, z, w, h, d) => {
     const b = B.MeshBuilder.CreateBox('bezel', { width: w, height: h, depth: d }, scene);
     b.position.set(x, y, z);
@@ -458,6 +465,56 @@ function build(r, layout) {
     () => showDirectory(),
     true,
   );
+}
+const compactMap = matchMedia('(max-width:800px), (max-height:550px)');
+function expandMap(open) {
+  $('floor-toggle').setAttribute('aria-expanded', String(open));
+  $('floor-grid').hidden = !open;
+}
+$('floor-toggle').onclick = () => expandMap($('floor-grid').hidden);
+compactMap.onchange = () => expandMap(!compactMap.matches);
+expandMap(!compactMap.matches);
+function floorPlan() {
+  const grid = $('floor-grid');
+  $('floor').hidden = !room.id;
+  grid.replaceChildren();
+  if (!room.id) return;
+  const board = button('任务白板', () => go(base(room.id) + '/board'));
+  board.id = 'floor-board';
+  const door = button('入口', () => go(base(room.id)));
+  door.id = 'floor-door';
+  const marker = document.createElement('span');
+  marker.id = 'locator';
+  grid.append(board, door, marker);
+  const rows = new Set(room.desks.map((d) => d.z)).size;
+  grid.style.height = `${Math.max(152, rows * 42 + 76)}px`;
+  room.desks.forEach(({ x, z }, i) => {
+    const id = roster[i].memberId;
+    const seat = button('', () => {
+      if (compactMap.matches) expandMap(false);
+      go(base(room.id) + '/agent/' + encodeURIComponent(id));
+    });
+    seat.dataset.seat = id;
+    seat.style.left = `${(0.5 + x / room.width) * 100}%`;
+    seat.style.top = `${(0.5 - z / room.depth) * 100}%`;
+    seat.style.width = `${Math.min(31, 310 / room.width)}%`;
+    grid.append(seat);
+    room.update.push(() => {
+      const m = roster[i];
+      seat.textContent = m.name || m.role;
+      seat.title = `${m.name} · ${m.role} · ${presence(m)}`;
+      seat.setAttribute('aria-label', `传送到 ${seat.title}`);
+      seat.dataset.signal = m.active ? 'live' : m.online ? 'idle' : 'away';
+    });
+  });
+  room.locate = () => {
+    if (grid.hidden) return;
+    const pos = overhead?.pos || camera.position,
+      yaw = (overhead?.rot || camera.rotation).y;
+    marker.style.left = `${(0.5 + pos.x / room.width) * 100}%`;
+    marker.style.top = `${(0.5 - pos.z / room.depth) * 100}%`;
+    marker.style.transform = `translate(-50%,-50%) rotate(${yaw}rad)`;
+  };
 }
 function safe(x, z) {
   return (
@@ -593,6 +650,7 @@ async function refresh() {
       m.online = false;
     });
     room?.update.forEach((update) => update());
+    if ($('record').open) renderRecord();
   } finally {
     loading = false;
     if (pending) {
@@ -726,6 +784,7 @@ function frame() {
     if (safe(x, p.z)) p.x = x;
     if (safe(p.x, z)) p.z = z;
   }
+  room.locate?.();
   room.tick(performance.now() / 1000);
   scene.render();
   const hit = scene.pick(engine.getRenderWidth() / 2, engine.getRenderHeight() / 2)?.pickedMesh;
