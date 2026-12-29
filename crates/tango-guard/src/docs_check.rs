@@ -113,7 +113,13 @@ fn rust_file(root: &Path, p: &str) -> String {
 }
 
 fn rust_dir(root: &Path, dir: &str) -> String {
-    crate::util::walk(&root.join(dir)).iter().filter(|f| f.ends_with(".rs")).map(|f| rust_file(root, &format!("{dir}/{f}"))).collect::<Vec<_>>().join("\n")
+    crate::util::walk(&root.join(dir))
+        .iter()
+        // Out-of-line #[cfg(test)] modules are invisible to without_tests().
+        .filter(|f| f.ends_with(".rs") && !f.split('/').any(|part| part == "tests"))
+        .map(|f| rust_file(root, &format!("{dir}/{f}")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn serve_files(root: &Path) -> Vec<String> {
@@ -224,13 +230,13 @@ pub fn inventory(root: &Path) -> Vec<Kind> {
     ]
 }
 
-/// Every command the TUI dispatches: the `"/name"` arms of `run_slash` in `tui/src/app.rs`,
+/// Every command the TUI dispatches: the `"/name"` arms of `run_slash` in `tui/src/app/slash.rs`,
 /// including the aliases written as `"/a" | "/b" =>`.
 ///
 /// The strings in those arms that do not start with `/` are the command's own arguments (`"append"`,
 /// `"dark"`, `"on"`), matched by an inner `match` — they are not commands and must not be checked.
 pub fn tui_commands(root: &Path) -> Vec<String> {
-    let src = rust_file(root, "tui/src/app.rs");
+    let src = rust_file(root, "tui/src/app/slash.rs");
     let Some(at) = src.find("fn run_slash(") else { return Vec::new() };
     let body = src[at..].split("\n    fn ").next().unwrap_or("").to_string();
     let mut names: Vec<String> = Vec::new();
@@ -388,9 +394,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-guard-tuicmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mk = |app: &str, md: &str| {
-            std::fs::create_dir_all(dir.join("tui/src")).unwrap();
+            std::fs::create_dir_all(dir.join("tui/src/app")).unwrap();
             std::fs::create_dir_all(dir.join("docs")).unwrap();
-            std::fs::write(dir.join("tui/src/app.rs"), app).unwrap();
+            std::fs::write(dir.join("tui/src/app/slash.rs"), app).unwrap();
             std::fs::write(dir.join("docs/reference.md"), md).unwrap();
         };
 
@@ -501,6 +507,7 @@ fn after() { env::var("TANGO_AFTER"); }
 "#);
         w(&format!("{CORE}/hooks.rs"), r#"pub const HOOK_EVENTS: &[&str] = &["PreToolUse", "PostToolUse", "Stop"];"#);
         w(&format!("{CORE}/bin/other.rs"), r#"let m = cfg["zzz"]; env::var_os("TANGO_OS"); env::var("HOME");"#);
+        w("tui/src/app/tests/rendering.rs", r#"env::var("TANGO_TEST_ONLY");"#);
         w(&format!("{CORE}/serve.rs"), "// serve");
         w(&format!("{CORE}/serve_more.rs"), r#"const IMMEDIATE: &[&str] = &["status", "queue"];
 fn h(cmd: &Value) {

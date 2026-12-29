@@ -27,7 +27,8 @@
     (the "`config.json` keys" table under "Config"), env vars, serve commands and frames ("Serve
     protocol"), hook events ("Hooks"), TUI key actions.
   - `docs/handbook.md` is the user guide: workflows, and every slash command in its
-    "Slash-command reference". A new slash command also goes into `SLASH` in `tui/src/app.rs`
+    "Slash-command reference". A new slash command also goes into `SLASH` in `tui/src/app/commands.rs`,
+    `run_slash` in `tui/src/app/slash.rs`,
     and docs/reference.md's "TUI commands" list (a cargo test checks all agree).
   - `target/debug/tango-guard docs-check` lists anything in the Rust source that the docs don't
     name, CI runs it, and the docs-guard Stop hook sends you back when a turn

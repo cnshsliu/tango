@@ -839,7 +839,7 @@ expired ids leave their trash ops, so undo never promises a file that is already
 
 ### The command list
 
-The full command list the TUI offers (kept in step with `SLASH` in `tui/src/app.rs`, `/help` and
+The full command list the TUI offers (kept in step with `SLASH` in `tui/src/app/commands.rs` and `run_slash` in `tui/src/app/slash.rs`, `/help` and
 the handbook's reference by a cargo test):
 
 TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
@@ -1408,7 +1408,7 @@ from trailing punctuation was a guess, and it filled the panel with offers the u
 track), and a `?choice` block with no question of its own records nothing either: its row would read
 「Tango 在等你选择」, which describes the interface, not a decision anyone can act on. The panel still
 arms from such a block, so the ask stays answerable; the options also remain in the chat.
-`is_not_a_task` in `tui/src/app.rs` is the single place that decides the shape, applied to the blocks
+`is_not_a_task` in `tui/src/app/panels.rs` is the single place that decides the shape, applied to the blocks
 too.
 
 A confirmation row ("Go ahead", "Understood — go ahead") is a closing signal, not a reply format: the
@@ -2367,8 +2367,11 @@ crates/tango-core/src/        the core: a Rust library (tango-core), no UI
 crates/tango-client/src/     the client side of serve (the tango-client crate): start the process,
                             number its commands, take its lines — what the TUI, `tango acp` and a
                             desktop face share; it knows the transport, not what the frames mean
-tui/src/                     the TUI (a Rust binary that embeds the core): app.rs is the screens,
-                            launch.rs the entry, keys.rs the key actions, lang.rs the two languages
+tui/src/                     the TUI (a Rust binary that embeds the core): launch.rs the entry,
+                            keys.rs the key actions, lang.rs the two languages
+tui/src/app/                 mod.rs owns App state; events.rs routes terminal input, keyboard.rs
+                            handles keys, dispatch.rs handles serve frames, draw.rs paints the UI;
+                            tests/ groups regression tests by feature
 crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard
                             binary, run as tango hooks and by CI
 crates/tango-acp/            `tango acp`: the Agent Client Protocol face
