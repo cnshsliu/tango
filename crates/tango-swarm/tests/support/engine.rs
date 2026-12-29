@@ -452,3 +452,45 @@ fn connection_limit_and_frame_limit_return_structured_errors() {
     }
     stop(&root, srv);
 }
+
+#[test]
+fn subscription_cursor_resumes_gap_free_across_runtime_restart() {
+    let (_t, root, srv) = start("sub-restart-cursor");
+    for n in 1..=3 {
+        srv.emit_event("before.restart", serde_json::json!({"n": n})).unwrap();
+    }
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let mut sub = c.subscribe(Some(1), None).unwrap();
+    let mut before = Vec::new();
+    for _ in 0..2 {
+        match sub.next(Duration::from_secs(2)).unwrap() {
+            StreamItem::Event(e) => before.push(e.seq),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(before, vec![2, 3]);
+    drop(sub);
+    drop(c);
+    stop(&root, srv);
+
+    // A fresh Runtime keeps the durable event log, so a cursor from the old process resumes
+    // at the next sequence without replaying duplicates or skipping events.
+    let srv2 = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    srv2.emit_event("after.restart", serde_json::json!({"n": 4})).unwrap();
+    let c2 = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let mut resumed = c2.subscribe(Some(*before.last().unwrap()), None).unwrap();
+    let head = c2
+        .request("runtime.status", serde_json::json!({}))
+        .unwrap()["lastEventSeq"]
+        .as_u64()
+        .unwrap();
+    let mut after = Vec::new();
+    while after.last().copied().unwrap_or(*before.last().unwrap()) < head {
+        match resumed.next(Duration::from_secs(2)).unwrap() {
+            StreamItem::Event(e) => after.push(e.seq),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(after, (4..=head).collect::<Vec<_>>());
+    stop(&root, srv2);
+}

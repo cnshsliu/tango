@@ -1613,7 +1613,9 @@ Subscriptions replay `seq > afterSeq` (omitting `afterSeq` starts at the current
 prefix (`task.` matches `task.created`); filtered events do not queue, though the cursor stays
 global. Each subscription has a bounded queue (default 2048 frames / 4 MiB); a consumer that falls
 behind receives `stream_closed {reason:"lag"}` with `lastDeliveredSeq` and can resume from that
-cursor with `afterSeq`. Shutdown pushes `stream_closed {reason:"shutdown"}`. While draining only
+cursor with `afterSeq`. The event log and sequence numbers survive Runtime restarts, so a cursor
+taken before a restart resumes at the next event without duplicates or gaps. Shutdown pushes
+`stream_closed {reason:"shutdown"}`. While draining only
 mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final responses still work.
 
 ### General-work handoff and remote nodes

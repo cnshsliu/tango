@@ -301,3 +301,68 @@ fn parallel_task_fault_is_leased_retried_and_fenced_while_sibling_delivers() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn concurrent_task_creation_grants_at_most_one_active_lease_under_concurrency_limit() {
+    let t = TestRoot::new("concurrent-claim");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "concurrent claims", "autonomy": "autonomous", "budgetCny": 20,
+                   "maxConcurrency": 1}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for name in ["worker-a", "worker-b"] {
+        c.request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": name, "capabilities": ["code"]}),
+        )
+        .unwrap();
+    }
+    let mut handles = Vec::new();
+    for index in 0..4 {
+        let root = root.clone();
+        let swarm_id = swarm_id.clone();
+        handles.push(std::thread::spawn(move || {
+            let client = Client::connect_local(&root).unwrap();
+            client
+                .request(
+                    "task.create",
+                    json!({"swarmId": swarm_id, "title": format!("competing task {index}"),
+                           "risk": "low", "requiredCapabilities": ["code"]}),
+                )
+                .unwrap()["taskId"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }));
+    }
+    let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let mut assigned = 0;
+    let mut active_leases = 0;
+    for id in &ids {
+        let detail = c.request("task.get", json!({"taskId": id})).unwrap();
+        let leases = detail["leases"].as_array().unwrap();
+        let active: Vec<_> = leases.iter().filter(|l| l["status"] == "active").collect();
+        assert!(active.len() <= 1, "task has multiple active leases: {leases:?}");
+        active_leases += active.len();
+        if let Some(lease) = active.first() {
+            assigned += 1;
+            assert_eq!(detail["task"]["assigneeMemberId"], lease["memberId"]);
+        }
+    }
+    assert_eq!(assigned, 1, "only one task may run under maxConcurrency=1");
+    assert_eq!(active_leases, 1);
+    stop(srv, c);
+}
+
+fn stop(srv: RunningServer, client: Client) {
+    let _ = client.request("runtime.shutdown", json!({"graceMs": 500}));
+    let _ = srv.wait();
+}
