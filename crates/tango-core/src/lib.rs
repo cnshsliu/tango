@@ -33,6 +33,7 @@ pub mod lspfmt;
 pub mod mcp;
 pub mod mcp_remote;
 pub mod misc;
+pub mod model_key;
 pub mod modelutil;
 pub mod net;
 pub mod office;

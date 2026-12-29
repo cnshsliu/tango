@@ -205,7 +205,7 @@ pub fn is_valid_env_name(name: &str) -> bool {
 
 /// Encode one value for a `NAME=VALUE` line, quoted only when the bare form would not parse
 /// back as the same value. Err when the value cannot be stored faithfully (a newline).
-fn encode_env_value(value: &str) -> Result<String, String> {
+pub(crate) fn encode_env_value(value: &str) -> Result<String, String> {
     if value.contains(['\n', '\r']) {
         return Err("value must be a single line".into());
     }
