@@ -3129,14 +3129,14 @@ dependencies = [
 
 [[package]]
 name = "tango-client"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "tango-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -3152,7 +3152,7 @@ dependencies = [
 
 [[package]]
 name = "tango-desktop"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
