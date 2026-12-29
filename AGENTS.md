@@ -1,5 +1,10 @@
 # tango repo notes for agents
 
+- Release operations: use `scripts/release.sh build` (workspace + independent TUI, syncs
+  the launcher copy), `install --bin-dir DIR` only on request. For a version release write
+  bilingual notes, run `scripts/release.sh prepare X.Y.Z`, then `check X.Y.Z` before tagging.
+  Do not hand-edit lockfiles. See `docs/release-workflow.md`.
+
 - Rust is the only implementation (the TypeScript one was deleted on 2026-12-06; read it with
   `git show ts-final:<path>`, never add TS). Tests are `cargo test -p tango-core` and `cargo test`
   in `tui/`, and `cargo test -p tango-guard` for the repo guards; there is no parity harness

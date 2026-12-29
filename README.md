@@ -150,6 +150,7 @@ can embed.
 - **[docs/reference.md](docs/reference.md)** — the complete reference: every CLI flag and
   subcommand, tool, config key, hook event, serve command and frame, env var and key action.
 - **[docs/gateways.md](docs/gateways.md)** — gateway keys, live catalogs, pricing tiers.
+- **[Release workflow](docs/release-workflow.md)** — build locally, prepare versions and check all three lockfiles.
 - **`docs/releases/`** — release notes; `AGENTS.md` — what agents working on this repo must know.
 
 ## Development

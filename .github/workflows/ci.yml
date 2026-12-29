@@ -4,9 +4,8 @@
 # the packages are kept as workflow artifacts for two weeks (a "dev" build: usable, unannounced).
 #
 # A push of a tag `vX.Y.Z` is the release decision: the same packages then become a GitHub
-# Release with SHA256SUMS, which is what install.sh downloads. Bump the version first (the
-# two places: tui/Cargo.toml, crates/tango-core/Cargo.toml), write
-# docs/releases/vX.Y.Z.md, then
+# Release with SHA256SUMS, which is what install.sh downloads. Write
+# docs/releases/vX.Y.Z.md and run scripts/release.sh prepare X.Y.Z before committing, then
 # `git tag vX.Y.Z && git push origin vX.Y.Z`.
 #
 # Manual run (workflow_dispatch): checks and packages only, no release.
@@ -41,6 +40,9 @@ jobs:
             . -> target
             tui
             desktop/src-tauri
+      - run: sh scripts/test-release.sh
+      - if: startsWith(github.ref, 'refs/tags/v')
+        run: sh scripts/release.sh check "$GITHUB_REF_NAME"
       # the serve binary the ACP end-to-end test drives (it runs the real `tango serve`)
       - run: cargo build --locked -p tango-core --bins
       - run: cargo test --locked -p tango-core -p tango-client -p tango-acp

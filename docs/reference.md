@@ -859,6 +859,24 @@ queued prompts, uncommitted files, commits not pushed to the tracking branch, or
 merged into the default branch — printing every reason and leaving the session open; add
 `--force` (`/purge --force`, `/exit-purge --force`, `/exit --purge --force`) to skip that check.
 
+### Lookup limits
+
+A local Chinese/English classifier recognizes short Git, file and process inventories, not
+all questions. Mixed or unrecognized requests keep the ordinary turn policy. Recognized
+lookups skip the flow judge and plan. They have a 45-second cooperative interrupt, at most
+three model rounds and a requested output cap of 1024 tokens per request (or the model's
+lower cap). Provider and tool cancellation is cooperative. The earlier foreground command
+deadline still wins. A single admitted lookup exhausts the tool budget; later requests omit
+tools and unexpected calls get an error result without execution. The only shell forms are
+simple inventory commands (including bounded Git log and status, branch and worktree lists),
+up to four joined with `&&` or `;`. No background jobs. Existing permissions and hooks
+still apply. This is an effort guard, not an OS sandbox.
+
+Within one model batch, successful equivalent inventory probes and identical read, ls,
+find, grep or diff requests refer back to the first result. An error or any executed call
+outside that set clears the snapshot. There is no reuse between batches or prompts.
+See [release workflow](release-workflow.md) for standard build, install and version checks.
+
 ## Config
 
 All user state lives in `~/.tango/` (override with `TANGO_HOME`):

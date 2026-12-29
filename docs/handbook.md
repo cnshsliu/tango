@@ -557,7 +557,13 @@ in the conversation, as a `[wait guard]` line the model reads at its next step:
   past its budget. A turn that only waits is time
   you cannot see or use, and the model cannot see the clock — tango can.
 
-All of it is `waitGuard` in `~/.tango/config.json`: `false` turns it off, and
+For short inventory requests such as “what worktrees/branches do we have for this project?”
+or “查看当前分支”, tango skips planning and allows one read-only lookup. A single shell call
+may combine `git worktree list && git branch -a`. Builds, edits and pushes are blocked in
+that turn. Ask for changes explicitly in a separate prompt if needed. This fast path is
+separate from the wait guard; see [the reference](reference.md#lookup-limits).
+
+The waiting rules above use `waitGuard` in `~/.tango/config.json`: `false` turns it off, and
 `{ "sleepSeconds": 30, "minutes": 15, "repeats": 3, "turnMinutes": 30 }` is the default (a `0`
 switches one limit off). Background commands are never counted — a `sleep` there is not holding
 the turn.

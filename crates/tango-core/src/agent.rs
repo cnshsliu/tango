@@ -1697,6 +1697,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn run_tool(&mut self, call: &Value) -> Value {
+        self.run_scoped_tool(call, &Default::default())
+    }
+
+    fn run_scoped_tool(&mut self, call: &Value, scope: &crate::turn_scope::Scope) -> Value {
         let name = call["name"].as_str().unwrap_or("").to_string();
         let id = call["id"].clone();
         let fail = |text: String| json!({"type":"tool_result","toolCallId":id,"content":[{"type":"text","text":text}],"isError":true});
@@ -1724,7 +1728,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let t0 = std::time::Instant::now();
         let sid = self.st().id.clone();
         let abort = self.abort.clone();
-        let deadline = self.wait_guard.as_ref().and_then(|g| g.deadline());
+        let deadline = scope.deadline(self.wait_guard.as_ref().and_then(|g| g.deadline()));
         let mut result = match self
             .tools
             .execute_call(call["id"].as_str().unwrap_or(""), &name, &call["input"], &self.cwd(), &sid, &abort, deadline)
@@ -1833,6 +1837,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         {
             self.append_wait_note(&ctx);
         }
+        let scope = if images.is_empty() && display_kind.is_none() {
+            crate::turn_scope::Scope::new(text)
+        } else {
+            Default::default()
+        };
         let mut content = vec![json!({"type":"text","text":text})];
         content.extend(images);
         let prompt_at = {
@@ -1855,7 +1864,15 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             ib.busy = true;
             ib.hook_stop = None;
         }
-        let result = self.prompt_loop(prompt_at, flow, on_event);
+        // Use the scheduler's cancellable timer: a stalled provider stream must not
+        // hold a lookup open, and a completed turn must not interrupt the next one.
+        let timer = scope.deadline(None).map(|at| crate::scheduler::abort_at(self.abort.clone(), at));
+        let result = self.prompt_loop(prompt_at, flow && !scope.quick(), scope, on_event);
+        let result = if timer.is_some_and(|timer| timer.finish()) {
+            Ok(self.wait_stopped("[lookup] Time limit reached. Query interrupted."))
+        } else {
+            result
+        };
         // All exits, including errors and Ctrl+C, discard the borrowed chain before any
         // post-turn jobs. Never restore over an explicit mid-round /model change.
         if self.round_route.take().is_some() {
@@ -1895,6 +1912,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         &mut self,
         prompt_at: usize,
         flow: bool,
+        mut scope: crate::turn_scope::Scope,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
@@ -1934,6 +1952,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             } else { None }
         } else { None };
         for _turn in 0..self.max_turns {
+            if scope.quick() && (_turn >= 3 || scope.expired()) {
+                return Ok(self.wait_stopped("[lookup] Query limit reached. No further tools were run."));
+            }
             self.announce_instructions();
             self.flush_supplements();
             self.compact_if_needed();
@@ -1946,7 +1967,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             if let Some(stopped) = self.check_budget(on_event) {
                 return Ok(stopped);
             }
-            let req = self.request();
+            let mut req = self.request();
+            scope.request(&mut req);
             let model = self.model();
             self.check_per_call(&model, on_event);
             self.emit("before_request", json!({"req": req, "model": model}));
@@ -1955,7 +1977,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 Ok(m) => m,
                 Err(ModelError::BudgetPause(note)) => return Ok(note),
                 Err(e) if crate::modelutil::context_overflow(&e.message()) && !self.aborted() => {
-                    self.recover_overflow(e, on_event, gear.as_mut())?
+                    self.recover_overflow(e, on_event, gear.as_mut(), &scope)?
                 }
                 // a text-only model rejected a picture: drop it from later requests and stop
                 // so the user can describe it. Do not ask the model to continue without it.
@@ -2031,7 +2053,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             // P1-2's automatic half: a read-only run is exploration, and exploration is mostly
             // small shell lookups. Each one is a whole round trip that re-sends the context, so
             // they are merged into a single call here rather than merely hinted about.
-            let calls = self.merge_readonly_lookups(calls);
+            let calls = if scope.quick() { calls } else { self.merge_readonly_lookups(calls) };
+            let mut snapshots = std::collections::HashMap::<String, Value>::new();
             for call in &calls {
                 // an interrupt ends the turn now: the calls behind the interrupted one never run
                 if self.aborted() {
@@ -2055,13 +2078,30 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     }));
                     continue;
                 }
+                let key = crate::turn_scope::snapshot_key(call);
+                if let Some(id) = key.as_ref().and_then(|k| snapshots.get(k)) {
+                    results.push(json!({"type":"tool_result", "toolCallId":call["id"],
+                        "content":[{"type":"text","text":format!("Same lookup as {id}; use its result above.")}],"isError":false}));
+                    continue;
+                }
+                if !scope.admit(call) {
+                    results.push(json!({"type":"tool_result", "toolCallId":call["id"],
+                        "content":[{"type":"text","text":"[lookup] Not run. Only one read-only inventory call is allowed. Answer from available facts."}],"isError":true}));
+                    continue;
+                }
                 if let Some(g) = self.wait_guard.as_mut() {
                     wait_notes.extend(g.before_call(
                         call["name"].as_str().unwrap_or(""),
                         &call["input"],
                     ));
                 }
-                let result = self.run_tool(call);
+                let result = self.run_scoped_tool(call, &scope);
+                match key {
+                    Some(k) if result["isError"] != true => {
+                        snapshots.insert(k, call["id"].clone());
+                    }
+                    _ => snapshots.clear(),
+                }
                 results.push(result);
             }
             let _ = self
@@ -2769,7 +2809,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let end = match self.flow_review() {
             FlowReviewEnd::Fixed(_) => {
                 let at = self.st().entry_count().saturating_sub(1);
-                match self.prompt_loop(at, false, on_event) {
+                match self.prompt_loop(at, false, Default::default(), on_event) {
                     Ok(m) => Ok(FlowReviewEnd::Fixed(m)),
                     Err(ModelError::Aborted) => Ok(FlowReviewEnd::Stopped),
                     Err(_) if self.aborted() => Ok(FlowReviewEnd::Stopped),
@@ -3069,10 +3109,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         err: ModelError,
         on_event: &mut dyn FnMut(&Value),
         gear: Option<&mut RoundEffort>,
+        scope: &crate::turn_scope::Scope,
     ) -> Result<Value, ModelError> {
         match self.compact("overflow") {
             Ok(true) => {
-                let req = self.request();
+                let mut req = self.request();
+                scope.request(&mut req);
                 let model = self.model();
                 self.emit("before_request", json!({"req": req, "model": model}));
                 self.stream_model_with(&req, on_event, true, None, gear, true)
@@ -3321,6 +3363,53 @@ mod tests {
                 .unwrap_or(false)));
         assert!(a.total_cost_usd() > 0.0);
     }
+    #[test]
+    fn scoped_lookup_blocks_extras_and_pairs_every_id() {
+        let calls = done(json!([
+            {"type":"tool_call","id":"x","name":"bash","input":{"command":"git status && cargo test"}},
+            {"type":"tool_call","id":"a","name":"bash","input":{"command":"git worktree list && git branch -a"}},
+            {"type":"tool_call","id":"b","name":"bash","input":{"command":"git branch -vv"}},
+            {"type":"tool_call","id":"y","name":"bash","input":{"command":"git push"}}
+        ]), "tool_use");
+        let mut a = agent(ScriptModel(vec![calls]), EchoTools(false), Bus(None));
+        a.prompt("what worktree/branches do we have for this project?", vec![], None, &mut |_| {}).unwrap();
+        let history = a.st().messages();
+        let results = history[2]["content"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[1]["isError"], false);
+        for i in [0, 2, 3] { assert_eq!(results[i]["isError"], true); }
+    }
+
+    #[test]
+    fn lookup_snapshots_survive_other_probes_but_not_mutations() {
+        let batch = done(json!([
+            {"type":"tool_call","id":"a","name":"bash","input":{"command":"git branch -a"}},
+            {"type":"tool_call","id":"b","name":"bash","input":{"command":"pwd"}},
+            {"type":"tool_call","id":"c","name":"bash","input":{"command":"git  branch --all", "timeout":4}},
+            {"type":"tool_call","id":"d","name":"bash","input":{"command":"git branch new"}},
+            {"type":"tool_call","id":"e","name":"bash","input":{"command":"git branch -a"}}
+        ]), "tool_use");
+        let mut a = agent(ScriptModel(vec![batch]), EchoTools(false), Bus(None));
+        a.prompt("list branches and create a branch", vec![], None, &mut |_| {}).unwrap();
+        let messages = a.st().messages();
+        let results = &messages[2]["content"];
+        assert_eq!(results[2]["toolCallId"], "c");
+        assert!(results[2]["content"][0]["text"].as_str().unwrap().contains("Same lookup"));
+        assert_eq!(results[4]["content"][0]["text"], "ran git branch -a");
+    }
+
+    #[test]
+    fn lookup_cannot_reopen_tools_and_next_turn_is_unrestricted() {
+        let call = |cmd: &str| done(json!([{"type":"tool_call","id":cmd,"name":"bash","input":{"command":cmd}}]), "tool_use");
+        let mut a = agent(ScriptModel(vec![call("git status"), call("cargo test"),
+            done(json!([{"type":"text","text":"ok"}]), "stop"), call("cargo test")]), EchoTools(false), Bus(None));
+        a.prompt("git status", vec![], None, &mut |_| {}).unwrap();
+        let history = a.st().messages();
+        assert_eq!(history[4]["content"][0]["isError"], true);
+        a.prompt("run tests", vec![], None, &mut |_| {}).unwrap();
+        assert!(serde_json::to_string(&a.st().messages()).unwrap().contains("ran cargo test"));
+    }
+
     #[test]
     fn max_turns_fuse() {
         let l = done(
