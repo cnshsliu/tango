@@ -1,0 +1,73 @@
+name: Matrix notify
+
+# Posts a one-line notice to the project's Matrix room on pushes to main,
+# pull request activity and published releases.
+# Required repository secrets:
+#   MATRIX_ACCESS_TOKEN  access token of the posting account (a dedicated bot is best)
+#   MATRIX_ROOM_ID       room id, e.g. !abc123:matrix.org (not the #alias)
+# Optional repository variable:
+#   MATRIX_HOMESERVER    defaults to https://matrix-client.matrix.org
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, closed, reopened]
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build message
+        id: msg
+        env:
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+          PUSH_MSG: ${{ github.event.head_commit.message }}
+          PUSH_URL: ${{ github.event.compare }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          REL_URL: ${{ github.event.release.html_url }}
+        run: |
+          case "$EVENT" in
+            push)
+              first_line="$(printf '%s' "$PUSH_MSG" | head -n1)"
+              text="[$REPO] $ACTOR pushed to main: $first_line $PUSH_URL" ;;
+            pull_request)
+              action="$PR_ACTION"
+              [ "$action" = closed ] && [ "$PR_MERGED" = true ] && action=merged
+              text="[$REPO] PR #$PR_NUM $action by $ACTOR: $PR_TITLE $PR_URL" ;;
+            release)
+              text="[$REPO] release $REL_TAG published: $REL_URL" ;;
+          esac
+          delim="EOF_$(od -An -tx8 -N8 /dev/urandom | tr -d " ")"
+          printf "text<<%s\n%s\n%s\n" "$delim" "$text" "$delim" >> "$GITHUB_OUTPUT"
+
+      - name: Send to Matrix
+        env:
+          TOKEN: ${{ secrets.MATRIX_ACCESS_TOKEN }}
+          ROOM: ${{ secrets.MATRIX_ROOM_ID }}
+          HS: ${{ vars.MATRIX_HOMESERVER || 'https://matrix-client.matrix.org' }}
+          TEXT: ${{ steps.msg.outputs.text }}
+        run: |
+          if [ -z "$TOKEN" ] || [ -z "$ROOM" ]; then
+            echo "MATRIX_ACCESS_TOKEN or MATRIX_ROOM_ID not set; skipping"; exit 0
+          fi
+          room_enc="$(jq -rn --arg r "$ROOM" '$r|@uri')"
+          txn="gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          body="$(jq -n --arg t "$TEXT" '{msgtype:"m.notice", body:$t}')"
+          curl -fsS -X PUT \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            --data "$body" \
+            "$HS/_matrix/client/v3/rooms/$room_enc/send/m.room.message/$txn"
