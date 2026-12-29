@@ -28,6 +28,7 @@ pub struct TuiData {
     pub task_index: usize,
     pub approval_index: usize,
     pub view: usize,
+    pub verbose: bool,
     pub status: String,
     pub confirm: Option<(bool, String)>,
 }
@@ -45,6 +46,7 @@ impl Default for TuiData {
             task_index: 0,
             approval_index: 0,
             view: 0,
+            verbose: false,
             status: String::new(),
             confirm: None,
         }
@@ -120,9 +122,13 @@ impl TuiData {
                 .and_then(|v| v.get("approvals").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
             if self.events.is_empty() {
+                // Read the tail, not the oldest page of a long-running swarm.
+                let latest = client.request("runtime.status", json!({})).ok()
+                    .and_then(|s| s["lastEventSeq"].as_u64()).unwrap_or_default();
+                let after = self.last_event_seq.max(latest.saturating_sub(500));
                 if let Ok(audit) = client.request(
                     "audit.query",
-                    json!({ "afterSeq": self.last_event_seq, "limit": 5000 }),
+                    json!({ "afterSeq": after, "limit": 500 }),
                 ) {
                     if let Some(events) = audit.get("events").and_then(Value::as_array) {
                         for event in events {
@@ -184,6 +190,75 @@ fn tab_bar(view: usize, width: usize) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn activity(data: &TuiData, rows: usize) -> Vec<String> {
+    let selected = data.selected_swarm_id();
+    let mut finished = std::collections::HashSet::new();
+    let mut shown = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for event in data.events.iter().rev() {
+        if lines.len() >= rows { break; }
+        let p = &event["payload"];
+        let kind = event["kind"].as_str().unwrap_or_default();
+        if data.verbose {
+            lines.push(format!("#{:<5} {kind}  {p}", event["seq"].as_u64().unwrap_or(0)));
+            continue;
+        }
+        if let Some(id) = selected.as_deref() {
+            if p["swarmId"].as_str() != Some(id) { continue; }
+        }
+        let mid = p["memberId"].as_str();
+        let tid = p["taskId"].as_str();
+        let action = p["actionId"].as_str();
+        let model = p["model"].as_str().unwrap_or("Model");
+        let ms = event["occurredAtMs"].as_u64();
+        let message = match kind {
+            "lease.renewed" | "lease.granted" | "action.intended" | "task.quality_gates"
+            | "worker.writer_registered" | "worker.writer_ended" | "member.session_created"
+            | "member.session_revoked" => continue,
+            "cost.recorded" if p["kind"] == "model" => continue,
+            "model.request_completed" | "model.request_failed" => {
+                if let Some(id) = action { finished.insert(id); }
+                let status = p["status"].as_u64();
+                if kind == "model.request_failed" || status.is_some_and(|s| !(200..300).contains(&s)) {
+                    format!("{model} request failed{}", status.map(|s| format!(" · HTTP {s}")).unwrap_or_default())
+                } else {
+                    // Keep the latest success per task, not a wall of model calls.
+                    if !shown.insert((mid, tid)) { continue; }
+                    let start = action.and_then(|id| data.events.iter().rev().find(|e| {
+                        e["kind"] == "model.request_dispatched" && e["payload"]["actionId"] == id
+                    })).and_then(|e| e["occurredAtMs"].as_u64());
+                    let elapsed = ms.zip(start).and_then(|(end, start)| end.checked_sub(start))
+                        .map(|dt| format!(" · {:.1}s", dt as f64 / 1000.0)).unwrap_or_default();
+                    let cost = p["costCny"].as_f64().map(|v| format!(" · ¥{v:.2}")).unwrap_or_default();
+                    format!("{model} replied{elapsed}{cost}")
+                }
+            }
+            "model.request_dispatched" if action.is_some_and(|id| finished.contains(id)) => continue,
+            "model.request_dispatched" => format!("Sent request to {model}"),
+            "task.assigned" => format!("Assigned · attempt {}", p["attempt"]),
+            "task.progress" => text(p, "message"),
+            "task.review_required" => "Awaiting review".into(),
+            "task.rework_required" => "Changes requested".into(),
+            "task.retry" => format!("Retry authorized · {}", text(p, "reason")),
+            "task.failed" => format!("Failed · {}", text(p, "reason")),
+            "task.attempts_exhausted" => "Retries exhausted · intervention required".into(),
+            "task.completed" => "Task completed".into(),
+            "task.stalled" | "task.stalled_escalated" => "No recent stage progress".into(),
+            "lease.expired" => "Lease expired".into(),
+            "deliverable.added" => format!("Delivered {}", text(p, "refUri")),
+            "swarm.goal_updated" => format!("Goal updated · {}", text(p, "reason")),
+            _ => format!("{} {}", kind.replace(['.', '_'], " "), text(p, "reason")),
+        };
+        let role = mid.and_then(|id| data.swarm_detail.as_ref()?["members"].as_array()?
+            .iter().find(|m| m["memberId"] == id)?["role"].as_str());
+        let who = role.or(mid).or(tid).unwrap_or("Swarm");
+        let time = ms.map(|ms| format!("{:02}:{:02}:{:02}Z", ms / 3600000 % 24, ms / 60000 % 60, ms / 1000 % 60))
+            .unwrap_or_else(|| format!("#{}", event["seq"]));
+        lines.push(format!("{time}  {}  {message}", short(who)));
+    }
+    lines
 }
 
 pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
@@ -308,21 +383,11 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             }
         }
         3 => {
-            if data.events.is_empty() {
-                lines.push("  No events recorded yet.".into());
+            let progress = activity(data, body_rows);
+            if progress.is_empty() {
+                lines.push("  No recent activity in this view.".into());
             }
-            for event in data.events.iter().rev().take(body_rows) {
-                lines.push(truncate(
-                    &format!(
-                        "#{:<5} {}  {}",
-                        event.get("seq").and_then(Value::as_i64).unwrap_or(0),
-                        text(event, "kind"),
-                        serde_json::to_string(event.get("payload").unwrap_or(&Value::Null))
-                            .unwrap_or_default()
-                    ),
-                    width,
-                ));
-            }
+            lines.extend(progress);
         }
         _ => {}
     }
@@ -342,6 +407,11 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             ),
             width,
         ));
+    } else if data.view == 3 {
+        let toggle = if data.verbose { "v summary · All events" } else { "v verbose · Progress" };
+        let cost = data.swarms.get(data.selected_swarm).and_then(|s| s["spentCny"].as_f64())
+            .map(|v| format!(" · Swarm ¥{v:.2}")).unwrap_or_default();
+        lines.push(truncate(&format!("{toggle} · q quit{cost} · r refresh  {}", data.status), width));
     } else if exhausted.is_some() {
         lines.push(truncate("q quit · 2 Tasks · 4 Activity · Resume alone cannot add attempts", width));
     } else {
@@ -562,6 +632,7 @@ fn handle_key(client: &Client, data: &mut TuiData, code: KeyCode, modifiers: Key
         KeyCode::Char('2') => data.view = 1,
         KeyCode::Char('3') => data.view = 2,
         KeyCode::Char('4') => data.view = 3,
+        KeyCode::Char('v') if data.view == 3 => data.verbose = !data.verbose,
         KeyCode::Down | KeyCode::Char('j') => move_selection(data, 1),
         KeyCode::Up | KeyCode::Char('k') => move_selection(data, -1),
         KeyCode::Char('r') => {
@@ -686,6 +757,31 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_summarizes_selected_swarm_and_retains_raw_events() {
+        let mut data = TuiData { view: 3, ..Default::default() };
+        data.swarms.push(json!({"swarmId":"s", "spentCny":1.25}));
+        data.swarm_detail = Some(json!({"members":[{"memberId":"m", "role":"implementer"}]}));
+        for (i, kind) in ["task.review_required", "lease.renewed", "model.request_dispatched",
+            "model.request_completed", "cost.recorded", "lease.expired"].iter().enumerate() {
+            data.push_event(json!({"seq":i+1,"occurredAtMs":i*1000,"kind":kind,
+                "payload":{"swarmId":"s","memberId":"m","actionId":"a","model":"astra","status":200,"costCny":0.18,"kind":"model"}}));
+        }
+        data.push_event(json!({"seq":7,"kind":"task.failed","payload":{"swarmId":"other","reason":"unrelated"}}));
+        let summary = render_lines(&data, 90, 14).join("\n");
+        assert!(summary.contains("implementer") && summary.contains("Awaiting review"), "{summary}");
+        assert!(summary.contains("Lease expired") && summary.contains("1.0s"));
+        assert_eq!(summary.matches("astra").count(), 1);
+        assert!(summary.contains("¥0.18") && summary.contains("¥1.25"));
+        assert!(!summary.contains("lease.renewed") && !summary.contains("unrelated"));
+        assert!(summary.contains("v verbose") && !summary.contains("d deny"));
+        data.verbose = true;
+        let raw = render_lines(&data, 90, 14).join("\n");
+        assert!(raw.contains("lease.renewed") && raw.contains("model.request_dispatched"));
+        assert!(raw.contains("v summary"));
+        assert_eq!(data.events.len(), 7);
+    }
 
     #[test]
     fn exhausted_pause_explains_intervention_on_every_tab() {

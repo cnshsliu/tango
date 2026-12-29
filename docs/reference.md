@@ -2172,7 +2172,11 @@ The Swarm TUI is a first-class Runtime client using the same IPC protocol and ev
 pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates
 the labels on narrow terminals, keeps the selected row visible (`↑↓`/`j k`), and supports
 Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (`a` approve, `d`
-deny), refresh (`r`) and quit (`q`); connected clients replay events from their cursor through
+deny), refresh (`r`) and quit (`q`). In Activity only, `v` switches between the selected Swarm's
+progress summary (UTC, member roles, task milestones, latest successful model call per task,
+failures and costs) and the raw Runtime event stream across Swarms. The summary hides routine
+renewals, not lease expirations. Both views share the latest 500 events; `--once` stays raw.
+Connected clients replay events from their cursor through
 `events.subscribe` so disconnects do not lose Activity. On a non-TTY or with `--once` it prints a
 stable text snapshot for scripting/tests. `swarm approvals|approve|deny|events` provide the same
 governance observations and decisions for CLI automation. `tango-swarm-runtime rpc <method>
