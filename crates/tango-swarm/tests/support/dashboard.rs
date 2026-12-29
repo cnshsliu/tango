@@ -147,6 +147,25 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
         assert!(res.body.contains(feature), "dashboard missing feature {feature}");
     }
 
+    for marker in ["Tango HQ", "data-teleport", "Teleport to office"] {
+        assert!(res.body.contains(marker), "missing {marker}");
+    }
+    for path in ["/hq", "/hq/ceo", "/hq/swarm/sw-1/agent/m-1", "/hq/swarm/sw-1/board", "/hq/swarm/sw-1/task/t-1"] {
+        let res = http(port, &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"));
+        assert_eq!(res.status, 200, "static HQ shell {path}");
+        assert!(res.body.contains("Tango HQ") && res.body.contains("/hq.js") && !res.body.contains(&token));
+    }
+    let js = http(port, "GET /hq.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert!(js.headers.contains("javascript") && js.body.contains("/hq-data.js"));
+    let engine = http(port, "GET /hq-engine.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert_eq!(engine.status, 200);
+    assert!(engine.headers.contains("Content-Encoding: gzip"));
+    let bytes = include_bytes!("../../vendor/hq-engine.js.gz");
+    assert_eq!(engine.body, String::from_utf8_lossy(bytes));
+    let embedded = http(port, &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: tango_swarm_token=stale\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"));
+    assert_eq!(embedded.status, 200);
+    assert_eq!(http(port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").status, 401);
+
     // CSRF header is required for state-changing RPC proxy requests.
     let res = post_rpc(port, &cookie, None, false, "swarm.list", json!({}));
     assert_eq!(res.status, 403);

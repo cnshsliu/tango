@@ -270,13 +270,12 @@ fn bearer_token(request: &Request) -> Option<String> {
 }
 
 fn authorized(request: &Request, expected: &str) -> bool {
-    let candidate = cookie_token(request)
-        .or_else(|| bearer_token(request))
-        .or_else(|| request.query_param("token"));
-    match candidate {
-        Some(value) => constant_time_eq(expected.as_bytes(), value.as_bytes()),
-        None => false,
-    }
+    // Localhost cookies span ports. An embedded view may have a valid bearer
+    // for this Runtime and a stale cookie from another local dashboard.
+    [cookie_token(request), bearer_token(request), request.query_param("token")]
+        .into_iter()
+        .flatten()
+        .any(|value| constant_time_eq(expected.as_bytes(), value.as_bytes()))
 }
 
 fn origin_allowed(request: &Request, port: u16) -> bool {
@@ -326,6 +325,9 @@ fn handle_connection(
     expected_token: &str,
     port: u16,
 ) -> Result<(), String> {
+    // BSD accepted sockets can inherit O_NONBLOCK. Large bundles exceed the
+    // send buffer, so use the bounded I/O timeouts set in read_request.
+    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
     let Some(request) = read_request(&mut stream).map_err(|e| e.to_string())? else {
         return Ok(());
     };
@@ -366,6 +368,30 @@ fn handle_connection(
             DASHBOARD_HTML.as_bytes(),
         );
         return Ok(());
+    }
+
+    // Like /embed, HQ serves only fixed, data-free assets. All state still goes
+    // through the authenticated, same-origin RPC endpoint below.
+    if request.method == "GET" {
+        let asset: Option<(&str, &[u8])> = match request.path.as_str() {
+            "/hq.js" => Some(("text/javascript", include_bytes!("hq.js"))),
+            "/hq-data.js" => Some(("text/javascript", include_bytes!("hq-data.js"))),
+            "/hq-scene.js" => Some(("text/javascript", include_bytes!("hq-scene.js"))),
+            "/hq-engine.js" => Some(("text/javascript", include_bytes!("../vendor/hq-engine.js.gz"))),
+            "/hq-license.txt" => Some(("text/plain", include_bytes!("../vendor/babylon-license.txt"))),
+            path if path == "/hq" || path.starts_with("/hq/") => {
+                Some(("text/html", include_bytes!("hq.html")))
+            }
+            _ => None,
+        };
+        if let Some((mime, bytes)) = asset {
+            let mut headers = vec!["Cross-Origin-Resource-Policy: same-origin".to_string()];
+            if request.path == "/hq-engine.js" {
+                headers.push("Content-Encoding: gzip".to_string());
+            }
+            respond(&mut stream, 200, "OK", &format!("{mime}; charset=utf-8"), &headers, bytes);
+            return Ok(());
+        }
     }
 
     // Query-token bootstrap: validate token, set HttpOnly cookie, strip token from URL.

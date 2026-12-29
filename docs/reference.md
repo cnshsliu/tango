@@ -2239,6 +2239,19 @@ directories/tools; Resources shows global concurrency capacity/queue state and p
 Approvals also lists proactive proposals (kind/status/priority/decision) and dispute arbitration
 records (category/tier/user-required/blocked tasks/decisions).
 
+**Tango HQ** uses the same loopback port and authenticated RPCs. The data-free WebGL shell and
+bundled Babylon.js modules load locally without CDN requests. Visit `/hq` (lobby), `/hq/ceo`,
+`/hq/demo` (isolated sample data, no worker or model calls),
+`/hq/swarm/<id>` or append `/board`, `/agent/<memberId>`, `/screen/<memberId>` or `/task/<taskId>`.
+IDs are URL-encoded; `?map` opens the directory. Authenticate through the Dashboard first; never
+share its token in a deep link. HQ polls every three seconds while visible and keeps up to 500
+recent scoped events. Computers show up to eight attributed summaries, not raw terminal output.
+Heartbeats expire after 30 seconds; recent task execution evidence can indicate activity for up
+to 120 seconds. Offline workers are not animated. Only the current room is rendered. Favorites,
+recent destinations and transition preferences are local to the browser. See the handbook for controls.
+The engine license is served at `/hq-license.txt`; maintainers can rebuild the pinned, compressed
+engine with `sh crates/tango-swarm/vendor/build-hq-engine.sh`. Cargo builds use the checked-in bundle.
+
 ### Secret broker references and HTTP proxy
 
 `secret.register {name, source?, variable?, swarmId?, allowedHosts?, injectHeader?,

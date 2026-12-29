@@ -37,7 +37,10 @@ addressed objects, resumable event subscriptions with lag backpressure, process-
 verified online backups, shadow restore and fail-safe upgrades. See the
 [M0 runtime spec](docs/superpowers/specs/swarm/041-m0-runtime.md) and the "Swarm Runtime" section
 of `docs/reference.md`. The runtime schedules workers, manages Git integration and reviews,
-and exposes a local dashboard. Non-Git teams deliver reports for research, documentation,
+and exposes a local dashboard. Its **Tango HQ** view turns each Swarm into a walkable 3D office:
+teleport straight to a desk, read its member's activity, or visit the task board. Babylon.js and
+the procedural scenery run locally; the regular dashboard remains available without WebGL.
+Non-Git teams deliver reports for research, documentation,
 localization, product planning and operations. See [evidence memory](docs/swarm-memory.md),
 [team learning](docs/swarm-team-learning.md), [cross-team disputes](docs/swarm-arbitration.md),
 [remote transport](docs/swarm-remote-transport.md), [remote worker](docs/swarm-remote-worker.md),

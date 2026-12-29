@@ -971,7 +971,21 @@ branches are auto-integrated by the maintenance thread and dependent tasks branc
 integration branch. Set
 `swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
-Approvals). The New Swarm dialog can apply a built-in, user or project team template (`template.list`
+Approvals). Choose **Tango HQ** for the lobby or **Teleport to office** for the selected Swarm.
+The Teams, Tasks and Activity tables can jump straight to a project, member, monitor or task.
+
+In HQ, click **进入漫游** to capture the mouse, or drag to look around. Walk with `WASD`, hold
+`Shift` to move faster, and press `E`/`F` or click a monitor, board or door. `Esc` dismisses a
+panel or releases the mouse. `V` toggles a raised viewpoint. Touch devices have directional
+buttons. `M` or `Cmd/Ctrl+K` opens search; type a project or member, use arrows and Enter,
+or star a destination. `Tab` lists this office's members. `Home` returns to the lobby;
+`Alt+Left`/`Alt+Right` revisit locations. The CEO room shows aggregate project status and spend.
+Open `/hq/demo` to explore an explicitly labeled three-person sample without any running jobs.
+Its desk data is illustrative and does not dispatch tasks or incur charges. In real offices,
+a worker without a current signal has an empty seat; its monitor can still show history. A
+monitor summarizes real events, not a desktop recording. Approval decisions stay in the Dashboard.
+
+The New Swarm dialog can apply a built-in, user or project team template (`template.list`
 populates it at open time) or let the Runtime auto-select one from the goal text. Runtime-managed workers can be launched with `worker.spawn` / stopped with
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
 commands in worktrees with fenced leases: each invocation renews its lease before spawning the

@@ -77,6 +77,9 @@
   <label for="swarm-select" class="muted">Swarm</label>
   <select id="swarm-select"></select>
   <button class="primary" id="new-swarm-btn">New Swarm</button>
+  <button data-teleport="/hq">Tango HQ</button>
+  <button id="office" class="good">Teleport to office</button>
+  <button id="locate">Search HQ · ⌘/Ctrl K</button>
   <button id="pause-btn">Pause</button>
   <button id="resume-btn">Resume</button>
   <span class="spacer" style="flex:1"></span>
@@ -139,6 +142,25 @@ let embedToken = (() => {
   history.replaceState(null, '', location.pathname);
   return token;
 })();
+function office(id = state.swarmId) { return id ? `/hq/swarm/${encodeURIComponent(id)}` : '/hq'; }
+function teleport(id, type, target, label = 'Teleport') {
+  const path = office(id) + (type ? '/' + type + '/' + encodeURIComponent(target) : '');
+  return `<button data-teleport="${esc(path)}">${esc(label)}</button>`;
+}
+document.addEventListener('click', e => {
+  const button = e.target.closest('[data-teleport]');
+  if (button) location.assign(button.dataset.teleport);
+});
+document.getElementById('office').onclick = () => location.assign(office());
+document.getElementById('locate').onclick = () => location.assign(office() + '?map');
+document.addEventListener('keydown', e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !document.querySelector('dialog[open]')) {
+    e.preventDefault(); document.getElementById('locate').click();
+  }
+});
+const requested = new URLSearchParams(location.search);
+state.swarmId = requested.get('swarm');
+if (requested.has('approvals')) state.view = 'approvals';
 function authToken() {
   if (embedToken) return embedToken;
   try { return sessionStorage.getItem('tango.swarm.token') || ''; } catch (_) { return ''; }
@@ -155,7 +177,7 @@ async function rpc(method, params = {}) {
 }
 
 async function refresh(quiet = false) {
-  if (state.loading) return;
+  if (state.loading) { if (!quiet) state.refreshAgain = true; return; }
   state.loading = true;
   try {
     const [runtime, swarmsRes, templatesRes] = await Promise.all([rpc('runtime.status'), rpc('swarm.list'), rpc('template.list', {})]);
@@ -176,10 +198,11 @@ async function refresh(quiet = false) {
         rpc('proposal.list', { swarmId: sid }),
         rpc('dispute.list', { swarmId: sid }),
         rpc('resource.status', {}),
-        rpc('audit.query', { swarmId: sid, afterSeq: 0, limit: 1000 }),
+        rpc('audit.query', { swarmId: sid, afterSeq: Math.max(0, runtime.lastEventSeq - 500), limit: 500 }),
         rpc('message.list', { swarmId: sid }).catch(() => ({ messages: [] })),
         rpc('handoff.list', { swarmId: sid }).catch(() => ({ handoffs: [] }))
       ]);
+      if (state.swarmId !== sid) return;
       state.swarm = bundle; state.coordinator = coord;
       state.deliverables = dels.deliverables || []; state.budget = budget;
       state.approvals = approvals.approvals || [];
@@ -197,13 +220,18 @@ async function refresh(quiet = false) {
   } catch (err) {
     document.getElementById('runtime-state').textContent = 'error';
     document.getElementById('runtime-state').title = err.message;
-  } finally { state.loading = false; }
+  } finally {
+    state.loading = false;
+    if (state.refreshAgain) { state.refreshAgain = false; refresh(); }
+  }
 }
 
 async function pollEvents() {
   if (state.loading || !state.swarmId) return;
   try {
-    const res = await rpc('audit.query', { swarmId: state.swarmId, afterSeq: state.lastSeq, limit: 300 });
+    const sid = state.swarmId, afterSeq = state.lastSeq;
+    const res = await rpc('audit.query', { swarmId: sid, afterSeq, limit: 300 });
+    if (state.swarmId !== sid || state.lastSeq !== afterSeq) return;
     const fresh = res.events || [];
     if (fresh.length) {
       state.events = state.events.concat(fresh).slice(-1000);
@@ -290,7 +318,7 @@ function swarmHierarchy() {
 function viewTeams() {
   const members = (state.swarm && state.swarm.members) || [];
   const hierarchy = swarmHierarchy().map(({sw, depth}) =>
-    `<tr><td style="padding-left:${12 + depth * 22}px"><strong>${depth ? '└ ' : ''}${esc(sw.goal)}</strong><div class="mono muted">${esc(sw.swarmId)}</div></td><td>${badge(sw.state)}</td><td>${esc(sw.autonomy || '—')}</td><td>${esc(sw.templateId || '—')}</td><td class="mono">${state.swarmId === sw.swarmId ? 'selected' : '—'}</td></tr>`
+    `<tr><td style="padding-left:${12 + depth * 22}px"><strong>${depth ? '└ ' : ''}${esc(sw.goal)}</strong><div class="mono muted">${esc(sw.swarmId)}</div></td><td>${badge(sw.state)}</td><td>${esc(sw.autonomy || '—')}</td><td>${esc(sw.templateId || '—')}</td><td class="mono">${teleport(sw.swarmId)}</td></tr>`
   ).join('');
   const byRole = {};
   for (const m of members) (byRole[m.role] ||= []).push(m);
@@ -305,7 +333,7 @@ function viewTeams() {
       <td class="mono">${esc((m.allowedDirs || []).join(', ') || '—')}</td>
       <td class="mono">${esc((m.allowedTools || []).join(', ') || '—')}</td>
       <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td>
-      <td><button data-member-detail="${esc(m.memberId)}">Open</button></td></tr>`).join('') || '<tr><td colspan="11" class="muted">No members</td></tr>'}
+      <td><button data-member-detail="${esc(m.memberId)}">Open</button> ${teleport(state.swarmId,'agent',m.memberId)} ${teleport(state.swarmId,'screen',m.memberId,'Screen')}</td></tr>`).join('') || '<tr><td colspan="11" class="muted">No members</td></tr>'}
   </tbody></table>`;
 }
 function taskGraph(tasks) {
@@ -362,15 +390,20 @@ function viewTasks() {
       <td>${badge(t.status)}<div class="mono muted">${esc((t.dependencies || []).join(', ') || 'no deps')}</div></td><td>${badge(t.risk)}</td><td class="mono">${esc(t.assigneeMemberId || '—')}</td>
       <td>${t.attempt}${t.maxAttempts ? ' / ' + t.maxAttempts : ''}</td><td class="mono">${esc(t.leaseId || '—')}</td>
       <td>${t.reviewPassed ? '✓ ' + esc(t.reviewedBy || '') : '—'}</td>
-      <td><button data-task-detail="${esc(t.taskId)}">Open</button></td></tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks</td></tr>'}
+      <td><button data-task-detail="${esc(t.taskId)}">Open</button> ${teleport(state.swarmId,'task',t.taskId)}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks</td></tr>'}
   </tbody></table>`;
+}
+function activityRows() {
+  return state.events.slice().reverse().map(e => {
+    const p = e.payload || {};
+    const jump = p.taskId ? teleport(state.swarmId,'task',p.taskId) : p.memberId ? teleport(state.swarmId,'agent',p.memberId) : '';
+    return `<div class="event" data-kind="${esc(e.kind)}"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)} ${jump}</span><span class="payload">${esc(JSON.stringify(p))}</span></div>`;
+  }).join('') || '<div class="empty">No events yet</div>';
 }
 function viewActivity() {
   const decisions = state.events.filter(e => /(approval|proposal|dispute|decision|handoff)/.test(e.kind));
   return `<div class="section-title">Realtime events</div><input id="event-filter" placeholder="filter events by kind or payload">
-  <div id="activity-list">${state.events.length ? state.events.slice().reverse().map(e =>
-    `<div class="event" data-kind="${esc(e.kind)}"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
-  ).join('') : '<div class="empty">No events yet</div>'}</div>
+  <div id="activity-list">${activityRows()}</div>
   <div class="section-title">Messages & communication (${state.messages.length})</div>
   <table id="message-table"><thead><tr><th>Message</th><th>Intent</th><th>From → To</th><th>Task / Correlation</th><th>Status</th><th>Payload</th></tr></thead><tbody>
     ${state.messages.slice().reverse().map(m => `<tr><td class="mono">${esc(m.messageId)}</td><td>${esc(m.intent)}</td><td class="mono">${esc((m.senderMemberId || '—') + ' → ' + (m.recipientMemberId || m.groupName || 'all'))}</td><td class="mono">${esc((m.taskId || '—') + ' / ' + (m.correlationId || '—'))}</td><td>${badge(m.status)}</td><td class="mono">${esc(JSON.stringify(m.payload || {})).slice(0, 220)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No messages</td></tr>'}
@@ -448,9 +481,7 @@ function viewApprovals() {
 function updateSocket() {
   if (state.view === 'activity') {
     const list = document.getElementById('activity-list');
-    if (list) list.innerHTML = state.events.length ? state.events.slice().reverse().map(e =>
-      `<div class="event"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
-    ).join('') : '<div class="empty">No events yet</div>';
+    if (list) list.innerHTML = activityRows();
   }
 }
 

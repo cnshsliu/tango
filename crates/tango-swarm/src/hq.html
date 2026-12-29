@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Tango HQ · 项目办公室</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --mint: #acf4d7;
+        --glass: #10252bef;
+        --edge: #ffffff29;
+        font:
+          14px/1.5 system-ui,
+          sans-serif;
+        color: #f6faf8;
+        background: #10252b;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        overflow: hidden;
+      }
+      canvas {
+        width: 100vw;
+        height: 100dvh;
+        display: block;
+        outline: none;
+        touch-action: none;
+      }
+      button,
+      a,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+      button,
+      a,
+      select {
+        border: 1px solid var(--edge);
+        background: #ffffff09;
+        padding: 8px 13px;
+        border-radius: 10px;
+        cursor: pointer;
+        text-decoration: none;
+        white-space: nowrap;
+      }
+      button:hover,
+      a:hover,
+      button:focus-visible,
+      a:focus-visible {
+        background: #ffffff22;
+        outline-color: var(--mint);
+      }
+      .primary {
+        background: var(--mint);
+        color: #0e312e;
+        font-weight: 650;
+      }
+      .primary:hover {
+        background: white;
+      }
+      header,
+      footer,
+      #aim,
+      #notice,
+      #error,
+      dialog {
+        background: var(--glass);
+        border: 1px solid var(--edge);
+        border-radius: 17px;
+        box-shadow: 0 10px 40px #00121638;
+        backdrop-filter: blur(16px);
+      }
+      header,
+      footer {
+        position: fixed;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        left: 20px;
+        right: 20px;
+        padding: 10px 14px;
+      }
+      header {
+        top: 16px;
+      }
+      footer {
+        bottom: 16px;
+        left: 50%;
+        right: auto;
+        transform: translateX(-50%);
+        max-width: 96vw;
+        white-space: nowrap;
+        font-size: 13px;
+        overflow: auto;
+      }
+      b {
+        letter-spacing: 0.04em;
+      }
+      #brand {
+        font-size: 17px;
+        white-space: nowrap;
+      }
+      #brand span,
+      small,
+      #live {
+        color: var(--mint);
+      }
+      #brand span {
+        margin-right: 9px;
+      }
+      #place {
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        flex: 1;
+        color: #cedbdb;
+        border-left: 1px solid var(--edge);
+        padding-left: 14px;
+      }
+      #live {
+        font: 12px monospace;
+        white-space: nowrap;
+      }
+      #reticle,
+      #aim,
+      #error {
+        position: fixed;
+        left: 50%;
+        transform: translateX(-50%);
+      }
+      #reticle {
+        top: 50%;
+        width: 8px;
+        height: 8px;
+        border: 2px solid white;
+        border-radius: 50%;
+        box-shadow: 0 1px 4px #142025;
+        pointer-events: none;
+      }
+      #aim {
+        bottom: 90px;
+        padding: 7px 14px;
+        max-width: 85vw;
+        text-align: center;
+      }
+      #notice {
+        position: fixed;
+        top: 96px;
+        right: 22px;
+        color: #ffe196;
+        max-width: 85vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #error {
+        top: 35%;
+        padding: 20px;
+        max-width: 90vw;
+        z-index: 3;
+      }
+      #error:empty,
+      #aim:empty {
+        display: none;
+      }
+      dialog {
+        width: min(600px, 94vw);
+        padding: 22px;
+        max-height: 80dvh;
+        color: inherit;
+      }
+      dialog::backdrop {
+        background: #07181f70;
+        backdrop-filter: blur(4px);
+      }
+      .bar {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+      }
+      .bar b {
+        flex: 1;
+        font-size: 18px;
+      }
+      input {
+        display: block;
+        width: 100%;
+        border: none;
+        border-radius: 10px;
+        background: #ffffff13;
+        padding: 13px;
+        margin: 15px 0;
+      }
+      #results {
+        overflow: auto;
+        max-height: 46vh;
+      }
+      .item {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+        margin: 5px 0;
+      }
+      .item button:first-child {
+        flex: 1;
+        min-width: 0;
+        text-align: left;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+      .item small {
+        display: block;
+        color: #b3c6c9;
+      }
+      .item .alert {
+        border-left: 3px solid #ffbe6b;
+      }
+      .item .selected {
+        background: #75eac622;
+        border-color: var(--mint);
+      }
+      #details {
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+        line-height: 1.9;
+        max-height: 48vh;
+        overflow: auto;
+      }
+      #close {
+        display: none;
+      }
+      #license {
+        position: fixed;
+        right: 6px;
+        bottom: 3px;
+        font-size: 10px;
+        background: #0a2027aa;
+        border: 0;
+        padding: 2px 5px;
+      }
+      kbd {
+        font: 12px monospace;
+        padding: 3px 5px;
+        border-radius: 5px;
+        background: #ffffff1c;
+      }
+      #shade {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        background: #0a2127;
+        opacity: 0;
+      }
+      option {
+        background: #152e32;
+      }
+      @media (max-width: 800px) {
+        header {
+          left: 6px;
+          right: 6px;
+          top: 6px;
+          flex-wrap: wrap;
+          gap: 5px;
+          padding: 8px;
+        }
+        #place {
+          order: 3;
+          flex-basis: 100%;
+        }
+        #live {
+          margin-left: auto;
+        }
+        header button,
+        header a {
+          padding: 6px 8px;
+          font-size: 12px;
+        }
+        #notice {
+          top: 112px;
+        }
+        #aim {
+          bottom: 84px;
+        }
+        footer {
+          gap: 6px;
+          bottom: 20px;
+          padding: 7px;
+        }
+        #brand {
+          font-size: 14px;
+        }
+        .bar {
+          flex-wrap: wrap;
+        }
+      }
+      #dock {
+        position: fixed;
+        left: 22px;
+        bottom: 104px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+        max-width: min(320px, 80vw);
+        pointer-events: none;
+      }
+      #dock button {
+        pointer-events: auto;
+        display: flex;
+        gap: 12px;
+        align-items: center;
+        text-align: left;
+        padding: 12px;
+        background: #122027e8;
+        backdrop-filter: blur(16px);
+        box-shadow: 0 4px 14px #0002;
+        border-radius: 13px;
+      }
+      #dock button:hover {
+        background: #234a48;
+        transform: translateX(3px);
+      }
+      #dock button span {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        flex: 1;
+      }
+      #dock button small {
+        font: 11px monospace;
+      }
+      #dock button:after {
+        content: '↗';
+        color: var(--mint);
+      }
+      #dock button:first-child {
+        border-color: #92f6dc70;
+      }
+      #dock[hidden] {
+        display: none;
+      }
+      #record {
+        width: min(740px, 94vw);
+      }
+      #details {
+        background: #05151a88;
+        border-radius: 12px;
+        border-left: 3px solid var(--mint);
+        padding: 18px;
+        margin: 16px 0;
+        font-size: 15px;
+        font-variant-numeric: tabular-nums;
+      }
+      #links {
+        gap: 6px;
+      }
+      #world {
+        cursor: grab;
+      }
+      #world:active {
+        cursor: grabbing;
+      }
+      #aim {
+        font-size: 13px;
+      }
+      #live[data-state='offline'] {
+        color: #ffe196;
+      }
+      #notice {
+        max-width: min(370px, 85vw);
+      }
+      #touch {
+        display: none;
+        position: fixed;
+        left: 14px;
+        bottom: 86px;
+        grid-template-columns: repeat(3, 44px);
+        gap: 4px;
+        touch-action: none;
+      }
+      #touch button {
+        background: #11242ce6;
+        touch-action: none;
+      }
+      #touch button:first-child {
+        grid-column: 2;
+      }
+      #touch button:nth-child(2) {
+        grid-column: 1;
+      }
+      #place {
+        max-height: 2em;
+      }
+      #error {
+        white-space: pre-line;
+      }
+      #error button {
+        display: block;
+        margin: 10px auto 0;
+      }
+      #record::backdrop {
+        backdrop-filter: blur(2px);
+      }
+      @media (pointer: coarse) {
+        #touch {
+          display: grid;
+        }
+        #dock {
+          bottom: 190px;
+        }
+        footer span {
+          display: none;
+        }
+        #aim {
+          left: auto;
+          right: 8px;
+          transform: none;
+          max-width: 45vw;
+        }
+      }
+      @media (max-width: 600px) {
+        #dock {
+          left: 12px;
+        }
+        #dock button {
+          font-size: 12px;
+          padding: 9px;
+        }
+        #dock button:nth-child(n + 4) {
+          display: none;
+        }
+        #directory,
+        #record {
+          padding: 14px;
+        }
+        #details {
+          font-size: 13px;
+          padding: 12px;
+        }
+        #live {
+          order: 4;
+          margin: 0;
+        }
+        #notice {
+          top: 125px;
+        }
+        #place {
+          flex-basis: 62%;
+        }
+      }
+      @media (max-height: 520px) {
+        #dock {
+          display: none;
+        }
+        header,
+        footer {
+          padding: 4px;
+          gap: 5px;
+        }
+        #aim {
+          bottom: 68px;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        * {
+          transition: none !important;
+          animation: none !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="world" tabindex="0" aria-label="3D 办公室，单击进入漫游，按 M 传送"></canvas>
+    <div id="shade"></div>
+    <header>
+      <b id="brand"><span>◈</span>Tango HQ</b><span id="place">连接办公室…</span
+      ><small id="live">CONNECTING</small><button id="home">大厅</button
+      ><button id="map" class="primary">传送 M</button><a id="dashboard" href="/">Dashboard</a>
+    </header>
+    <aside id="dock" aria-label="传送快捷方式"></aside>
+    <div id="touch" aria-label="移动">
+      <button data-key="KeyW" aria-label="前进">↑</button
+      ><button data-key="KeyA" aria-label="向左">←</button
+      ><button data-key="KeyS" aria-label="后退">↓</button
+      ><button data-key="KeyD" aria-label="向右">→</button>
+    </div>
+    <div id="reticle"></div>
+    <button id="notice" hidden></button><button id="aim"></button>
+    <div id="error" role="alert"></div>
+    <footer>
+      <button id="walk">进入漫游</button><span><kbd>WASD</kbd> 移动</span
+      ><span><kbd>Shift</kbd> 快走</span><span><kbd>E / F</kbd> 交互</span
+      ><button id="view">俯视 V</button><button id="staff">成员 Tab</button
+      ><span><kbd>Esc</kbd> 返回</span>
+    </footer>
+    <dialog id="directory">
+      <div class="bar">
+        <b>快速传送</b
+        ><select id="transition" aria-label="过渡效果">
+          <option value="instant">瞬移</option>
+          <option value="smooth" selected>柔和</option>
+          <option value="cinematic">慢速淡入</option></select
+        ><button data-dismiss>关闭 Esc</button>
+      </div>
+      <input
+        id="query"
+        aria-label="搜索目的地"
+        placeholder="查找办公室、成员、任务…  ↑ ↓ 选择 · Enter 前往"
+      />
+      <div id="results"></div>
+      <small>☆ 收藏 · Alt ← / → 返回或前进 · Home 大厅</small>
+    </dialog>
+    <dialog id="record">
+      <div class="bar"><b id="title"></b><button data-dismiss>关闭 Esc</button></div>
+      <div id="details"></div>
+      <div id="links" class="bar"></div>
+    </dialog>
+    <a id="license" href="/hq-license.txt" target="_blank" rel="noopener">Babylon.js · Apache 2.0</a>
+    <script type="module" src="/hq.js"></script>
+  </body>
+</html>
