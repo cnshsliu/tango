@@ -1889,7 +1889,12 @@ state transitions (`intended→dispatched`, `dispatched/unknown→succeeded|fail
 `succeeded→compensated`; `denied` is terminal). Broker/model transport failures after dispatch
 record `unknown` rather than `failed`, and on Runtime startup any persisted `dispatched` action is
 reconciled to `unknown` with an `action.reconciled_unknown` event so it is verified instead of
-blindly retried.
+blindly retried. `swarm.create` accepts optional `allowedActionKinds` (e.g. `["email.send"]`)
+stored on the Swarm and echoed by `swarm.get`: when present, `action.begin` permits only matching
+kinds and records other attempts as denied (`rule: "swarm-scope"`, `action.denied`) — `[]` denies
+all external actions, and omitting the field keeps legacy unrestricted behavior. Local risk-policy
+rules always apply as an additional intersection, and a delegated child must stay within its
+parent's list (omitting the field on the child means no external actions).
 When dispatch finds no member holding required capabilities, the task stays `ready` and emits
 `task.dispatch_waiting` (`reason: "missing_required_capabilities"`, `infeasible: true`,
 `missingCapabilities`, hint) plus `task.infeasible`; Runtime never widens grants implicitly.

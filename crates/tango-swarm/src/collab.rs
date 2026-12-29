@@ -1065,6 +1065,9 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
     if let Some(tools) = object.get("allowedTools") {
         definition.insert("allowedTools".into(), tools.clone());
     }
+    if let Some(actions) = object.get("allowedActionKinds") {
+        definition.insert("allowedActionKinds".into(), actions.clone());
+    }
     if !planned.is_empty() {
         definition.insert(
             "tasks".into(),
@@ -1255,6 +1258,10 @@ fn finish_create_swarm(
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let parent_id = opt_str(object, "parentSwarmId").map(str::to_string);
+    let mut allowed_action_kinds: Option<Vec<String>> = match object.get("allowedActionKinds") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(string_list(Some(value), "allowedActionKinds")?),
+    };
     let mut max_concurrency = max_concurrency;
     let mut depth = 0i64;
     let mut child_project_root = opt_str(object, "projectRoot").map(str::to_string);
@@ -1269,9 +1276,18 @@ fn finish_create_swarm(
         Option<i64>,
     )> = None;
     if let Some(parent) = &parent_id {
-        let parent_row: Option<(String, f64, f64, i64, Option<String>, Option<String>, i64)> = tx
+        let parent_row: Option<(
+            String,
+            f64,
+            f64,
+            i64,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+        )> = tx
             .query_row(
-                "SELECT state,budget_cny,spent_cny,recursion_depth,project_root,base_ref,max_concurrency \
+                "SELECT state,budget_cny,spent_cny,recursion_depth,project_root,base_ref,max_concurrency,allowed_action_kinds_json \
                  FROM swarms WHERE id=?1",
                 params![parent],
                 |r| {
@@ -1283,6 +1299,7 @@ fn finish_create_swarm(
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
@@ -1296,6 +1313,7 @@ fn finish_create_swarm(
             parent_project,
             parent_base,
             parent_concurrency,
+            parent_allowed_actions_json,
         )) = parent_row
         else {
             return Err(not_found("parent swarm not found"));
@@ -1364,6 +1382,23 @@ fn finish_create_swarm(
         let allowed_caps = narrow_to_ceiling(req_caps, &ceiling_caps, "capability")?;
         let allowed_dirs = narrow_to_ceiling(req_dirs, &ceiling_dirs, "allowedDir")?;
         let allowed_tools = narrow_to_ceiling(req_tools, &ceiling_tools, "allowedTool")?;
+        if let Some(parent_actions_json) = parent_allowed_actions_json {
+            let parent_actions: Vec<String> =
+                parse_json(&parent_actions_json).as_array().map(|items| {
+                    items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                }).unwrap_or_default();
+            let requested_actions = allowed_action_kinds.take().unwrap_or_default();
+            for item in &requested_actions {
+                if !parent_actions.iter().any(|allowed| allowed == item) {
+                    return Err(conflict(format!(
+                        "actionKind {item:?} exceeds parent delegation authorization"
+                    )));
+                }
+            }
+            // A delegated Swarm never inherits external action authorization unless its
+            // parent explicitly delegates that exact kind.
+            allowed_action_kinds = Some(requested_actions);
+        }
         let deadline_at_ms = match object.get("deadlineAtMs") {
             None | Some(Value::Null) => None,
             Some(value) => {
@@ -1456,8 +1491,8 @@ fn finish_create_swarm(
     tx.execute(
         "INSERT INTO swarms(id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
          state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,\
-         integration_branch,project_root,base_ref,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,1,?3,?4,?5,?6,?7,'running',?8,0,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)",
+         integration_branch,project_root,base_ref,created_at_ms,updated_at_ms,allowed_action_kinds_json) \
+         VALUES(?1,?2,1,?3,?4,?5,?6,?7,'running',?8,0,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17,?18)",
         params![
             id,
             goal,
@@ -1475,7 +1510,8 @@ fn finish_create_swarm(
             integration_branch,
             child_project_root.as_deref(),
             child_base_ref.as_deref(),
-            now_ms
+            now_ms,
+            allowed_action_kinds.as_deref().map(json_array)
         ],
     )
     .map_err(tx_err)?;
@@ -1530,6 +1566,7 @@ fn finish_create_swarm(
             "maxAttempts": max_attempts,
             "recursionDepth": depth,
             "parentSwarmId": parent_id,
+            "allowedActionKinds": allowed_action_kinds,
             "delegationId": delegation_id,
             "creationSource": opt_str(object, "creationSource").unwrap_or("api"),
             "criteriaIds": criteria_events,
@@ -10492,6 +10529,35 @@ fn policy_match<'a>(action_kind: &str, patterns: &'a [String]) -> Option<&'a str
         .find(|pattern| action_kind == *pattern || action_kind.starts_with(*pattern))
 }
 
+/// Per-Swarm external-action authorization. `None` keeps legacy unrestricted behavior;
+/// `Some(list)` permits only matching action kinds (`[]` denies all external actions).
+fn swarm_action_rule(
+    tx: &Transaction<'_>,
+    swarm_id: Option<&str>,
+    action_kind: &str,
+) -> Result<Option<String>, RpcError> {
+    let Some(swarm_id) = swarm_id else {
+        return Ok(None);
+    };
+    let raw: Option<Option<String>> = tx
+        .query_row(
+            "SELECT allowed_action_kinds_json FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(Some(raw)) = raw else {
+        return Ok(None);
+    };
+    let allowed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    if policy_match(action_kind, &allowed).is_none() {
+        Ok(Some("swarm-scope".to_string()))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Validates the task lease context for a broker request. When a request names a task it must
 /// carry an active, fenced lease owned by the requesting member; callers may also pass an explicit
 /// `leaseId` + `fencingToken` pair for strict fencing checks.
@@ -10657,10 +10723,13 @@ pub(crate) fn begin_action(
                         "idempotency key belongs to another request or scope",
                     ));
                 }
+                let swarm_denied = state == "intended"
+                    && swarm_action_rule(tx, swarm_id, action_kind)?.is_some();
                 if state == "intended"
                     && (policy_match(action_kind, &policy.forbidden_kinds).is_some()
                         || (approval_id.is_none()
-                            && policy_match(action_kind, &policy.require_approval_kinds).is_some()))
+                            && policy_match(action_kind, &policy.require_approval_kinds).is_some())
+                        || swarm_denied)
                 {
                     return Err(conflict("current policy no longer authorizes this intent"));
                 }
@@ -10712,6 +10781,51 @@ pub(crate) fn begin_action(
                 "risk": risk,
                 "rule": rule,
                 "reason": "forbidden by local risk policy",
+            }),
+        );
+        return Ok((
+            json!({
+                "actionId": id,
+                "state": "denied",
+                "requiresApproval": false,
+                "approvalId": Value::Null,
+                "denied": true,
+                "policyRule": rule
+            }),
+            vec![event],
+        ));
+    }
+    if let Some(rule) = swarm_action_rule(tx, swarm_id, action_kind)? {
+        let id = format!("a-{}", uuid_v4());
+        tx.execute(
+            "INSERT INTO action_ledger(id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,target_service,\
+             params_digest,state,authorization,approval_id,created_at_ms,updated_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'denied',?10,NULL,?11,?11)",
+            params![
+                id,
+                swarm_id,
+                opt_str(object, "taskId"),
+                actor,
+                action_kind,
+                risk,
+                idempotency,
+                opt_str(object, "targetService"),
+                opt_str(object, "paramsDigest"),
+                format!("forbidden:{rule}"),
+                now_ms
+            ],
+        )
+        .map_err(tx_err)?;
+        let event = NewEvent::new(
+            "action.denied",
+            json!({
+                "actionId": id,
+                "swarmId": swarm_id,
+                "actor": actor,
+                "actionKind": action_kind,
+                "risk": risk,
+                "rule": rule,
+                "reason": "actionKind is not authorized for this swarm",
             }),
         );
         return Ok((
@@ -12587,7 +12701,7 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,goal,goal_version,acceptance_json,autonomy,topology,state,budget_cny,spent_cny,\
              max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,integration_branch,\
-             created_at_ms,updated_at_ms,template_id,template_version FROM swarms WHERE id=?1",
+             created_at_ms,updated_at_ms,template_id,template_version,allowed_action_kinds_json FROM swarms WHERE id=?1",
             params![swarm_id],
             |r| {
                 Ok(json!({
@@ -12610,6 +12724,9 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "updatedAtMs": r.get::<_, i64>(16)?,
                     "templateId": r.get::<_, Option<String>>(17)?,
                     "templateVersion": r.get::<_, Option<i64>>(18)?,
+                    "allowedActionKinds": r
+                        .get::<_, Option<String>>(19)?
+                        .map(|text| parse_json(&text)),
                 }))
             },
         )

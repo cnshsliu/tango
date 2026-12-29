@@ -103,6 +103,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "018_local_resource_quota",
         sql: include_str!("../../migrations/018_local_resource_quota.sql"),
     },
+    Migration {
+        version: 19,
+        name: "019_swarm_action_auth",
+        sql: include_str!("../../migrations/019_swarm_action_auth.sql"),
+    },
 ];
 
 pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;

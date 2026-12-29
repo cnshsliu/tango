@@ -731,3 +731,109 @@ fn interactive_task_preempts_background_dispatch_and_attached_member_is_explicit
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn swarm_action_kind_authorization_is_scoped_per_swarm_and_inherited_as_a_ceiling() {
+    let t = TestRoot::new("gov-swarm-actions");
+    let root = SwarmRoot::at(&t.path);
+    let _srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let team_a = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "team A sends mail",
+                "autonomy": "guarded",
+                "budgetCny": 5,
+                "allowedActionKinds": ["email.send", "repo.read"],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let team_b = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "team B has the same template but no mail authorization",
+                "autonomy": "guarded",
+                "budgetCny": 5,
+                "allowedActionKinds": ["repo.read"],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("swarm.get", json!({ "swarmId": team_a })).unwrap();
+    assert_eq!(detail["swarm"]["allowedActionKinds"], json!(["email.send", "repo.read"]));
+
+    let a_mail = c
+        .request(
+            "action.begin",
+            json!({"swarmId": team_a, "actor": "worker-a", "actionKind": "email.send", "risk": "idempotent_write"}),
+        )
+        .unwrap();
+    assert_eq!(a_mail["denied"], false);
+    let b_mail = c
+        .request(
+            "action.begin",
+            json!({"swarmId": team_b, "actor": "worker-b", "actionKind": "email.send", "risk": "idempotent_write"}),
+        )
+        .unwrap();
+    assert_eq!(b_mail["denied"], true);
+    assert_eq!(b_mail["policyRule"], "swarm-scope");
+    let audit = c.request("audit.query", json!({"swarmId": team_b, "limit": 100})).unwrap();
+    assert!(audit["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "action.denied"
+            && event["payload"]["reason"] == "actionKind is not authorized for this swarm"
+    }));
+
+    // A delegated child cannot claim a kind outside the parent's authorization.
+    let too_wide = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "delegated child",
+                "autonomy": "guarded",
+                "budgetCny": 1,
+                "parentSwarmId": team_a,
+                "allowedActionKinds": ["email.delete"],
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(too_wide.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let child = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "delegated child with scoped mail",
+                "autonomy": "guarded",
+                "budgetCny": 1,
+                "parentSwarmId": team_a,
+                "allowedActionKinds": ["email.send"],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_mail = c
+        .request(
+            "action.begin",
+            json!({"swarmId": child, "actor": "worker-c", "actionKind": "email.send", "risk": "idempotent_write"}),
+        )
+        .unwrap();
+    assert_eq!(child_mail["denied"], false);
+    let child_read = c
+        .request(
+            "action.begin",
+            json!({"swarmId": child, "actor": "worker-c", "actionKind": "repo.read", "risk": "read_only"}),
+        )
+        .unwrap();
+    assert_eq!(child_read["denied"], true);
+
+    c.request("runtime.shutdown", json!({"graceMs": 500})).unwrap();
+    _srv.wait().unwrap();
+}
