@@ -323,7 +323,7 @@
 - 备份/恢复：live server 并发写入备份、备份字节不含 secret、恢复任务/成员/对象引用、prune 过期策略。
 - 升级：成功迁移后启动失败恢复、自动 beforeMigration 备份断言、取消 in-flight backup。
 - 平台：Windows objects/backups/auth.token ACL 负测；Windows standalone writer 暂停测试；`--features platform-tests` 或文档命令对齐。
-- 文档：各规格顶部“尚未实现”状态已过时，应在审计后统一更新。
+- 文档：各规格顶部状态已统一更新为“已落地”，并链接到路线图验收记录。
 
 ### M4 验收缺口
 
@@ -350,7 +350,12 @@
 - **036/039**：停滞检测新增 `member.heartbeat_lost`；model proxy 对 429/503 做最多 3 次有界退避重试（单上游，无未授权模型切换）。
 - **017/035**：`task.review` 要求 reviewer 具备 reviewer/evaluator 角色或 `review` 能力（implementer 无 review 能力拒绝）；macOS sandbox-exec / Linux bwrap 测试新增 loopback 出站连接阻塞探针（`net-probe.txt=blocked`）。
 - **032 目标变更**：新增 `requiredPermissions` 触发权限暂停、保留并核对 Action Ledger（`action_ledger.reconciled_goal_change` + `actionLedger.retainedActionIds`）；`pauseTaskIds` 对有活跃 writer 的任务改为逐任务协作暂停（迁移 13 `pause_requested_at_ms`，writerCheck/renew 返回 `pauseRequested`，`lease.pauseAck` 释放租约，不影响兄弟任务）；补齐约束测试。
-- **027 归档恢复**：新增 `archive.restore` 从归档创建新 Swarm（重新授权/预算）；prune/team.delete 对象 GC 仍未完全实现。
+- **027 归档恢复**：新增 `archive.restore` 从归档创建新 Swarm（重新授权/预算）；prune/team.delete 的对象 GC 已由下方“027 对象引用”补齐。
 - **031 主动协作**：提案按关联任务成员定向路由为 `context_ref` 消息（`routedMembers`），配置 `proactiveMessageBudget` 与 `proactiveReasoningBudgetCny` 限制提案数与估算推理成本；新增 `propose_split`/`request_help` 的 maxAttempts/硬预算约束测试及路由测试。
 - **034 Dashboard/TUI**：主聊天状态栏新增紧凑 Swarm 摘要（`swarm N▶ …`，自定义 statusline `{swarm}`），仅在已有 Runtime 元数据时查询、不自动启动 daemon；Dashboard 增加 Swarm/团队层级、任务依赖图与关键路径/阻塞链、任务与成员记录及接管/释放/预算/尝试/授权操作、Activity 的消息/决策/交接视图、Resources 预算/并发调整、详情 dialog；测试断言 Dashboard 操作进入审计；浏览器截图验证见后续说明。
 - **037 Runtime 升级**：新增升级 drain（`graceMs` 协作暂停、收敛后 checkpoint、超时取消并恢复 Swarm）、启动 epoch 递增并撤销旧租约/重派（`lease.invalidated_on_restart`）、新版本启动完成后才提交迁移（启动失败回滚快照并写 `upgrade.startup_failed_rolled_back`）、空闲周期探测新二进制并自动进入 prepared/exit 75（`upgrade.adopted_idle`）；`runtime.upgradeStatus` 可查询 drain/upgrade 状态。测试覆盖升级 drain、epoch 失效、启动失败恢复和 idle auto-adopt。
+- **022 模板字段**：`TeamTemplate` 补齐并严格校验元数据字段 `preferredModel`、`communicationRules`、`qualityGates`、`toolRequirements`、`skillRequirements`、`rolePrompts`、`rolePreferredModels`、`decompositionStrategy`；角色映射只能指向已声明角色，导出/导入往返保留字段且仍拒绝权限扩张字段（见 `template_metadata_fields_roundtrip_and_reject_invalid_values`）。
+- **026 单 Swarm 授权**：`swarm.create` 接受 `allowedActionKinds` 并持久化；`action.begin` 对其做交集拒绝（`rule: "swarm-scope"` + `action.denied`，空列表拒绝全部外部操作），委托子 Swarm 必须显式收窄在父授权内且不自动继承；新增测试覆盖同模板团队 B 借用失败与子委派越界。
+- **031 高风险报告**：`report_risk` 绕过主动消息/推理预算上限，固定 `priority >= 10` 与 `highPriority: true`，重复风险按摘要去重并可静音/升级；新增预算耗尽仍接收风险报告与重复告警合并测试。
+- **重复提交幂等**：`deliverable.add` 支持每任务 `idempotencyKey` 并对完全相同内容去重（返回 `duplicate: true`、不追加事件）；同一已释放租约的重复 `task.complete` 返回 `duplicate: true`，不重复触发集成/排程事件。
+- **并发与重启恢复**：新增并发 `task.create` 在 `maxConcurrency=1` 下只产生一个活跃租约的测试，以及跨 Runtime 重启按持久化 `afterSeq` 游标无缺口续订的测试；恢复演练进一步激活 shadow 并启动真实 Runtime 查询 `runtime.status`/`swarm.get`/`task.list`/备份列表。

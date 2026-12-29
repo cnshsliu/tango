@@ -1,6 +1,6 @@
 # 041 · M0 Runtime 基础技术规格
 
-2026-12-25 · 技术规格，尚未实现 · [设计总览](../2026-12-23-swarm-design.md) · [路线图 040](040-roadmap.md)
+2026-12-25 · 技术规格，已落地（实现与验收见 [路线图验收记录](../../../swarm-roadmap-acceptance.md)） · [设计总览](../2026-12-23-swarm-design.md) · [路线图 040](040-roadmap.md)
 
 M0 是 Phase 1 的地基：先交付一个**跨平台、单实例、可恢复、可升级、可备份的本地 Runtime 进程**。它不包含 Swarm 编排器、任务图、Worker、Git worktree 或 Dashboard；这些属于 M1–M4。M0 的验收标准是：在这台机器（以及 macOS / Linux / Windows CI）上，Runtime 能安全启动、被客户端发现、持久化事件与对象、管理子进程、生成并验证备份、在空载时退出，并能失败可回退地升级。
 
