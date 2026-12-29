@@ -1707,7 +1707,11 @@ builtin, `template.get` defaults to the highest version (or an exact `version`),
 selection scores template tags/id/name/description against the goal. Template JSON is strict:
 unknown fields or attempted permission/credential fields (e.g. `allowedDirs`, grants) are rejected,
 template roles never grant tools/dirs, and a suggested budget above the default ¥100 requires an
-explicit `budgetCny`. `swarm.create` accepts `templateId` (id or `"auto"`) plus `autoTeam`/
+explicit `budgetCny`. Templates may also carry advisory metadata: `preferredModel`,
+`communicationRules`, `qualityGates`, `toolRequirements`, `skillRequirements`, `rolePrompts`,
+`rolePreferredModels` and `decompositionStrategy` (all optional; role maps must name declared
+roles and lists must contain non-empty strings). These fields describe intent for users and
+coordinators and never expand tool, directory, model or budget grants. `swarm.create` accepts `templateId` (id or `"auto"`) plus `autoTeam`/
 `autoPlan` overrides; explicit caller fields win over template defaults, and template id/version
 are stored on the Swarm with a `template.applied` audit event listing roles and provisioned member
 ids. `template.list` and `template.get` expose the catalog and sources; `template.export` returns a

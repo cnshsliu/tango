@@ -40,6 +40,14 @@ pub struct TeamTemplate {
     pub suggested_budget_cny: f64,
     pub auto_plan: bool,
     pub plan_strategy: String,
+    pub preferred_model: Option<String>,
+    pub communication_rules: Vec<String>,
+    pub quality_gates: Vec<String>,
+    pub tool_requirements: Vec<String>,
+    pub skill_requirements: Vec<String>,
+    pub role_prompts: std::collections::BTreeMap<String, String>,
+    pub role_preferred_models: std::collections::BTreeMap<String, String>,
+    pub decomposition_strategy: Option<String>,
     pub roles: Vec<TemplateRole>,
 }
 
@@ -48,6 +56,21 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
         id: "software-delivery".into(),
         version: 1,
         source: "builtin".into(),
+        preferred_model: None,
+        communication_rules: vec![
+            "share interface contracts and blockers in the task context".into(),
+            "review reports must cite concrete evidence".into(),
+        ],
+        quality_gates: vec!["L1 build/test evidence required".into()],
+        tool_requirements: vec!["bash".into(), "read".into(), "edit".into()],
+        skill_requirements: Vec::new(),
+        role_prompts: std::collections::BTreeMap::from([
+            ("implementer".to_string(), "Implement the assigned change in your worktree and run focused tests.".to_string()),
+            ("tester".to_string(), "Verify behavior against the acceptance criteria and report reproducible evidence.".to_string()),
+            ("reviewer".to_string(), "Independently review the deliverable; never approve your own work.".to_string()),
+        ]),
+        role_preferred_models: std::collections::BTreeMap::new(),
+        decomposition_strategy: Some("plan-review-verify-integrate".into()),
         name: "Software delivery team".into(),
         description: "Implementer + tester + independent reviewer with a plan → review → verify → integrate DAG.".into(),
         tags: [
@@ -84,6 +107,21 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
         id: "research-analysis".into(),
         version: 1,
         source: "builtin".into(),
+        preferred_model: None,
+        communication_rules: vec![
+            "cite sources with date, currency and scope for every figure".into(),
+            "separate facts from assumptions in reports".into(),
+        ],
+        quality_gates: vec!["every claim carries a source or is marked as an assumption".into()],
+        tool_requirements: vec!["read".into(), "web_search".into(), "web_fetch".into()],
+        skill_requirements: Vec::new(),
+        role_prompts: std::collections::BTreeMap::from([
+            ("researcher".to_string(), "Collect sources and extract comparable facts with citations.".to_string()),
+            ("analyst".to_string(), "Synthesize findings into a decision-ready report and flag uncertainty.".to_string()),
+            ("reviewer".to_string(), "Independently check citations, arithmetic and unsupported claims.".to_string()),
+        ]),
+        role_preferred_models: std::collections::BTreeMap::new(),
+        decomposition_strategy: Some("research-analyze-review-verify".into()),
         name: "Research and analysis team".into(),
         description: "Researcher, analyst and independent reviewer for market, competitor and document analysis without Git.".into(),
         tags: ["research", "analysis", "market", "competitor", "调研", "分析", "竞品", "市场"]
@@ -118,6 +156,18 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
           id: "documentation".into(),
           version: 1,
           source: "builtin".into(),
+          preferred_model: None,
+          communication_rules: vec!["keep terminology consistent with the project glossary".into()],
+          quality_gates: vec!["every procedure is reproducible and verified against the product".into()],
+          tool_requirements: vec!["read".into(), "write".into()],
+          skill_requirements: Vec::new(),
+          role_prompts: std::collections::BTreeMap::from([
+              ("writer".to_string(), "Write task-oriented documentation grounded in the source materials.".to_string()),
+              ("editor".to_string(), "Edit structure, clarity and consistency without changing facts.".to_string()),
+              ("reviewer".to_string(), "Independently verify commands, links and claims against the source.".to_string()),
+          ]),
+          role_preferred_models: std::collections::BTreeMap::new(),
+          decomposition_strategy: Some("research-analyze-review-verify".into()),
           name: "Documentation team".into(),
           description: "Technical writer, editor and independent reviewer for user guides, manuals and release notes without Git.".into(),
           tags: [
@@ -155,6 +205,18 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
           id: "localization".into(),
           version: 1,
           source: "builtin".into(),
+          preferred_model: None,
+          communication_rules: vec!["preserve product names, numbers and units exactly".into()],
+          quality_gates: vec!["translation is checked against source text and glossary".into()],
+          tool_requirements: vec!["read".into(), "write".into()],
+          skill_requirements: Vec::new(),
+          role_prompts: std::collections::BTreeMap::from([
+              ("localizer".to_string(), "Translate the source text accurately into the target language.".to_string()),
+              ("terminologist".to_string(), "Check terminology, product names, numbers and units against the glossary.".to_string()),
+              ("reviewer".to_string(), "Independently compare the translation with the source.".to_string()),
+          ]),
+          role_preferred_models: std::collections::BTreeMap::new(),
+          decomposition_strategy: Some("research-analyze-review-verify".into()),
           name: "Localization team".into(),
           description: "Localizer, terminologist and independent reviewer for translations that preserve meaning, numbers and tone against the source and glossary.".into(),
           tags: [
@@ -192,6 +254,18 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
           id: "product-planning".into(),
           version: 1,
           source: "builtin".into(),
+          preferred_model: None,
+          communication_rules: vec!["mark assumptions, open questions and owners explicitly".into()],
+          quality_gates: vec!["priorities and scope are tied to stated goals and constraints".into()],
+          tool_requirements: vec!["read".into(), "write".into()],
+          skill_requirements: Vec::new(),
+          role_prompts: std::collections::BTreeMap::from([
+              ("researcher".to_string(), "Gather user needs, constraints and comparable products.".to_string()),
+              ("planner".to_string(), "Turn findings into a prioritized roadmap with trade-offs.".to_string()),
+              ("reviewer".to_string(), "Independently test the plan for gaps and unsupported claims.".to_string()),
+          ]),
+          role_preferred_models: std::collections::BTreeMap::new(),
+          decomposition_strategy: Some("research-analyze-review-verify".into()),
           name: "Product planning team".into(),
           description: "Product researcher, planner and independent reviewer for roadmaps, requirement breakdowns and launch plans.".into(),
           tags: [
@@ -229,6 +303,18 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
           id: "operations".into(),
           version: 1,
           source: "builtin".into(),
+          preferred_model: None,
+          communication_rules: vec!["report timestamps and evidence for every incident claim".into()],
+          quality_gates: vec!["postmortems distinguish root cause from contributing factors".into()],
+          tool_requirements: vec!["read".into(), "write".into()],
+          skill_requirements: Vec::new(),
+          role_prompts: std::collections::BTreeMap::from([
+              ("investigator".to_string(), "Build an evidence-based timeline of the incident.".to_string()),
+              ("responder".to_string(), "Propose concrete runbook and prevention actions with owners.".to_string()),
+              ("reviewer".to_string(), "Independently verify the timeline, causes and action items.".to_string()),
+          ]),
+          role_preferred_models: std::collections::BTreeMap::new(),
+          decomposition_strategy: Some("research-analyze-review-verify".into()),
           name: "Operations team".into(),
           description: "Incident investigator, responder and independent reviewer for operations timelines, runbooks and postmortems.".into(),
           tags: [
@@ -437,6 +523,22 @@ struct TemplateFile {
     auto_plan: Option<bool>,
     #[serde(default)]
     plan_strategy: Option<String>,
+    #[serde(default)]
+    preferred_model: Option<String>,
+    #[serde(default)]
+    communication_rules: Vec<String>,
+    #[serde(default)]
+    quality_gates: Vec<String>,
+    #[serde(default)]
+    tool_requirements: Vec<String>,
+    #[serde(default)]
+    skill_requirements: Vec<String>,
+    #[serde(default)]
+    role_prompts: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    role_preferred_models: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    decomposition_strategy: Option<String>,
     roles: Vec<TemplateRoleFile>,
 }
 
@@ -515,6 +617,53 @@ fn parse_template_file(path: &Path, source: &str) -> Result<TeamTemplate, String
             path.display()
         ));
     }
+    let check_strings = |label: &str, values: &[String]| -> Result<(), String> {
+        if values.iter().any(|value| value.trim().is_empty()) {
+            return Err(format!(
+                "template {}: {label} must be non-empty strings",
+                path.display()
+            ));
+        }
+        Ok(())
+    };
+    check_strings("communicationRules", &parsed.communication_rules)?;
+    check_strings("qualityGates", &parsed.quality_gates)?;
+    check_strings("toolRequirements", &parsed.tool_requirements)?;
+    check_strings("skillRequirements", &parsed.skill_requirements)?;
+    for (label, value) in [
+        ("preferredModel", &parsed.preferred_model),
+        ("decompositionStrategy", &parsed.decomposition_strategy),
+    ] {
+        if let Some(value) = value {
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "template {}: {label} must not be empty",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let role_names: std::collections::BTreeSet<&str> =
+        roles.iter().map(|role| role.role.as_str()).collect();
+    let check_role_map = |label: &str, map: &std::collections::BTreeMap<String, String>| {
+        for (role, value) in map {
+            if !role_names.contains(role.as_str()) {
+                return Err(format!(
+                    "template {}: {label} refers to unknown role {role:?}",
+                    path.display()
+                ));
+            }
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "template {}: {label} for role {role:?} must not be empty",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+    check_role_map("rolePrompts", &parsed.role_prompts)?;
+    check_role_map("rolePreferredModels", &parsed.role_preferred_models)?;
     Ok(TeamTemplate {
         name: parsed.name.unwrap_or_else(|| parsed.id.clone()),
         description: parsed.description.unwrap_or_default(),
@@ -528,6 +677,14 @@ fn parse_template_file(path: &Path, source: &str) -> Result<TeamTemplate, String
         suggested_budget_cny,
         auto_plan: parsed.auto_plan.unwrap_or(true),
         plan_strategy,
+        preferred_model: parsed.preferred_model,
+        communication_rules: parsed.communication_rules,
+        quality_gates: parsed.quality_gates,
+        tool_requirements: parsed.tool_requirements,
+        skill_requirements: parsed.skill_requirements,
+        role_prompts: parsed.role_prompts,
+        role_preferred_models: parsed.role_preferred_models,
+        decomposition_strategy: parsed.decomposition_strategy,
         roles,
     })
 }
@@ -617,6 +774,14 @@ pub fn template_json(template: &TeamTemplate) -> Value {
         "suggestedBudgetCny": template.suggested_budget_cny,
         "autoPlan": template.auto_plan,
         "planStrategy": template.plan_strategy,
+        "preferredModel": template.preferred_model,
+        "communicationRules": template.communication_rules,
+        "qualityGates": template.quality_gates,
+        "toolRequirements": template.tool_requirements,
+        "skillRequirements": template.skill_requirements,
+        "rolePrompts": template.role_prompts,
+        "rolePreferredModels": template.role_preferred_models,
+        "decompositionStrategy": template.decomposition_strategy,
         "roles": template.roles.iter().map(role_json).collect::<Vec<_>>(),
     })
 }

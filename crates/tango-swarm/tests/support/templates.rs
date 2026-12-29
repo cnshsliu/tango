@@ -854,3 +854,63 @@ fn scenario_template_versions_shadow_roles_without_mutating_version_one() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn template_metadata_fields_roundtrip_and_reject_invalid_values() {
+    let t = TestRoot::new("templates-fields");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+
+    let template = json!({
+        "id": "review-team",
+        "version": 1,
+        "roles": [
+            {"role": "writer", "capabilities": ["research"]},
+            {"role": "reviewer", "capabilities": ["review"]}
+        ],
+        "preferredModel": "openai/gpt-5",
+        "communicationRules": ["cite sources"],
+        "qualityGates": ["two independent reviewers agree"],
+        "toolRequirements": ["read", "web_search"],
+        "skillRequirements": ["tone-review"],
+        "rolePrompts": {"writer": "Write a clear briefing.", "reviewer": "Check every claim."},
+        "rolePreferredModels": {"reviewer": "anthropic/claude-sonnet"},
+        "decompositionStrategy": "research-analyze-review-verify"
+    });
+    let imported = c
+        .request("template.import", json!({ "template": template }))
+        .unwrap();
+    assert_eq!(imported["imported"], true);
+    let exported = c
+        .request("template.export", json!({ "templateId": "review-team" }))
+        .unwrap();
+    let exported_template = &exported["template"];
+    assert_eq!(exported_template["preferredModel"], "openai/gpt-5");
+    assert_eq!(exported_template["communicationRules"], json!(["cite sources"]));
+    assert_eq!(exported_template["qualityGates"], json!(["two independent reviewers agree"]));
+    assert_eq!(exported_template["toolRequirements"], json!(["read", "web_search"]));
+    assert_eq!(exported_template["skillRequirements"], json!(["tone-review"]));
+    assert_eq!(exported_template["rolePrompts"]["writer"], "Write a clear briefing.");
+    assert_eq!(exported_template["rolePreferredModels"]["reviewer"], "anthropic/claude-sonnet");
+    assert_eq!(exported_template["decompositionStrategy"], "research-analyze-review-verify");
+
+    let mut unknown_role = template.clone();
+    unknown_role["id"] = json!("unknown-role");
+    unknown_role["rolePrompts"] = json!({"nobody": "ignored prompt"});
+    let err = c
+        .request("template.import", json!({ "template": unknown_role }))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let mut empty_rule = template.clone();
+    empty_rule["id"] = json!("empty-rule");
+    empty_rule["communicationRules"] = json!([""]);
+    let err = c
+        .request("template.import", json!({ "template": empty_rule }))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
