@@ -847,6 +847,11 @@ filesystem root, plus `~/.tango/AGENTS.md`, and gives the model all of them (glo
 last). To change a shared `AGENTS.md` just for yourself, put an `AGENTS.override.md` next to it:
 in that directory tango reads the override instead, and the other directories are unaffected.
 
+Ahead of those files the model gets tango's built-in working rules: match effort to the request
+(a plain lookup gets one read-only command, no builds, test suites, scratch worktrees or pushes),
+no redundant ceremony or repeated checks, and no housekeeping bundled into a turn that did not ask
+for it.
+
 Project hooks, permission rules, MCP servers and extra dirs can run commands or loosen access.
 The first time you open such a repo, tango lists them and asks whether to trust the project.
 The same start-up screen asks, once per launch, whether to prune other sessions' snapshots that
