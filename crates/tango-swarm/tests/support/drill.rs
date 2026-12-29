@@ -322,4 +322,30 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
     c2.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();
     srv.wait().unwrap();
+
+    // Activate the verified shadow and boot a real Runtime on it: the recovered delivery
+    // history is queryable, not merely present in the offline report.
+    let activated = tango_swarm::restore::activate_shadow(&root, &shadow.shadow_id).unwrap();
+    assert!(activated.activated);
+    let srv_restored =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let restored = Client::connect_local(&root).unwrap();
+    assert_eq!(
+        restored.request("runtime.status", json!({})).unwrap()["state"],
+        "running"
+    );
+    let restored_swarm = restored
+        .request("swarm.get", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(restored_swarm["swarm"]["goal"], "deliver and survive crash");
+    let restored_tasks = restored
+        .request("task.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert!(restored_tasks["tasks"].as_array().unwrap().len() >= 1);
+    let restored_backups = list_backups(&root).unwrap();
+    assert!(restored_backups.iter().any(|b| b.id == backup));
+    restored
+        .request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv_restored.wait().unwrap();
 }

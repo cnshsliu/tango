@@ -2256,7 +2256,11 @@ process, deliver a task through a Runtime-supervised worker into an isolated wor
 it on the Swarm branch, satisfy acceptance, create and verify a backup, SIGKILL the runtime while
 another supervised worker is running, restart on the same root (stale lock metadata recovered,
 orphan marked `unknown` + `process.recovered_orphaned` event), and verify delivery history,
-backups and shadow-restore preparation survive. `tests/support/concurrency_faults.rs` injects a
+backups and shadow-restore preparation survive. The drill then activates the verified shadow and
+boots a fresh Runtime on it, querying `runtime.status`, `swarm.get`, `task.list` and the restored
+backup list to prove the recovered state is live again; `restore.rs` separately proves backups
+contain no raw secret values and that a restored broker secret reference still resolves against
+the environment. `tests/support/concurrency_faults.rs` injects a
 lease loss into one of two parallel tasks while its sibling delivers: the sweeper retries it with
 a new attempt/fencing token, the stale lease is fenced out of progress/completion, independent
 review approves both, and both branches auto-integrate without touching the user checkout.
