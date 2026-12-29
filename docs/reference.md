@@ -2166,7 +2166,8 @@ before the child starts. The startup response must name the same `leaseId` and a
 instead of being mistaken for a successful renewal.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
-shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),
+pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates
+the labels on narrow terminals, keeps the selected row visible (`↑↓`/`j k`), and supports
 Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (`a` approve, `d`
 deny), refresh (`r`) and quit (`q`); connected clients replay events from their cursor through
 `events.subscribe` so disconnects do not lose Activity. On a non-TTY or with `--once` it prints a

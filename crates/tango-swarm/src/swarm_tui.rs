@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-use crossterm::execute;
+use crossterm::{execute, queue};
+use unicode_width::UnicodeWidthChar;
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use serde_json::{json, Value};
 use tango_swarm::client::{Client, EventStream, StreamItem};
@@ -147,18 +148,30 @@ impl TuiData {
 
 fn truncate(text: &str, max: usize) -> String {
     let mut out = String::new();
-    for (i, ch) in text.chars().enumerate() {
-        if i >= max {
-            out.push('…');
+    let mut cells = 0;
+    let mut ellipsis_at = 0;
+    for ch in text.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        cells += ch.width().unwrap_or(0);
+        if cells > max {
+            out.truncate(ellipsis_at);
+            if max > 0 { out.push('…'); }
             break;
         }
         out.push(ch);
+        if cells < max { ellipsis_at = out.len(); }
     }
     out
 }
 
-fn tab_bar(view: usize) -> String {
-    let labels = ["1 Swarms", "2 Tasks", "3 Approvals", "4 Activity"];
+fn tab_bar(view: usize, width: usize) -> String {
+    let labels = if width >= 47 {
+        ["1 Swarms", "2 Tasks", "3 Approvals", "4 Activity"]
+    } else if width >= 31 {
+        ["1 Sw", "2 Task", "3 App", "4 Act"]
+    } else {
+        ["1", "2", "3", "4"]
+    };
     labels
         .iter()
         .enumerate()
@@ -174,7 +187,8 @@ fn tab_bar(view: usize) -> String {
 }
 
 pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
-    let width = width.max(40);
+    let tabs = truncate(&tab_bar(data.view, width), width);
+    if height < 2 { return vec![tabs; height]; }
     let mut lines: Vec<String> = Vec::new();
     let pending = data
         .approvals
@@ -197,10 +211,17 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
         truncate(&goal, width.saturating_sub(58))
     );
     lines.push(truncate(&header, width));
-    lines.push(tab_bar(data.view));
+    lines.push(tabs);
     lines.push("─".repeat(width.min(120)));
 
-    let body_rows = height.saturating_sub(6).max(4);
+    let body_rows = height.saturating_sub(5);
+    let selected = match data.view {
+        0 => data.selected_swarm,
+        1 => data.task_index,
+        2 => data.approval_index,
+        _ => 0,
+    };
+    let first = (selected + 1).saturating_sub(body_rows);
     match data.view {
         0 => {
             if data.swarms.is_empty() {
@@ -295,8 +316,11 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
         }
         _ => {}
     }
-    while lines.len() < height.saturating_sub(3) {
-        lines.push(String::new());
+    let body_start = 3 + first.min(lines.len() - 3);
+    lines.drain(3..body_start);
+    lines.resize(3 + body_rows, String::new());
+    for row in &mut lines[3..] {
+        *row = truncate(row, width);
     }
     lines.push("─".repeat(width.min(120)));
     if let Some((approved, id)) = &data.confirm {
@@ -317,6 +341,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             width,
         ));
     }
+    lines.truncate(height);
     lines
 }
 
@@ -396,10 +421,14 @@ fn draw(data: &TuiData) -> Result<(), String> {
     let (width, height) = terminal::size().unwrap_or((100, 30));
     let lines = render_lines(data, width as usize, height as usize);
     let mut out = std::io::stdout();
-    execute!(out, MoveTo(0, 0), Clear(ClearType::All)).map_err(|e| e.to_string())?;
-    for line in lines.iter().take(height as usize) {
-        write!(out, "{line}\r\n").map_err(|e| e.to_string())?;
+    // Address rows explicitly: a newline on the bottom row scrolls the tabs away.
+    let mut frame = Vec::new();
+    for (row, line) in lines.iter().enumerate() {
+        queue!(frame, MoveTo(0, row as u16), Clear(ClearType::CurrentLine))
+            .map_err(|e| e.to_string())?;
+        frame.extend_from_slice(line.as_bytes());
     }
+    out.write_all(&frame).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -645,6 +674,30 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_tabs_and_footer_survive_long_rows_and_scrolling() {
+        let mut data = TuiData::default();
+        for i in 0..30 {
+            let title = format!("{}\n{}", i, "多语言界面".repeat(30));
+            data.swarms.push(json!({"swarmId":"sw-test", "goal":title}));
+            data.tasks.push(json!({"taskId":format!("t-{i}"), "title":title}));
+            data.approvals.push(json!({"approvalId":"a", "subject":title}));
+            data.push_event(json!({"seq":i+1,"kind":"task.progress","payload":title}));
+        }
+        data.task_index = 29;
+        for view in 0..4 {
+            data.view = view;
+            for width in [32, 49, 80] {
+                let lines = render_lines(&data, width, 9);
+                assert_eq!(lines.len(), 9);
+                assert!(lines[1].contains('4') && lines[1].contains(&format!("[{}",view+1)));
+                assert!(lines[8].contains("q quit"));
+                assert!(lines.iter().all(|line| !line.chars().any(char::is_control) && line.chars().count() <= width));
+                if view == 1 { assert!(lines[6].contains("t-29")); }
+            }
+        }
+    }
 
     #[test]
     fn snapshot_and_render_expose_state_for_observation() {
