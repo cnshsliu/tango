@@ -2353,7 +2353,11 @@ cargo test -p tango-guard     # the repo guards themselves
 target/debug/tango-guard hook-guard --check   # hook coverage + the hook tests (see "Adding a hook event")
 target/debug/tango-guard docs-check           # docs coverage (see below)
 (cd tui && cargo build --release)             # the TUI binary: tui/target/release/tango-tui
+cargo build --release -p tango-swarm        # the Swarm Runtime: target/release/tango-swarm-runtime
 ```
+
+Release packages ship `tui/target/release/tango-tui` plus `target/release/tango-swarm-runtime`;
+`install.sh`/`install.ps1` link or shim both, while desktop bundles remain Tango-only.
 
 On macOS, `tui/build.rs` unlinks the previous `tango-tui` before each link so a
 rebuild while tango is running does not overwrite the live Mach-O in place.

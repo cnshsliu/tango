@@ -17,9 +17,10 @@ the [README](../README.md) and the [reference](reference.md).
 ## Get started
 
 0. Install: `curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh`
-   (macOS or Linux, a single binary with no Node; it links `tango` into `~/.local/bin`), or on Windows in
+   (macOS or Linux, no Node needed; it links `tango` into `~/.local/bin` and, when packaged,
+   `tango-swarm-runtime` next to it), or on Windows in
    PowerShell `irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex` (it puts
-   `tango` into `%LOCALAPPDATA%\tango\bin` and the user PATH). Building from source and other
+   `tango` and `tango-swarm-runtime` into `%LOCALAPPDATA%\tango\bin` and the user PATH). Building from source and other
    options are in the reference's CLI section.
 1. Set one API key. tango ships with three sources — **Tknet** (`TKNET_API_KEY`, create the key at
      <https://tknet.ai>), **TokenHub** (`HUB_TKNET_API_KEY`, <https://hub.tknet.ai>) and **Ruaara**

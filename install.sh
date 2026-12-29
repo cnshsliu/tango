@@ -1,7 +1,8 @@
 #!/bin/sh
 # Install tango from a GitHub release: pick the package for this OS and CPU, check its
 # SHA-256 against the release's SHA256SUMS, unpack it under the tango home and link `tango`
-# into ~/.local/bin. The binary embeds the native core: no Node is needed.
+# (plus `tango-swarm-runtime` when packaged) into ~/.local/bin. The binary embeds the native
+# core: no Node is needed.
 #
 #   curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh
 #   TANGO_VERSION=v0.2.0 … | sh           a given release (default: the latest)
@@ -67,9 +68,20 @@ tar -xzf "$tmp/$asset" -C "$dest" --strip-components=1
 chmod +x "$dest/tui/target/release/tango-tui"
 ln -sfn "$dest/tui/target/release/tango-tui" "$bindir/tango"
 ln -sfn "$dest/tui/target/release/tango-tui" "$bindir/tang"
+swarm="$dest/target/release/tango-swarm-runtime"
+if [ -f "$swarm" ]; then
+  chmod +x "$swarm"
+  ln -sfn "$swarm" "$bindir/tango-swarm-runtime"
+else
+  echo "tango: this package has no tango-swarm-runtime; Swarm commands will be unavailable"
+fi
 
 case ":$PATH:" in
   *":$bindir:"*) ;;
   *) echo "tango: add $bindir to your PATH" ;;
 esac
-echo "tango ${version#v} installed: $bindir/tango"
+if [ -f "$swarm" ]; then
+  echo "tango ${version#v} installed: $bindir/tango, $bindir/tango-swarm-runtime"
+else
+  echo "tango ${version#v} installed: $bindir/tango"
+fi

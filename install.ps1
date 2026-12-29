@@ -1,7 +1,7 @@
 # Install tango from a GitHub release on Windows: pick the package for this CPU, check its
 # SHA-256 against the release's SHA256SUMS, unpack it under the tango home, and put `tango`
-# (and `tang`) commands into %LOCALAPPDATA%\tango\bin, adding that directory to the user PATH
-# once. The binary embeds the native core: no Node is needed.
+# (and `tang`) plus `tango-swarm-runtime` into %LOCALAPPDATA%\tango\bin, adding that
+# directory to the user PATH once. The binary embeds the native core: no Node is needed.
 #
 #   irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex
 #   $env:TANGO_VERSION = '0.2.0'   before the line above: a given release (default: the latest)
@@ -91,10 +91,20 @@ New-Item -ItemType Directory -Path $binDir -Force | Out-Null
 foreach ($name in 'tango', 'tang') {
   "@`"$exe`" %*" | Set-Content -Path (Join-Path $binDir "$name.cmd") -Encoding ASCII
 }
+$swarmExe = Join-Path $dest 'target\release\tango-swarm-runtime.exe'
+if (Test-Path $swarmExe) {
+  "@`"$swarmExe`" %*" | Set-Content -Path (Join-Path $binDir 'tango-swarm-runtime.cmd') -Encoding ASCII
+} else {
+  Write-Host 'tango: this package has no tango-swarm-runtime; Swarm commands will be unavailable'
+}
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not (($userPath -split ';') -contains $binDir)) {
   [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ";$binDir"), 'User')
   Write-Host "tango: added $binDir to your user PATH (open a new terminal for it)"
 }
-Write-Host "tango $version installed: $binDir\tango.cmd"
+if (Test-Path $swarmExe) {
+  Write-Host "tango $version installed: $binDir\tango.cmd, $binDir\tango-swarm-runtime.cmd"
+} else {
+  Write-Host "tango $version installed: $binDir\tango.cmd"
+}

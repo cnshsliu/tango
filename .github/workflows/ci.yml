@@ -198,6 +198,7 @@ jobs:
           key: ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
         working-directory: tui
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p tango-swarm --bin tango-swarm-runtime
       - name: version
         shell: bash
         run: |
@@ -223,6 +224,9 @@ jobs:
           esac
           "$pkg/tui/target/release/$exe" --version
           TANGO_HOME="$(mktemp -d)" "$pkg/tui/target/release/$exe" doctor | head -n 3
+          swarm_exe=tango-swarm-runtime
+          case "${{ matrix.platform }}" in windows-*) swarm_exe=tango-swarm-runtime.exe ;; esac
+          "$pkg/target/release/$swarm_exe" help | head -n 1
       - uses: actions/upload-artifact@v7
         with:
           name: tango-${{ matrix.platform }}
