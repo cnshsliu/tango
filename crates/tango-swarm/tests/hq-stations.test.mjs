@@ -38,11 +38,60 @@ test('approval locks reviewed subject even when pending list changes', async () 
   assert.deepEqual(writes, [{ approvalId: 'a', approved: false, decidedBy: 'dashboard-user', reason: '不允许' }]);
 });
 
-test('desk confirmation stays on the reviewed request across async list reorder', async t => {
+function installDialog(t) {
   const node = () => ({ children: [], setAttribute() {}, showModal() { this.open = true; },
     append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; } });
   globalThis.document = { body: node(), createElement: node };
   t.after(() => delete globalThis.document);
+}
+
+test('deny: back, close during preflight, double click and lost acknowledgement never replay', async t => {
+  installDialog(t);
+  const row = { swarmId: 's', approvalId: 'a', status: 'pending' };
+  const writes = [];
+  for (const close of [true, false]) {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    let reads = 0;
+    const rpc = async (method, params) => {
+      if (method === 'swarm.get') return { swarm };
+      if (method === 'approval.list') {
+        if (++reads === 2) await gate;
+        return { approvals: [row] };
+      }
+      writes.push([method, params]);
+      throw Error('响应丢失');
+    };
+    openConsole({ rpc, live: () => true, refresh() {} }, 's', { approvals: true });
+    await new Promise(resolve => setImmediate(resolve));
+    const dialog = document.body.children.at(-1), body = dialog.children.at(-1);
+    const click = label => body.children.find(n => n.textContent === label).onclick;
+    const review = async () => {
+      body.children.find(n => n.placeholder === '审批理由').value = '证据不足';
+      await click('拒绝')();
+    };
+    await review();
+    await click('返回修改')();
+    await review();
+    assert.equal(writes.length, 0);
+    const confirm = click('确认拒绝');
+    const pending = confirm();
+    await confirm();
+    assert.equal(reads, 2);
+    if (close) dialog.open = false;
+    release();
+    await pending;
+    if (close) assert.deepEqual(writes, []);
+    else {
+      assert.match(dialog.children[2].textContent, /响应丢失.*刷新核对/);
+      assert.deepEqual(writes, [['approval.decide', { approvalId: 'a', approved: false,
+        decidedBy: 'dashboard-user', reason: '证据不足' }]]);
+    }
+  }
+});
+
+test('desk confirmation stays on the reviewed request across async list reorder', async t => {
+  installDialog(t);
   const approvals = ['a', 'b'].map(approvalId => ({ approvalId, swarmId: 's', status: 'pending', subject: { approvalId } }));
   const writes = [];
   const rpc = async (method, params) => {
