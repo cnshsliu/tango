@@ -2224,6 +2224,9 @@ Enter previews writes; F2 submits, Backspace edits, Esc exits; ↑/↓ scroll. `
 receipts and indices, `show T` reloads the package. Read commands need no confirmation.
 `take` calls `task.humanTakeover`; `CLOSED` confirms all writers are stopped for a versioned
 `task.handback`. Neither a discussion decision nor a handback approves a pending action.
+If the connection drops, reload the package with `show T` before retrying. A rejected
+`review` (for example, uncommitted changes on the Git task branch) leaves the human hold
+in place. `abandon` releases the hold but keeps the task paused until an explicit `resume T`.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates

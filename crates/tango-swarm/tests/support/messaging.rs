@@ -71,8 +71,22 @@ fn discussion_freezes_audience_and_versions_owner_decisions() {
     member("late");
     let broadcast = post(json!({"swarmId":sid,"goalVersion":1,"kind":"broadcast","text":"hello","idempotencyKey":"all"})).unwrap();
     assert_eq!(broadcast["recipientCount"],3);
+    let gated = c.request("action.begin", json!({
+        "swarmId":sid, "actor":a, "actionKind":"deploy", "risk":"high_risk",
+        "idempotencyKey":"deploy-1", "targetService":"test"
+    })).unwrap();
+    assert_eq!(gated["requiresApproval"], true);
     let mut decision = json!({"swarmId":sid,"goalVersion":1,"kind":"decision","threadId":first["threadId"],"expectedVersion":1,"text":"ship","idempotencyKey":"decide"});
     assert_eq!(post(decision.clone()).unwrap()["recipientCount"],2);
+    // A decision sent to every participant is not an approval.
+    let pending = c.request("approval.list", json!({"swarmId":sid})).unwrap();
+    assert!(pending["approvals"].as_array().unwrap().iter().any(|row|
+        row["approvalId"] == gated["approvalId"] && row["status"] == "pending"));
+    let dispatch = json!({"actionId":gated["actionId"],"state":"dispatched"});
+    assert_eq!(
+        c.request("action.update", dispatch).unwrap_err().code,
+        tango_swarm::protocol::ErrorCode::Conflict
+    );
     decision["text"] = json!("hold");
     assert!(post(decision.clone()).is_err());
     decision["idempotencyKey"] = json!("revise");
