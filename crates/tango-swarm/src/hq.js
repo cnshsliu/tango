@@ -2,7 +2,7 @@ import * as B from '/hq-engine.js';
 import { buildRoom, deskSignal, renderScale, officeLayout, canStand, memberTarget,
   gestureKey, visitorArms, aimedMember } from '/hq-scene.js';
 import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
-import { openOwner, directArgs } from '/owner.js';
+import { openOwner, gestureArgs } from '/owner.js';
 import { openConsole, canRetry, openActivity } from '/hq-console.js';
 
 const $ = (id) => document.getElementById(id),
@@ -46,7 +46,7 @@ async function rpc(method, params = {}) {
   });
   if (res.status === 401) throw Error('请先登录本机 Swarm Dashboard，再打开 Tango HQ。');
   const data = await res.json();
-  if (!data.ok) throw Error(data.error?.message || 'Runtime 不可用');
+  if (!data.ok) throw Object.assign(Error(data.error?.message || 'Runtime 不可用'), { rejected: !!data.error });
   return data.result;
 }
 const keys = new Set(),
@@ -986,25 +986,28 @@ function gestureTarget() {
   const m = lock && roster.find(m => m.memberId === lock.memberId);
   if (!m || m.signal === 'away') return null;
   if (room.id !== DEMO && ($('live').dataset.state !== 'live' || !navigator.onLine ||
-      deskSignal(m, Date.now()) === 'away')) return null;
-  return lock;
+      !m.active || !m.task?.taskId || deskSignal(m, Date.now()) === 'away')) return null;
+  return { ...lock, taskId: m.task?.taskId };
 }
-async function deliverGesture({ swarmId, memberId, kind }) {
+async function deliverGesture(action) {
+  const { swarmId, memberId, kind } = action;
   const label = kind === 'reward' ? '奖励' : '警告';
   const name = roster.find(m => m.memberId === memberId).name;
   if (swarmId === DEMO) return feedback(`演示 · ${label} ${name} · 未发送`);
   const source = room;
+  let args;
+  try {
+    args = gestureArgs(bundles.get(swarmId), action, gestureTarget());
+  } catch (e) { return feedback(`未发送 · ${e.message}`); }
   sending = true;
   try {
-    const bundle = bundles.get(swarmId);
-    if (bundle?.swarm.swarmId !== swarmId) throw Error('项目已变更');
-    const text = kind === 'reward' ? '【HQ 奖励】感谢你的工作，请继续保持。' : '【HQ 警告】请复核当前工作与项目要求是否一致，及时报告风险。';
-    const args = directArgs(bundle, memberId, 'chat', null, text);
-    feedback(`${label} ${name} · 发送中`);
-    const result = await rpc('message.direct', { ...args, idempotencyKey: crypto.randomUUID() });
-    if (room === source) feedback(`${label} ${name} · 已入队 ${result.messageId}`);
+    feedback(`${label} ${name} · 动作完成，发送中`);
+    const result = await rpc('message.direct', args);
+    if (!result?.messageId) throw Error('缺少消息 ID');
+    const status = result.duplicate ? '重复请求，未重发' : result.count > 1 ? `已合并 ×${result.count}` : '已入队';
+    if (room === source) feedback(`${label} ${name} · ${status} ${result.messageId} · 私聊查看回执`);
   } catch (e) {
-    if (room === source) feedback(`未确认发送，请核对私聊记录 · ${e.message}`);
+    if (room === source) feedback(`${label} ${name} · ${e.rejected ? '发送失败' : '未确认发送，请核对私聊记录'} · ${e.message}`);
   } finally {
     sending = false;
   }
@@ -1055,7 +1058,8 @@ window.onkeydown = (e) => {
   const kind = gestureKey(e, canvas, document.activeElement);
   if (kind && room && !overhead && !turn && !sending) {
     const lock = gestureTarget();
-    if (!lock) return feedback('请对准 2.5 米内无遮挡的在线成员');
+    if (!lock) return feedback('请对准 2.5 米内无遮挡、有当前任务的在线成员');
+    if (lock.swarmId !== DEMO) lock.idempotencyKey = crypto.randomUUID();
     if (!room.arms.start(kind, lock)) return;
     if (!muted) room.arms.sounds.unlock();
     const name = roster.find(m => m.memberId === lock.memberId).name;

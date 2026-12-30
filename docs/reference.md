@@ -2080,6 +2080,15 @@ are 4096 and 128 UTF-8 bytes. Identical retries return the same `messageId` with
 conflicting reuse fails. `chat` is informational; `supplement` requires `taskId`. Any specified
 work must be assigned to that member in this Swarm (assigned, in progress or paused).
 
+**HQ feedback.** `message.direct {swarmId,recipientMemberId,taskId,kind,idempotencyKey}` with
+`kind: "reward" | "warning"` uses fixed Owner text instead of client text. It requires an
+active assignment, valid lease and heartbeat within 30 seconds. These are priority-zero
+notifications, not Steer. Distinct impacts for the same project/member/task/kind within
+three seconds of the first share a queued message and `payload.count`; retries with the
+same key never increment it. Once delivered, another impact starts new mail. `message.sent`
+and `message.merged` carry the message ID for Activity. Counts are history metadata, not
+part of the approved model prompt. Consumption and replies follow normal Owner receipts.
+
 **Owner discussions.** Local owner `message.discuss {swarmId,goalVersion,kind,text,idempotencyKey,...}`
 returns `{threadId,version,recipientCount,duplicate}`. Use the current `swarm.get` goalVersion.
 `broadcast` snapshots all non-stopped members (1–32); `meeting` requires `memberIds` (2–8 distinct

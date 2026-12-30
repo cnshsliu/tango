@@ -272,7 +272,7 @@ export function visitorArms(B, scene, camera) {
     let action;
     if (pending) {
       const hit = aim();
-      if (!hit || hit.swarmId !== pending.swarmId || hit.memberId !== pending.memberId) {
+      if (!hit || hit.swarmId !== pending.swarmId || hit.memberId !== pending.memberId || hit.taskId !== pending.taskId) {
         action = pending = null;
         phase = 'lower';
       }

@@ -136,7 +136,7 @@ export function openActivity(rpc, id) {
     if (!page) return;
     if (!page.rows.length) list.append(el('p', '暂无匹配的活动'));
     for (const e of page.rows) {
-      const p = e.payload, mid = p.memberId || p.actor?.id || e.actor?.id;
+      const p = e.payload, mid = p.memberId || (p.intent === 'reply' ? p.senderMemberId : p.recipientMemberId) || p.actor?.id || e.actor?.id;
       const meta = [`#${e.seq}`, new Date(e.occurredAtMs).toLocaleString('zh-CN'), e.kind,
         members.get(mid)?.name, mid, tasks.get(p.taskId)?.title, p.taskId, e.eventId];
       list.append(el('small', cleanText(meta.filter(Boolean).join(' · '), 600)),

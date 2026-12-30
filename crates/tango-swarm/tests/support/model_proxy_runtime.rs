@@ -159,7 +159,27 @@ fn direct_rounds(tag: &str, finishes: &'static [&'static str]) -> (Vec<String>, 
         "swarmId":fx.swarm_id,"recipientMemberId":fx.member_id,"taskId":fx.task_id,
         "kind":kind,"text":format!("private-{kind}"),"idempotencyKey":kind
     })).unwrap()["messageId"].as_str().unwrap().to_owned();
-    let id = if tag == "meeting-tools" {
+    let id = if tag == "hq-feedback" {
+        let post = |kind, key, task: &str| fx.client.request("message.direct", json!({
+            "swarmId":fx.swarm_id,"recipientMemberId":fx.member_id,"taskId":task,
+            "kind":kind,"idempotencyKey":key
+        }));
+        assert!(post("warning", "hit", &fx.task_id).is_err()); // no heartbeat
+        fx.client.request("member.heartbeat", json!({"memberId":fx.member_id})).unwrap();
+        assert!(post("warning", "hit", "wrong").is_err());
+        let hit = post("warning", "hit", &fx.task_id).unwrap();
+        let again = post("warning", "second", &fx.task_id).unwrap();
+        assert_eq!(again["messageId"], hit["messageId"]);
+        assert_eq!(again["count"], 2);
+        for key in ["hit", "second"] {
+            assert_eq!(post("warning", key, &fx.task_id).unwrap()["duplicate"], true);
+        }
+        assert!(post("reward", "second", &fx.task_id).is_err());
+        assert_ne!(post("reward", "drink", &fx.task_id).unwrap()["messageId"], hit["messageId"]);
+        let queued = fx.client.request("message.list",json!({"swarmId":fx.swarm_id})).unwrap();
+        assert!(queued["messages"].as_array().unwrap().iter().all(|m| m["receipt"] == "queued" && m["priority"] == 0));
+        hit["messageId"].as_str().unwrap().to_owned()
+    } else if tag == "meeting-tools" {
         let peer = fx.client.request("member.add",json!({"swarmId":fx.swarm_id,"role":"implementer","name":"peer"})).unwrap();
         fx.client.request("message.discuss", json!({"swarmId":fx.swarm_id,"kind":"meeting",
             "goalVersion":1,"text":"meeting-topic","memberIds":[fx.member_id,peer["memberId"]],"idempotencyKey":"topic"})).unwrap();
@@ -202,6 +222,23 @@ fn direct_rounds(tag: &str, finishes: &'static [&'static str]) -> (Vec<String>, 
     srv.wait().unwrap();
     std::env::remove_var(&var);
     (requests, rows, events)
+}
+
+#[test]
+fn hq_feedback_is_task_mail_with_real_receipts() {
+    let (requests, rows, audit) = direct_rounds("hq-feedback", &["stop"]);
+    for text in ["检查任务目标", "反思偏差", "纠正措施", "饮料", "保持当前方法"] {
+        assert!(requests[0].contains(text));
+    }
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let mail = |kind: &str| rows.iter().find(|m| m["payload"]["kind"] == kind).unwrap();
+    assert_eq!(mail("warning")["payload"]["count"], 2);
+    assert_eq!(mail("warning")["receipt"], "replied");
+    assert_eq!(mail("reward")["receipt"], "read");
+    let events = audit["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "message.merged" && e["payload"]["count"] == 2));
+    assert!(!events.iter().any(|e| e["kind"] == "task.pause_requested"));
 }
 
 #[test]
