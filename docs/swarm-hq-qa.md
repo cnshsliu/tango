@@ -39,7 +39,7 @@ node --test crates/tango-swarm/tests/*.test.mjs
 
 ## 浏览器与传输层：交协调员在沙箱外执行（未实测）
 
-基线 `a561ccff`。此前沙箱记录为回环监听 EPERM、ego bootstrap 不可达。本次仅验证 Node 逻辑，**没有启动监听、浏览器或 Worker，没有实测 FPS、截图或 UI 通过结论**。旧 `hq-browser.mjs` 拦截 RPC，`hq-art-shots.mjs` 也不是本流程；不要运行它们。只在无个人数据的独立测试机/账号执行，需 Node 22、Git（含 `94321f10`）、lsof、可用 WebGL、支持 `--ego-server-name` 的 ego-browser 及已缓存的构建依赖。不要导入浏览器配置、连接已有服务或向脚本传参。在仓库根执行：
+基线 `a561ccff`。此前沙箱记录为回环监听 EPERM、ego bootstrap 不可达。本次仅验证 Node 逻辑，**没有启动监听、浏览器或 Worker，没有实测 FPS、截图或 UI 通过结论**。旧 `hq-browser.mjs` 拦截 RPC，`hq-art-shots.mjs` 也不是本流程；不要运行它们。只在无个人数据的独立测试机/账号执行，需 Node 22、Git（含 `94321f10`）、lsof、可用 WebGL、已运行默认 bootstrap 的 ego-browser 及已缓存的构建依赖。不要导入浏览器配置、连接已有 Runtime 或向脚本传参。在仓库根执行：
 
 ```sh
 node --test crates/tango-swarm/tests/hq-ego.test.mjs
@@ -48,7 +48,11 @@ cargo build --offline --locked --target-dir target -p tango-swarm --bin tango-sw
 node crates/tango-swarm/tests/hq-ego.mjs
 ```
 
-脚本在 `/tmp/hq-ego-*` 下独立创建 HOME、项目、配置和 Runtime，子进程只接收白名单环境。回环动态端口先由 OS 分配；释放后若被抢占则失败，不接管。先核对新子进程 PID、lsof 监听者、临时根内的 `runtime.json` 与 socket，再验证未授权 401、Bearer `runtime.status` 的 PID/runtimeId、空项目集。仅用本次生成的 `auth.token`，由 HQ 自己读取 sessionStorage 并发原认证请求，不访问 Dashboard 页面、不改白名单、不直接访问数据库。随机命名 ego 服务，只创建一个 TaskSpace、使用其 p1；续轮操作前通过 `page.url()` 核对隔离来源与 HQ 路径，不在陌生页执行脚本；拒绝用户页和缺失归属的页面。单轮超时 180 秒，成功后另起一轮 finish，仅当 p1 仍是本轮 Runtime 的 `/hq/demo` 时才清理。若监听、身份、ego 或触控条件失败，停止并记录失败阶段，勿回退到默认服务或个人页面。正常退出或断言失败时终止自己的 serve 子进程并删除临时 Runtime、项目和配置；失败时保留该隔离空间供诊断，测试机销毁时一并丢弃临时 HOME。
+脚本在 `/tmp/hq-ego-*` 下独立创建 HOME、项目、配置和 Runtime，子进程只接收白名单环境。回环动态端口先由 OS 分配；释放后若被抢占则失败，不接管。先核对新子进程 PID、lsof 监听者、临时根内的 `runtime.json` 与 socket，再验证未授权 401、Bearer `runtime.status` 的 PID/runtimeId、空项目集。仅用本次生成的 `auth.token`，由 HQ 自己读取 sessionStorage 并发原认证请求，不访问 Dashboard 页面、不改白名单、不直接访问数据库。正常退出或断言失败时终止自己的 serve 子进程并删除临时 Runtime、项目和配置。
+
+**ego 连接与排错**：先用 `ego-browser nodejs` 做 15 秒无页面预检，仅打印固定标记。若出现 `[preflight] ego exit 5`，检查测试机默认 bootstrap 是否已就绪；此时尚未启动 Runtime。旧版随机指定服务名会连不到 bootstrap，不能再加该参数。只有 ego CLI 使用系统 HOME、PATH 等必要环境，Runtime 仍使用临时 HOME。随机名只标识本次新建的唯一 TaskSpace，后续只复用其中 `openedBy === 'agent'` 的 p1，不枚举空间、页面或配置。续轮先以 `page.url()` 核对隔离来源和 HQ 路径。每轮限时 180 秒，全部通过才另起 finish 轮，在确认 p1 仍是本轮 Runtime 的 `/hq/demo` 后清理空间。
+
+失败即停，不重试、不切服务。记录终端阶段、退出码或错误类别；若脚本内失败且同一 p1 仍在隔离 HQ，原轮只补采打开的对话框和 canvas 数量，不输出页面正文、原始异常或 CLI 日志。CLI 中断或归属不明时无页面诊断。失败空间留在测试机，勿附着其他页面；销毁测试环境时一并清除。
 
 ### 证据判读
 

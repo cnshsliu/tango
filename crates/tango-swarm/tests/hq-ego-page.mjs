@@ -1,10 +1,13 @@
 // Serialized as one ego-browser nodejs round. No external bindings or inherited environment.
-export async function exercise({name,phase,host,baseline,output,project,root,swarmId,approvalId,ids}) {
+export async function exercise({name,phase,host,baseline,output,project,root,swarmId,approvalId,ids},diagnostic={}) {
   const assert = (await import('node:assert/strict')).default;
   const fs = await import('node:fs/promises');
+  diagnostic.step='space';
   const task = phase === 'create' ? await createTaskSpace(name) : await useTaskSpace(name);
+  diagnostic.step='ownership';
   const page = task.page('p1');
-  assert.ok(page.openedBy && page.openedBy!=='unknown','unexpected ego page owner');
+  assert.equal(page.openedBy,'agent','unexpected ego page owner');
+  diagnostic.step='route';
   if(phase!=='create') {
     const expected=phase==='after'?baseline:host;
     const url=new URL(await page.url());
@@ -15,10 +18,22 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
       return {phase};
     }
   }
+  diagnostic.inspect=async()=>{
+    if(page.openedBy!=='agent') return;
+    const url=new URL(await page.url());
+    if(![host,baseline].includes(url.origin) || !/^\/hq(?:\/|$)/.test(url.pathname)) return;
+    const {dialogs,canvases}=await page.evaluate(()=>({
+      dialogs:document.querySelectorAll('dialog[open]').length,
+      canvases:document.querySelectorAll('canvas').length
+    }));
+    if(Number.isInteger(dialogs) && Number.isInteger(canvases)) Object.assign(diagnostic,{dialogs,canvases});
+  };
+  diagnostic.step='emulation';
   const mobile = phase === 'mobile' || phase === 'pause';
   const width = mobile ? 390 : 1440, height = mobile ? 844 : 900;
   await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,mobile,deviceScaleFactor:1});
   await page.cdp('Emulation.setTouchEmulationEnabled',{enabled:mobile,maxTouchPoints:5});
+  diagnostic.step='ui';
   const wait = (fn,arg) => page.waitForFunction(fn,arg,{timeout:18000});
   const seen = text => wait(t=>[...document.querySelectorAll('dialog[open]')].some(d=>d.innerText.includes(t)),text);
   const shot = async label => {

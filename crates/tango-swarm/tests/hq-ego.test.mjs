@@ -2,6 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { verifyInstance, verifyWorkers, frameStats, verifyTrace, verifyAudit, verifyBurst } from './hq-ego.mjs';
 
+import { readFileSync } from 'node:fs';
+
+test('use the running default bootstrap, never a random ego server',()=>{
+  const source=readFileSync(new URL('./hq-ego.mjs',import.meta.url),'utf8');
+  assert.equal(source.includes('--ego-server-name'),false);
+  assert.match(source,/spawn\(ego,\['nodejs'\]/);
+});
+
 test('burst must reach 32 distinct intended recipients with the same IDs in UI and audit',()=>{
   const ids = Array.from({length:32},(_,i)=>'m'+i);
   const messages = ids.map(id=>'msg-'+id);
@@ -17,6 +25,45 @@ test('burst must reach 32 distinct intended recipients with the same IDs in UI a
   events[0].payload.senderMemberId = 'owner:s';
   ids.reverse();
   assert.throws(check);
+});
+
+test('preflight executes without page or space access; CLI errors discard raw output',async()=>{
+  const {egoScript,egoResult}=await import('./hq-ego.mjs');
+  const script=egoScript({phase:'preflight'});
+  assert.doesNotMatch(script,/page|TaskSpace|auth.token/i);
+  const lines=[];
+  await Function('console',`return (async()=>{${script}})()` )({log:s=>lines.push(s)});
+  assert.deepEqual(egoResult(0,lines.join('\n')),{ready:true});
+  assert.throws(()=>egoResult(5,'secret'),{message:'ego exit 5'});
+  assert.throws(()=>egoResult(0,'HQ_RESULT:secret'),{message:'ego invalid result'});
+});
+
+test('UI failure diagnoses only the same owned p1 without replay or raw error',async()=>{
+  const {egoScript}=await import('./hq-ego.mjs');
+  const host='http://127.0.0.1:49155', calls=[], lines=[];
+  const use=async name=>({page:id=>{
+    calls.push([name,id]);
+    return {openedBy:'agent',url:async()=>host+'/hq/demo?secret',cdp:async()=>{throw Error('secret');},
+      evaluate:async()=>({dialogs:1,canvases:2})};
+  }});
+  const script=egoScript({phase:'pause',name:'hq-test',host});
+  await Function('console','useTaskSpace',`return (async()=>{${script}})()` )({log:s=>lines.push(s)},use);
+  assert.deepEqual(calls,[['hq-test','p1']]);
+  assert.match(lines.join(''),/"dialogs":1/);
+  assert.doesNotMatch(lines.join(''),/secret/);
+});
+
+test('create uses a fresh space only and refuses a user p1 before even reading its URL',async()=>{
+  const {egoScript,egoResult}=await import('./hq-ego.mjs');
+  const calls=[], lines=[];
+  const create=async name=>({page:id=>{
+    calls.push([name,id]);
+    return {openedBy:'user',url:()=>calls.push('url'),evaluate:()=>calls.push('inspect')};
+  }});
+  const script=egoScript({phase:'create',name:'hq-fresh'});
+  await Function('console','createTaskSpace',`return (async()=>{${script}})()` )({log:s=>lines.push(s)},create);
+  assert.deepEqual(calls,[['hq-fresh','p1']]);
+  assert.throws(()=>egoResult(0,lines.join('\n')),/ownership AssertionError/);
 });
 
 test('ego round must not drive a page outside the expected isolated origin', async()=>{
@@ -35,7 +82,7 @@ test('finish refuses a user page, missing ownership or a non-HQ route before clo
   const host='http://127.0.0.1:49155';
   let finished=0;
   try {
-    for (const [openedBy,url] of [['unknown',host+'/hq/demo'],[undefined,host+'/hq/demo'],['agent',host+'/'],['agent',host+'/hq/demo']]) {
+    for (const [openedBy,url] of [['user',host+'/hq/demo'],['unknown',host+'/hq/demo'],[undefined,host+'/hq/demo'],['agent',host+'/'],['agent',host+'/hq/demo']]) {
       globalThis.useTaskSpace=async()=>({page:()=>({openedBy,url:async()=>url}),finish:async()=>{finished++;}});
       const run=exercise({phase:'finish',host});
       if(openedBy==='agent' && url.endsWith('/hq/demo')) await run;

@@ -126,7 +126,7 @@ function archive(env) {
   for (const name of ['hq.html','hq.js','hq-data.js','hq-scene.js','owner.css','owner.js','hq-engine.js']) {
     const engine = name === 'hq-engine.js';
     const path = engine ? 'vendor/hq-engine.js.gz' : 'src/'+name;
-    const bytes = execFileSync('git',['show','94321f10:crates/tango-swarm/'+path],{env,maxBuffer:8000000});
+    const bytes = execFileSync('git',['show','94321f10:crates/tango-swarm/'+path],{env,maxBuffer:8000000,stdio:['ignore','pipe','ignore']});
     files.set(name === 'hq.html' ? '/hq/demo' : '/'+name, engine ? gunzipSync(bytes) : bytes);
   }
   return createServer((req,res) => {
@@ -137,8 +137,57 @@ function archive(env) {
   });
 }
 
+export function egoScript(args) {
+  if(args.phase==='preflight') return `console.log('HQ_RESULT:'+JSON.stringify({ready:true}));`;
+  return `{
+    const diagnostic={step:'init'};
+    let result;
+    try { result=await (${exercise})(${JSON.stringify(args)},diagnostic); }
+    catch (error) {
+      diagnostic.kind=['AssertionError','TimeoutError','TypeError'].includes(error?.name)?error.name:'Error';
+      try { await diagnostic.inspect?.(); } catch {}
+      result={failure:diagnostic};
+    }
+    console.log('HQ_RESULT:'+JSON.stringify(result));
+  }`;
+}
+
+class SafeFailure extends Error {}
+export function egoResult(code,text) {
+  if(code!==0) throw new SafeFailure(code===null?'ego interrupted/timeout':'ego exit '+code);
+  const lines=text.split('\n').filter(s=>s.startsWith('HQ_RESULT:'));
+  let result;
+  try { if(lines.length===1) result=JSON.parse(lines[0].slice(10)); } catch {}
+  if(!result || typeof result!=='object') throw new SafeFailure('ego invalid result');
+  if(result.failure) {
+    const {step,kind,dialogs,canvases}=result.failure;
+    const where=['init','space','ownership','route','emulation','ui'].includes(step)?step:'unknown';
+    const reason=['AssertionError','TimeoutError','TypeError'].includes(kind)?kind:'Error';
+    const counts=Number.isInteger(dialogs)&&Number.isInteger(canvases)?` dialogs=${dialogs} canvases=${canvases}`:'';
+    throw new SafeFailure(`ego ${where} ${reason}${counts}`);
+  }
+  return result;
+}
+
+let stage='preflight';
 async function main() {
   assert.equal(process.argv.length,2,'no attach options');
+  const ego = execFileSync('/usr/bin/which',['ego-browser'],{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();
+  const egoEnv=Object.fromEntries(['HOME','PATH','TMPDIR','USER','LOGNAME','LANG','XDG_RUNTIME_DIR']
+    .filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
+  let round;
+  async function invoke(args) {
+    round = spawn(ego,['nodejs'],{env:egoEnv,timeout:args.phase==='preflight'?15000:180000,stdio:['pipe','pipe','ignore']});
+    let text = '';
+    round.stdout.setEncoding('utf8').on('data',s => text+=s);
+    const done = once(round,'close');
+    round.stdin.on('error',()=>{}).end(egoScript(args)+'\n');
+    const [code] = await done;
+    return egoResult(code,text);
+  }
+  assert.deepEqual(await invoke({phase:'preflight'}),{ready:true});
+  console.log('ego preflight OK');
+  stage='setup';
   const binary = fileURLToPath(new URL('../../../target/debug/tango-swarm-runtime',import.meta.url));
   const home = realpathSync(mkdtempSync('/tmp/hq-ego-'));
   const root = home+'/runtime', project = home+'/project', output = home+'/evidence';
@@ -146,12 +195,12 @@ async function main() {
   const env = {HOME:home, CFFIXED_USER_HOME:home, TMPDIR:home+'/', TANGO_HOME:home+'/tango', TANGO_SWARM_HOME:root,
     PATH:'/usr/bin:/bin:/usr/sbin:/sbin', GIT_CONFIG_NOSYSTEM:'1', LANG:'en_US.UTF-8'};
   for (const path of [project,output,env.TANGO_HOME]) mkdirSync(path);
-  const ego = execFileSync('/usr/bin/which',['ego-browser'],{encoding:'utf8'}).trim();
   const before = archive(env), reservation = createServer();
-  let child, round;
+  let child;
   const abort = () => { round?.kill(); child?.kill(); };
   process.once('SIGINT',abort); process.once('SIGTERM',abort);
-  console.log('evidence:',output,'ego:',name);
+  console.log('evidence:',output,'TaskSpace:',name);
+  stage='runtime';
   try {
     const baseline = 'http://127.0.0.1:'+await listen(before);
     const port = await listen(reservation), host = 'http://127.0.0.1:'+port;
@@ -160,7 +209,7 @@ async function main() {
     child = spawn(binary,['serve','--root',root],{cwd:project,env,stdio:'ignore'});
     await once(child,'spawn');
     const meta = () => JSON.parse(readFileSync(root+'/runtime.json','utf8'));
-    const listener = () => execFileSync('lsof',['-nP','-a','-p',String(child.pid),`-iTCP@127.0.0.1:${port}`,'-sTCP:LISTEN','-t'],{env,encoding:'utf8'});
+    const listener = () => execFileSync('lsof',['-nP','-a','-p',String(child.pid),`-iTCP@127.0.0.1:${port}`,'-sTCP:LISTEN','-t'],{env,encoding:'utf8',stdio:['ignore','pipe','ignore']});
     const deadline = Date.now()+15000;
     while (true) {
       assert.ok(child.exitCode === null && !child.signalCode && Date.now()<deadline,'own Runtime failed to listen');
@@ -195,20 +244,10 @@ async function main() {
     const report = {port,pid:child.pid,runtimeId:identity.runtimeId,baseline:'94321f10',phases:{}};
     const save = () => writeFileSync(output+'/report.json',JSON.stringify(report,null,2));
     async function run(phase,extra={}) {
+      stage=phase;
       await status();
-      const args = {name,phase,host,baseline,output,project,root,...extra};
-      const script = `const result=await (${exercise})(${JSON.stringify(args)}); console.log('HQ_RESULT:'+JSON.stringify(result));`;
-      const egoEnv = {...env,PATH:env.PATH+':'+process.execPath.slice(0,process.execPath.lastIndexOf('/'))};
-      round = spawn(ego,['--ego-server-name='+name,'nodejs'],{env:egoEnv,cwd:home,timeout:180000,stdio:['pipe','pipe','inherit']});
-      let text = '';
-      round.stdout.setEncoding('utf8').on('data',s => text+=s);
-      const done = once(round,'close');
-      round.stdin.on('error',()=>{}).end(script+'\n');
-      const [code] = await done;
-      assert.equal(code,0,phase);
-      const line = text.split('\n').find(s=>s.startsWith('HQ_RESULT:'));
-      assert.ok(line,phase+' missing result');
-      const result = JSON.parse(line.slice(10));
+      const result=await invoke({name,phase,host,baseline,output,project,root,...extra});
+      stage=phase+' verification';
       if (result.times) { result.frames = frameStats(result.times); delete result.times; }
       report.phases[phase] = result;
       save(); console.log(phase,result);
@@ -273,4 +312,7 @@ async function main() {
     rmSync(env.TANGO_HOME,{recursive:true,force:true});
   }
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) await main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main().catch(error=>{
+  console.error(`[${stage}]`,error instanceof SafeFailure ? error.message : '验证失败（已隐藏原始错误）');
+  process.exitCode=1;
+});
