@@ -19,7 +19,7 @@ export function checkTab(rows,id,host,url) {
 
 // Only the blank control creates a space. Subsequent rounds require its exact target.
 async function profile({name,host,root,swarmId,ids,phase,targetId},checkTab,probe,d) {
-  const fs=await import('node:fs/promises');
+  const io=await import('node:fs/promises');
   const blank=phase==='blank', mobile=phase==='mobile', burst=phase==='burst';
   d.step=blank?'创建空间':'恢复空间';
   const task=blank?await createTaskSpace(name):await useTaskSpace(name);
@@ -64,7 +64,7 @@ async function profile({name,host,root,swarmId,ids,phase,targetId},checkTab,prob
     if(burst) {
       await guard(desk);
       d.step='隔离认证';
-      await page.evaluate(t=>sessionStorage.setItem('tango.swarm.token',t),(await fs.readFile(root+'/auth.token','utf8')).trim());
+      await page.evaluate(t=>sessionStorage.setItem('tango.swarm.token',t),(await io.readFile(root+'/auth.token','utf8')).trim());
     }
     const path=burst?'/hq/swarm/'+swarmId:demo;
     d.step='页面导航';await page.goto(host+path); await guard(path);
@@ -125,7 +125,7 @@ async function profile({name,host,root,swarmId,ids,phase,targetId},checkTab,prob
     if(burst){d.step='返回演示页';await page.goto(host+demo);await guard(demo);}
   }
   d.step='采样落盘';
-  await fs.writeFile(root+'/'+phase+'.json',JSON.stringify(trace),{flag:'wx',mode:0o600});
+  await io.writeFile(root+'/'+phase+'.json',JSON.stringify(trace),{flag:'wx',mode:0o600});
   return {targetId:id,phase};
 }
 
@@ -142,7 +142,10 @@ export function profileResult(code,out,err) {
 function script(args) {
   return `{
     const d={step:'初始化'};let result;
-    try {result=await (${profile})(${JSON.stringify(args)},${checkTab},${probe},d);}
+    const run=${profile};
+    const checkTab=${checkTab};
+    const probe=${probe};
+    try {result=await run(${JSON.stringify(args)},checkTab,probe,d);}
     catch {result={failed:${JSON.stringify(steps)}.includes(d.step)?d.step:'初始化'};}
     console.log('HQ_RESULT:'+JSON.stringify(result));
   }`;

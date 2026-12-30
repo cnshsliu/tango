@@ -32,6 +32,11 @@ async function simulate(log,{fail,rows=[own],late=rows,url,at=5}={}) {
     finish(options){assert.deepEqual(options,{keep:[]});step('finish');}};
   async function invoke(source){
     round++;read=false;const lines=[];
+    // Native AsyncFunction accepts await (…), but ego 0.6.5.39 does not.
+    assert.ok(!/\bawait\s*\(/.test(source),'avoid parenthesized await in ego');
+    assert.ok(!/\b(?:const|let|var)\s+fs\b/.test(source),'avoid ego fs binding');
+    for(const binding of ['const run=async function profile','const checkTab=function checkTab','const probe=function probe'])
+      assert.ok(source.indexOf(binding)>=0 && source.indexOf(binding)<source.indexOf('result=await run('),binding);
     const space=name=>{assert.equal(name,args.name);step(round===1?'create':'resume');return task;};
     const AsyncFunction=(async()=>{}).constructor;
     await new AsyncFunction('createTaskSpace','useTaskSpace','console',source)(round===1?space:null,round===1?null:space,{log:s=>lines.push(s)});
