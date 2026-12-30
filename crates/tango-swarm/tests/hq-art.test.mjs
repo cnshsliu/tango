@@ -5,7 +5,33 @@ import { buildRoom, deskSignal, renderScale, officeLayout, canStand, memberTarge
 import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 
-import { gestureKey, visitorArms, aimedMember } from '../src/hq-scene.js';
+import { gestureKey, visitorArms, aimedMember, gestureSounds } from '../src/hq-scene.js';
+
+test('audio is gesture unlocked, muted on dispose, and releases each voice', t => {
+  const previous = globalThis.AudioContext;
+  t.after(() => { globalThis.AudioContext = previous; });
+  let close = 0, release = 0, cleanup;
+  const starts = [];
+  const param = { setValueAtTime(){}, exponentialRampToValueAtTime(){}, linearRampToValueAtTime(){} };
+  globalThis.AudioContext = class {
+    currentTime = 0;
+    state = 'running';
+    createGain() { return { gain:param, connect(){}, disconnect(){ release++; } }; }
+    createOscillator() { return { frequency:param, connect:g => g, disconnect(){ release++; },
+      start(t){ starts.push(t); }, stop(){ this.onended(); } }; }
+    async close(){ close++; }
+  };
+  const fx = gestureSounds({ onDisposeObservable:{ addOnce(fn){ cleanup = fn; } } });
+  fx.play('warning');
+  fx.unlock(); fx.play('warning');
+  assert.deepEqual(starts,[0,.083,.166,.18]);
+  fx.dispose(); fx.play('reward');
+  assert.equal(starts.length,4);
+  fx.unlock(); fx.play('reward'); cleanup();
+  assert.equal(starts.length,6);
+  assert.equal(release,12);
+  assert.equal(close,2);
+});
 
 test('only deliberate canvas shortcuts start gestures', () => {
   const canvas = {}, e = { target: canvas, code: 'KeyR' };
@@ -61,7 +87,11 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
   camera.position.z = -5;
   assert.equal(aimedMember(scene, camera, 's'), null);
   arms.start('reward', lock);
-  const step = (n, target = lock) => Array.from({length:n}, () => arms.tick(.05, 1.6, false, false, () => target)).filter(Boolean);
+  let now = 2;
+  const step = (n, target = lock, reduced = false) => Array.from({length:n}, () => {
+    tick(now += .05);
+    return arms.tick(.05, 1.6, false, reduced, () => target);
+  }).filter(Boolean);
   step(6);
   assert.ok(reward.isEnabled() && !warning.isEnabled());
   arms.start('warning', lock);
@@ -77,6 +107,37 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
   }
   arms.start('warning', lock); step(6); arms.reset();
   assert.deepEqual(step(35), []);
+  arms.start('warning', lock); step(5); step(1, null);
+  assert.deepEqual(step(30), [], 'reacquiring after a miss cannot trigger contact');
+  arms.start('warning', lock);
+  const head = scene.getTransformNodeByName('inflatable');
+  const body = scene.getTransformNodeByName('hq_body_0');
+  assert.deepEqual(step(15), [{...lock, kind:'warning'}]);
+  assert.ok(head.scaling.y < .8 && body.rotation.z !== 0);
+  arms.start('warning', lock);
+  step(2);
+  assert.ok(head.scaling.y > 1 && warning.isEnabled());
+  assert.deepEqual(step(11), [{...lock, kind:'warning'}]);
+  step(25);
+  assert.ok(!warning.isEnabled() && body.rotation.z === 0);
+  arms.start('reward', lock);
+  assert.deepEqual(step(15), [{...lock, kind:'reward'}]);
+  assert.ok(reward.isDescendantOf(person));
+  const cap = scene.getTransformNodeByName('bottle-cap');
+  assert.ok(cap.isEnabled());
+  step(14);
+  assert.ok(!cap.isEnabled());
+  const face = scene.getTransformNodeByName('hq_head_0');
+  const mouth = B.Vector3.TransformCoordinates(new B.Vector3(0,.032,.106),face.computeWorldMatrix(true));
+  const neck = B.Vector3.TransformCoordinates(new B.Vector3(0,.19,0),reward.computeWorldMatrix(true));
+  assert.ok(B.Vector3.Distance(mouth,neck)<.06, `sip: ${mouth} vs ${neck}`);
+  step(30);
+  assert.ok(!reward.isEnabled() && reward.isDescendantOf(camera));
+  arms.start('warning', lock);
+  assert.deepEqual(step(15,lock,true), [{...lock, kind:'warning'}]);
+  assert.equal(head.scaling.y,1);
+  assert.equal(body.rotation.z,0);
+  arms.reset();
   arms.visible(false);
   assert.equal(left.isEnabled(), false);
   signal = 'away'; tick(3);

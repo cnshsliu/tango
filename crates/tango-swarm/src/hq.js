@@ -973,7 +973,7 @@ $('manage').onclick = manage;
 document
   .querySelectorAll('[data-dismiss]')
   .forEach((b) => (b.onclick = () => b.closest('dialog').close()));
-let feedbackTimer, sending = false;
+let feedbackTimer, sending = false, muted = false;
 function feedback(text) {
   clearTimeout(feedbackTimer);
   $('gesture').textContent = text;
@@ -1046,11 +1046,18 @@ window.onkeydown = (e) => {
     } else showDirectory(true);
     return;
   }
+  if (e.code === 'KeyB' && !e.shiftKey && e.target === canvas && room) {
+    muted = !muted;
+    if (muted) room.arms.sounds.dispose();
+    else room.arms.sounds.unlock();
+    return feedback(muted ? '动作音效已静音 · B 恢复' : '动作音效已开启 · B 静音');
+  }
   const kind = gestureKey(e, canvas, document.activeElement);
   if (kind && room && !overhead && !turn && !sending) {
     const lock = gestureTarget();
     if (!lock) return feedback('请对准 2.5 米内无遮挡的在线成员');
-    room.arms.start(kind, lock);
+    if (!room.arms.start(kind, lock)) return;
+    if (!muted) room.arms.sounds.unlock();
     const name = roster.find(m => m.memberId === lock.memberId).name;
     feedback(`${kind === 'reward' ? '奖励' : '警告'} ${name} · 保持瞄准 · Esc 取消`);
     return;
