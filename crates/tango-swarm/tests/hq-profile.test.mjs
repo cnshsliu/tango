@@ -1,45 +1,73 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { summarize, probe } from './hq-profile.mjs';
-import { checkTab, runProfile } from './hq-profile-ego.mjs';
+import { checkTab, runProfile, profileResult } from './hq-profile-ego.mjs';
+import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 
 const args={name:'hq-profile-random',host:'http://127.0.0.1:23456'};
 const own={label:'p1',openedBy:'agent',targetId:'owned'};
-function simulate(log,{fail,rows=[own],url=args.host+'/hq/demo',targetId='owned',late=rows}={}) {
-  function step(key){log.push(key);if(key===fail) throw Error('private details');}
-  const task={tabs:()=>log.includes('url')?late:rows,
-    page(label){assert.equal(label,'p1');return {url(){step('url');return url;}};},
+async function simulate(log,{fail,rows=[own],late=rows,url,at=5}={}) {
+  const root=mkdtempSync('/tmp/profile-test-'), ids=Array.from({length:32},(_,i)=>'id'+i);
+  writeFileSync(root+'/auth.token','fixture');
+  let round=0,location='about:blank',read=false;
+  const step=k=>{log.push(k);if(k===fail)throw Error('private details');};
+  const page={url(){read=true;return round===at&&url||location;},goto(u){location=u;},
+    waitForFunction(){},selectOption(){},evaluate(fn){if(String(fn).includes('data-seat'))location+='/agent/2';},
+    async cdp(method,{expression}){
+      if(method!=='Runtime.evaluate')return;
+      step('probe'+round);
+      let tick;
+      const performance={now:()=>1.123456789};
+      const window={performance,requestAnimationFrame(fn){tick=fn;},cancelAnimationFrame(){}};
+      const scene={getEngine:()=>({getHardwareScalingLevel:()=>1}),whenReadyAsync(){},render(){},activeCamera:{}};
+      const document={querySelectorAll:()=>[{textContent:ids.join(' ')}]};
+      const timer=(fn,ms)=>{assert.ok(ms>=6500);for(let i=0;i<800;i++){tick(i);scene.render();}fn();};
+      const fetch=async(_,opts)=>({json:()=>({ok:true,result:{messageId:JSON.parse(opts.body).params.recipientMemberId}})});
+      const run=Function('window','document','performance','sessionStorage','fetch','setTimeout','moduleFixture',
+        'return '+expression.replace("import('/hq-engine.js')",'moduleFixture'));
+      const value=await run(window,document,performance,{getItem:()=> 'fixture'},fetch,timer,{Engine:{LastCreatedScene:scene}});
+      return {result:{value}};
+    }};
+  const task={tabs:()=>round===at?(read?late:rows):[own],page:()=>page,
     finish(options){assert.deepEqual(options,{keep:[]});step('finish');}};
   async function invoke(source){
-    if(!log.length){
-      step('collect');assert.doesNotMatch(source,/\.finish\(/);assert.match(source,/targetId/);
-      return {targetId,traces:{burst:{}}};
-    }
-    step('resume');let result;
+    round++;read=false;const lines=[];
+    const space=name=>{assert.equal(name,args.name);step(round===1?'create':'resume');return task;};
     const AsyncFunction=(async()=>{}).constructor;
-    await new AsyncFunction('useTaskSpace','console',source)(name=>{
-      assert.equal(name,args.name);return task;
-    },{log(line){result=JSON.parse(line.slice('HQ_RESULT:'.length));}});
-    return result;
+    await new AsyncFunction('createTaskSpace','useTaskSpace','console',source)(round===1?space:null,round===1?null:space,{log:s=>lines.push(s)});
+    assert.ok(lines.join('').length<512);
+    return profileResult(0,'',lines.join('\n'));
   }
-  return runProfile(args,invoke,async traces=>{assert.ok(traces.burst);step('verify');},async()=>step('save'));
+  try {await runProfile({...args,root,ids,swarmId:'test'},invoke,traces=>{
+    assert.deepEqual(traces.burst.messages,ids);assert.equal(traces.mobile.draws.length,800);step('verify');
+  },()=>step('save'));} finally {rmSync(root,{recursive:true});}
 }
 
-test('profile finishes in a separate round only after verification and persistence',async()=>{
+test('serialized rounds execute page probes without sending raw samples over ego',async()=>{
   const log=[];await simulate(log);
-  assert.deepEqual(log,['collect','verify','save','resume','url','finish']);
-  for(const fail of log){
-    const events=[];await assert.rejects(simulate(events,{fail}),/private details/);
+  assert.deepEqual(log,['create','probe1','resume','probe2','resume','probe3','resume','probe4','verify','save','resume','finish']);
+  for(const fail of ['create','probe1','probe2','probe3','probe4','verify','save','finish']){
+    const expected=fail.startsWith('probe')?'探针调用':({create:'创建空间',finish:'结束空间'})[fail]??'private details';
+    const events=[];await assert.rejects(simulate(events,{fail}),{message:expected});
     assert.deepEqual(events,log.slice(0,log.indexOf(fail)+1));
   }
 });
 
 test('profile never closes an ambiguous, changed or off-route page',async()=>{
-  for(const opts of [{targetId:' '},{targetId:null},{rows:[]},{rows:[own,own]},
-    ...[{label:'p2'},{openedBy:undefined},{openedBy:'user'},{targetId:'other'}].map(t=>({rows:[{...own,...t}]})),
-    {late:[own,own]},...['http://127.0.0.1:23457/hq/demo',args.host+'/hq/swarm/x',args.host+'/hq/demo?x',args.host+'/hq/demo#x'].map(url=>({url}))]){
+  for(const opts of [{rows:[]},{rows:[own,own]},
+    ...[{label:'p2'},{openedBy:undefined},{openedBy:'user'},{targetId:'other'},{targetId:' '}].map(t=>({rows:[{...own,...t}]})),
+    ...[1,2,3,4,5].map(at=>({at,late:[own,own]})),
+    ...['http://127.0.0.1:23457/hq/demo',args.host+'/hq/swarm/x',args.host+'/hq/demo?x',args.host+'/hq/demo#x'].map(url=>({url}))]){
     const log=[];await assert.rejects(simulate(log,opts));assert.ok(!log.includes('finish'));
   }
+});
+
+test('only constant failure stages cross the dual-stream boundary',()=>{
+  const marker='HQ_RESULT:{"ready":true}';
+  assert.deepEqual(profileResult(0,marker,''),{ready:true});
+  for(const [code,out,err,stage] of [[null,'private','','中断'],[5,'','private','退出'],[0,marker,marker,'解析'],
+    [0,'HQ_RESULT:{"failed":"private"}','','解析'],[0,'','HQ_RESULT:{"failed":"场景就绪"}','场景就绪']])
+    assert.throws(()=>profileResult(code,out,err),e=>e.message.includes(stage)&&!e.message.includes('private'));
 });
 
 test('profile uses only its new singleton agent tab and isolated HQ routes',()=>{
