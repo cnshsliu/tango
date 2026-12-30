@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TRANSCRIPT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl App {
     /// the chat exactly as drawn — scroll math and mouse hit testing use the same lines
     /// A `⚙ …` row is a tool call. Its result rewrites that row; a failure or an interrupt
@@ -705,6 +710,8 @@ impl App {
     /// into its summary row (fold_plan); without it every source line is its own row —
     /// the transcript's view, where nothing is hidden.
     pub(super) fn chat_lines_mode(&self, fold: bool) -> Vec<ChatLine> {
+        #[cfg(test)]
+        TRANSCRIPT_BUILDS.with(|n| n.set(n.get() + 1));
         let wordmark = self.kept_wordmark();
         // the expand hint is spelled out on the first collapsed long thinking block only
         let first_folded = self.lines.iter().position(|l| {
@@ -864,37 +871,30 @@ impl App {
     pub(super) fn prompt_above(
         &self,
         offset: usize,
-        tones: &[Tone],
+        lines: &[ChatLine],
         chat_h: usize,
     ) -> Option<(String, usize)> {
-        let mut found: Option<(usize, usize)> = None; // (line, first row)
+        let mut found: Option<(String, usize)> = None; // (text, first row)
         let mut prev_line = usize::MAX;
         for (g, row) in self.chat_rows.iter().enumerate().take(offset) {
             if row.line != prev_line {
                 prev_line = row.line;
-                if tones.get(row.line) == Some(&Tone::User) {
-                    let Some(text) = self
-                        .chat_lines()
-                        .get(row.line)
-                        .and_then(|l| Self::prompt_header_text(&l.text))
-                    else {
-                        continue; // a collapsed paste: nothing to name
-                    };
-                    if Self::is_filler_prompt(&text) && found.is_some() {
+                if let Some(line) = lines.get(row.line).filter(|l| l.tone == Tone::User)
+                    && let Some(text) = Self::prompt_header_text(&line.text)
+                {
+                    let filler = Self::is_filler_prompt(&text);
+                    if filler && found.is_some() {
                         continue; // keep walking: an older substantive prompt wins
                     }
-                    found = Some((row.line, g));
-                    if Self::is_filler_prompt(&text) {
-                        // the newest prompt is filler and it's all there is: stop here,
-                        // the view is at the bottom and this prompt is what the user
-                        // just typed — an older one further up is not what they want
+                    found = Some((text, g));
+                    if filler && self.scroll_back > 0 {
+                        // Preserve the scrolled view's first-filler fallback.
                         break;
                     }
                 }
             }
         }
-        let (line, first) = found?;
-        let text = Self::prompt_header_text(&self.chat_lines().get(line)?.text)?;
+        let (text, first) = found?;
         let total = self.chat_rows.len();
         // the header covers the top row, so land the prompt's first row on row 1
         let back = total
@@ -915,7 +915,7 @@ impl App {
         let total = self.chat_rows.len();
         let offset = total.saturating_sub(chat_h + self.scroll_back);
         if !next {
-            if let Some((_, back)) = self.prompt_above(offset, &self.tone_rows(), chat_h) {
+            if let Some((_, back)) = self.prompt_above(offset, &self.chat_lines(), chat_h) {
                 self.scroll_back = back;
             }
             return;
@@ -946,42 +946,4 @@ impl App {
         self.chat_lines().iter().map(|l| l.tone).collect()
     }
 
-    /// While following the bottom (scroll_back = 0): the newest prompt the view has
-    /// scrolled past — its first row is above the visible window — and the scroll_back
-    /// that puts it just under the header row. `None` while the prompt is still on
-    /// screen: the header would be noise over a prompt the user can already read.
-    pub(super) fn newest_prompt_out_of_sight(&self, chat_h: usize) -> Option<(usize, usize)> {
-        if chat_h == 0 || self.scroll_back > 0 {
-            return None;
-        }
-        let total = self.chat_rows.len();
-        let offset = total.saturating_sub(chat_h);
-        let tones = self.tone_rows();
-        // the newest prompt whose first row sits at or above the view's top; a bare
-        // "继续" doesn't hide the substantive prompt below it — the header names the
-        // last one with real content, the same rule prompt_above follows
-        let mut found: Option<(usize, usize)> = None;
-        let mut prev_line = usize::MAX;
-        for (g, row) in self.chat_rows.iter().enumerate().take(offset) {
-            if row.line != prev_line {
-                prev_line = row.line;
-                if tones.get(row.line) == Some(&Tone::User) {
-                    let Some(text) = self
-                        .chat_lines()
-                        .get(row.line)
-                        .and_then(|l| Self::prompt_header_text(&l.text))
-                    else {
-                        continue; // a collapsed paste: nothing to name
-                    };
-                    if Self::is_filler_prompt(&text) && found.is_some() {
-                        continue;
-                    }
-                    found = Some((row.line, g));
-                }
-            }
-        }
-        let (line, first) = found?;
-        let back = total.saturating_sub(chat_h + first.saturating_sub(1)).max(1);
-        Some((line, back))
-    }
 }

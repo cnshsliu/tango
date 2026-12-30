@@ -346,7 +346,7 @@ pub(super) fn wrap_chat_rows_mixed(
         };
         let is_think = think.get(line).copied().unwrap_or(false);
         let is_wordmark = wordmark.get(line).copied().unwrap_or(false);
-        let mut part = wrap_chat_rows_flagged(&[text.clone()], lw, &[is_think]);
+        let mut part = wrap_chat_rows_flagged(std::slice::from_ref(text), lw, &[is_think]);
         for r in &mut part {
             // wrap_chat_rows indexes within the single-line slice — restore the
             // real source-line index so grouping/mapping stay correct
@@ -649,6 +649,11 @@ pub(super) fn wrap_chat_rows_flagged(texts: &[String], width: usize, think: &[bo
     rows
 }
 
+// Match display_width's string semantics without allocating a String per character.
+fn char_width(ch: char) -> usize {
+    display_width(ch.encode_utf8(&mut [0; 4]))
+}
+
 /// Wrap chars[start..end] (no newlines inside) into rows of at most `w` columns.
 pub(super) fn wrap_segment(
     rows: &mut Vec<ChatRow>,
@@ -686,8 +691,8 @@ pub(super) fn wrap_segment(
             let mut width_so_far = 0usize;
             let mut last_space: Option<usize> = None;
             while end < chars.len() {
-                let cw = display_width(&chars[end].to_string());
-                if width_so_far + cw > w {
+                let cw = char_width(chars[end]);
+                if end > idx && width_so_far + cw > w {
                     break;
                 }
                 width_so_far += cw;
@@ -704,10 +709,8 @@ pub(super) fn wrap_segment(
                 let (cols, wide) = word[..until]
                     .iter()
                     .fold((0usize, false), |(cols, wide), c| {
-                        (
-                            cols + display_width(&c.to_string()),
-                            wide || display_width(&c.to_string()) == 2,
-                        )
+                        let width = char_width(*c);
+                        (cols + width, wide || width == 2)
                     });
                 (cols, wide)
             });
@@ -755,7 +758,7 @@ pub(super) fn wrap_segment(
 /// slice through a Latin word or an id sitting inside the Chinese (`config.json`) — then
 /// just before it. A wide character at the edge is already a clean break.
 pub(super) fn cjk_cut(chars: &[char], idx: usize, end: usize) -> usize {
-    let wide = |c: char| display_width(&c.to_string()) == 2;
+    let wide = |c: char| char_width(c) == 2;
     let mut cut = end;
     while cut > idx + 1 && !wide(chars[cut - 1]) && chars[cut - 1] != ' ' {
         cut -= 1;

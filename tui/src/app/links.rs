@@ -107,6 +107,9 @@ pub(super) fn take_links(text: &str) -> (String, Vec<LinkRef>) {
 /// rewrite dropped (e.g. asciify); the ref index travels with the range so a
 /// missing label never misaligns the rest.
 pub(super) fn link_label_ranges(text: &str, links: &[LinkRef]) -> Vec<(usize, usize, usize)> {
+    if links.is_empty() {
+        return Vec::new();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut ranges = Vec::new();
     let mut from = 0usize;

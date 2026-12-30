@@ -332,9 +332,11 @@ impl App {
         let inner_w = chat_a.width as usize;
         let chat_lines = self.chat_lines();
         let mut texts: Vec<String> = chat_lines.iter().map(|l| l.text.clone()).collect();
+        let mut stream_ranges = None;
         if !self.stream.is_empty() {
-            // live assistant text (not committed yet) hangs off the last line, markdown stripped
-            let (stream_text, _) = take_links(&self.stream.replace("**", "").replace('`', ""));
+            // Parse the live line once; wrapping and link styling share the same text.
+            let (stream_text, refs) = take_links(&self.stream.replace("**", "").replace('`', ""));
+            stream_ranges = Some(link_label_ranges(&stream_text, &refs));
             texts.push(stream_text);
         }
         let tones: Vec<Tone> = chat_lines.iter().map(|l| l.tone).collect();
@@ -479,10 +481,12 @@ impl App {
                 .iter()
                 .map(|l| link_label_ranges(&l.text, &l.links))
                 .collect();
-            if !self.stream.is_empty() {
-                let (t, refs) = take_links(&self.stream.replace("**", "").replace('`', ""));
-                link_ranges.push(link_label_ranges(&t, &refs));
+            if let Some(ranges) = stream_ranges {
+                link_ranges.push(ranges);
             }
+            // A long streaming line may fill the entire viewport. Decode it at
+            // most once, and only if there are actually links to highlight.
+            let mut link_source = (usize::MAX, Vec::<char>::new());
             for g in offset..total.min(offset + chat_h as usize) {
                 let Some(row) = self.chat_rows.get(g) else {
                     continue;
@@ -598,6 +602,17 @@ impl App {
                 } else {
                     style
                 };
+                let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
+                let src = if ranges.is_empty() {
+                    &[][..]
+                } else {
+                    if link_source.0 != row.line {
+                        link_source.0 = row.line;
+                        link_source.1.clear();
+                        link_source.1.extend(texts[row.line].chars());
+                    }
+                    link_source.1.as_slice()
+                };
                 if sel.is_some() && s_to > s_from {
                     let mut spans = pad;
                     spans.push(Span::styled(
@@ -612,16 +627,11 @@ impl App {
                     shown.push(Line::from(spans));
                 } else if row.user && !self.user_bubble {
                     // Claude Code mode: same theme, left-aligned, full-width bg
-                    let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
-                    let src: Vec<char> = texts
-                        .get(row.line)
-                        .map(|t| t.chars().collect())
-                        .unwrap_or_default();
                     let fill = (inner_w as usize).saturating_sub(display_width(&row.text) + 2);
                     let mut spans = vec![Span::styled(" ".to_string(), base)];
                     spans.extend(link_row_spans(
                         &chars,
-                        &src,
+                        src,
                         row.cs,
                         ranges,
                         base,
@@ -639,17 +649,12 @@ impl App {
                     // on a terminal too narrow for the frame, clip rather than push the │ past it
                     let text = clip_to_width(&row.text, maxw);
                     let fill = maxw.saturating_sub(display_width(&text));
-                    let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
-                    let src: Vec<char> = texts
-                        .get(row.line)
-                        .map(|t| t.chars().collect())
-                        .unwrap_or_default();
                     let clipped: Vec<char> = text.chars().collect();
                     let mut spans = pad;
                     spans.push(Span::styled("│ ".to_string(), base));
                     spans.extend(link_row_spans(
                         &clipped,
-                        &src,
+                        src,
                         row.cs,
                         ranges,
                         base,
@@ -694,14 +699,9 @@ impl App {
                     // keeps the line's tone. Ranges are char indices into the source
                     // view line; map them into this wrap row, skipping the '\n' the
                     // wrapper drops.
-                    let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
-                    let src: Vec<char> = texts
-                        .get(row.line)
-                        .map(|t| t.chars().collect())
-                        .unwrap_or_default();
                     let spans = link_row_spans(
                         &chars,
-                        &src,
+                        src,
                         row.cs,
                         ranges,
                         style,
@@ -717,15 +717,7 @@ impl App {
         // scrolled back (as before) — and, following the bottom, when the turn's own
         // answer has grown past the prompt that started it: the prompt is out of
         // sight and the header is what brings it back (one click, no scroll hunt).
-        let header_shown = if self.scroll_back > 0 {
-            self.prompt_above(offset, &tones, chat_h)
-        } else {
-            self.newest_prompt_out_of_sight(chat_h).map(|(line, back)| {
-                let text = Self::prompt_header_text(&self.chat_lines()[line].text)
-                    .unwrap_or_default();
-                (text, back)
-            })
-        };
+        let header_shown = self.prompt_above(offset, &chat_lines, chat_h);
         if chat_a.height > 1
             && let Some((text, back)) = header_shown
         {

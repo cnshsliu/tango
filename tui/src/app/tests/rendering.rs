@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn typing_during_stream_builds_one_transcript_per_frame() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::new();
+    let mut serve = Serve::mock();
+    for i in 0..120 {
+        app.push_user(&format!("question {i}"));
+        app.push("这是旧回复，带有 english text and numbers.\n".repeat(6), Tone::Text);
+    }
+    app.busy = true;
+    app.stream = "streaming response 正在输出\n".repeat(100);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    let mut builds = Vec::new();
+    for back in [0, 60] {
+        app.scroll_back = back;
+        super::super::transcript::TRANSCRIPT_BUILDS.with(|n| n.set(0));
+        let start = std::time::Instant::now();
+        app.handle(Event::Key(KeyCode::Char('x').into()), &mut serve);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let count = super::super::transcript::TRANSCRIPT_BUILDS.with(|n| n.get());
+        eprintln!("scroll={back}: key + draw {:?}, {count} transcript builds", start.elapsed());
+        builds.push(count);
+        assert!(app.prompt_header.is_some());
+    }
+    assert_eq!(app.input, vec!['x', 'x']);
+    assert_eq!(builds, [1, 1]);
+}
+
+#[test]
+fn narrow_chat_advances_even_when_one_character_is_wider_than_the_row() {
+    let rows = wrap_chat_rows(&["中文".into()], 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].cs, rows[1].ce), (0, 2));
+}
+
+#[test]
 fn image_path_detection_rules() {
     let img = temp_image("detect");
     assert_eq!(image_path_from_paste(&img), Some(img.clone()));

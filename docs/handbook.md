@@ -56,7 +56,9 @@ the [README](../README.md) and the [reference](reference.md).
    prompt and is preferred again on the next prompt.
 2. Open a project directory and run `tango`. The fullscreen TUI starts a new session there.
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
-   with their durations. A markdown table in an answer is drawn as columns: each cell wraps
+   with their durations. While an answer streams, you can type a draft or drag to select text.
+   Queued output and mouse motion share redraws so they don't hold up the next keystroke or release.
+   A markdown table in an answer is drawn as columns: each cell wraps
    inside its own column, and the columns stay put when the terminal is narrower than the row.
    A markdown link `[text](target)` or image `![alt](target)` draws as a filled accent chip in
    an answer **and in your own prompt** (only the label; the chip catches the eye on every

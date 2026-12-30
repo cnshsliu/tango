@@ -295,6 +295,38 @@ fn restart(request: &RestartRequest, language: &str, model: &str) {
     }
 }
 
+/// Share one paint across queued stream deltas and pointer motion, preserving
+/// FIFO order. Never wait for a batch to fill. Press, release, keyboard and
+/// other state transitions end the batch before processing later events.
+fn drain_frame(
+    rx: &mpsc::Receiver<Event>,
+    mut handle: impl FnMut(Event) -> Result<bool, Box<dyn Error>>,
+) -> Result<bool, Box<dyn Error>> {
+    let mut ev = rx.recv()?;
+    let started = std::time::Instant::now();
+    let mut count = 0;
+    loop {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        count += 1;
+        let batchable = matches!(
+            &ev,
+            Event::Server(_, tango_client::frame::Frame::Stream(_))
+                | Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(_) | MouseEventKind::Moved,
+                    ..
+                })
+        );
+        if handle(ev)? {
+            return Ok(true);
+        }
+        if !batchable || count == 256 || started.elapsed() >= Duration::from_millis(4) {
+            return Ok(false);
+        }
+        let Ok(next) = rx.try_recv() else { return Ok(false) };
+        ev = next;
+    }
+}
+
 fn run(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     kitty: bool,
@@ -376,20 +408,18 @@ fn run(
     loop {
         draw_synced(terminal, &mut app)?;
         report(terminal, &mut reporter, app.program_status());
-        match rx.recv()? {
-            // stale frames from a killed serve child (session switch): drop by epoch
-            Event::Server(epoch, _) if epoch != serve.epoch => {}
-            Event::Gone(epoch) if epoch != serve.epoch => {}
-            // idle heartbeat only when nothing else is happening — no busy redraw loop
-            Event::Resized(w, h) => {
-                terminal.resize(Rect::new(0, 0, w, h))?;
-                let _ = app.handle(Event::Resized(w, h), &mut serve);
-            }
-            ev => {
-                if app.handle(ev, &mut serve) || app.quit {
-                    break;
+        if drain_frame(&rx, |ev| {
+            match ev {
+                // Drop late frames from a replaced serve child, even within a burst.
+                Event::Server(epoch, _) | Event::Gone(epoch) if epoch != serve.epoch => Ok(false),
+                Event::Resized(w, h) => {
+                    terminal.resize(Rect::new(0, 0, w, h))?;
+                    Ok(app.handle(Event::Resized(w, h), &mut serve))
                 }
+                ev => Ok(app.handle(ev, &mut serve) || app.quit),
             }
+        })? {
+            break;
         }
         animating.store(app.wants_animation(), Ordering::Relaxed);
         if let Some(enabled) = app.mouse_capture.take() {
@@ -559,6 +589,55 @@ mod tests {
         kitty_keys(&mut none, false, true).unwrap();
         kitty_keys(&mut none, false, false).unwrap();
         assert!(none.is_empty(), "terminals without the protocol get nothing");
+    }
+
+    #[test]
+    fn stream_burst_reaches_key_before_repainting_and_preserves_order() {
+        let (tx, rx) = mpsc::channel();
+        let delta = || Event::Server(1, serde_json::json!({
+            "type":"stream", "event":{"type":"text","delta":"x"}
+        }).into());
+        for _ in 0..200 { tx.send(delta()).unwrap(); }
+        tx.send(Event::Key(crossterm::event::KeyCode::Char('中').into())).unwrap();
+        tx.send(delta()).unwrap();
+        tx.send(Event::Server(1, tango_client::frame::Frame::Message)).unwrap();
+        let mut seen = 0;
+        let mut key_at = None;
+        drain_frame(&rx, |ev| {
+            match ev {
+                Event::Server(_, _) => seen += 1,
+                Event::Key(_) => key_at = Some(seen),
+                _ => unreachable!(),
+            }
+            Ok(false)
+        }).unwrap();
+        assert_eq!(key_at, Some(200));
+        assert!(matches!(rx.try_recv(), Ok(Event::Server(_, tango_client::frame::Frame::Stream(_)))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Server(_, tango_client::frame::Frame::Message))));
+    }
+
+    #[test]
+    fn drag_burst_does_not_queue_a_redraw_per_column() {
+        use crossterm::event::{MouseButton::Left, MouseEvent, MouseEventKind::*};
+        let (tx, rx) = mpsc::channel();
+        let mouse = |kind, column| Event::Mouse(MouseEvent {
+            kind, column, row: 5, modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        tx.send(mouse(Down(Left), 1)).unwrap();
+        for x in 2..100 { tx.send(mouse(Drag(Left), x)).unwrap(); }
+        tx.send(mouse(Up(Left), 99)).unwrap();
+        tx.send(Event::Tick).unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            drain_frame(&rx, |ev| {
+                if let Event::Mouse(m) = ev { seen.push((m.kind, m.column)); }
+                Ok(false)
+            }).unwrap();
+        }
+        assert_eq!(seen.first(), Some(&(Down(Left), 1)));
+        assert_eq!(seen.last(), Some(&(Up(Left), 99)));
+        assert_eq!(seen[seen.len()-2], (Drag(Left), 99));
+        assert!(matches!(rx.try_recv(), Ok(Event::Tick)));
     }
 
     #[test]
