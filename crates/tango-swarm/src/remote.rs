@@ -2311,7 +2311,7 @@ fn dependency_satisfied(tx: &Transaction<'_>, task_id: &str) -> Result<bool, Rpc
 
 fn open_writer_on_task(tx: &Transaction<'_>, task_id: &str) -> Result<bool, RpcError> {
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM task_writers WHERE task_id=?1 AND ended_at_ms IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM task_writers WHERE task_id=?1 AND ended_at_ms IS NULL) OR EXISTS(SELECT 1 FROM task_interrupts WHERE task_id=?1)",
         params![task_id],
         |r| r.get(0),
     )

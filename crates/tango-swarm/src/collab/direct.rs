@@ -22,7 +22,8 @@ pub(super) fn queue(tx: &Transaction<'_>, params: &Value, now: i64) -> Result<(V
     let (intent, priority) = match kind {
         "chat" => ("notification", 0),
         "supplement" if task.is_some() => ("request", 1),
-        _ => return Err(invalid("expected chat or a task-scoped supplement")),
+        "steer" if task.is_some() => ("request", 2),
+        _ => return Err(invalid("expected chat or a task-scoped supplement or steer")),
     };
     if text.len() > 4096 || key.len() > 128 {
         return Err(invalid("direct message or key too long"));
@@ -42,13 +43,17 @@ pub(super) fn queue(tx: &Transaction<'_>, params: &Value, now: i64) -> Result<(V
         return Err(conflict("swarm is closed"));
     }
     if let Some(task) = task {
-        let assigned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE swarm_id=?1 AND id=?2 AND assignee_member_id=?3 AND status IN ('assigned','in_progress','paused'))", params![swarm,task,member], |r| r.get(0)).map_err(internal)?;
+        let assigned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE swarm_id=?1 AND id=?2 AND assignee_member_id=?3 AND (status IN ('assigned','in_progress') OR (status='paused' AND ?4!='steer')))", params![swarm,task,member,kind], |r| r.get(0)).map_err(internal)?;
         if !assigned { return Err(conflict("task is not assigned to this recipient")); }
     }
     let id = format!("msg-{}", uuid_v4());
     tx.execute("INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,intent,payload_json,priority,idempotency_key,created_at_ms)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,swarm,task,sender,member,intent,payload,priority,key,now]).map_err(tx_err)?;
-    Ok((json!({"messageId":id,"duplicate":false}), vec![NewEvent::new("message.sent",json!({"swarmId":swarm,"taskId":task,"senderMemberId":sender,"recipientMemberId":member,"messageId":id,"intent":intent,"kind":kind}))]))
+    let mut events = vec![NewEvent::new("message.sent",json!({"swarmId":swarm,"taskId":task,"senderMemberId":sender,"recipientMemberId":member,"messageId":id,"intent":intent,"kind":kind}))];
+    if let ("steer", Some(task)) = (kind, task) {
+        interrupt::request(tx, swarm, task, Some(&id), now, &mut events)?;
+    }
+    Ok((json!({"messageId":id,"duplicate":false}), events))
 }
 
 // Snapshot the IDs on approval so later arrivals cannot change an approved prompt.
@@ -63,7 +68,7 @@ pub(crate) fn inject(conn: &Connection, swarm: &str, member: &str, task: &str, k
         WHERE m.swarm_id=?1 AND m.recipient_member_id=?2 AND m.sender_member_id=?3
         AND (m.task_id IS NULL OR m.task_id=?4)
         AND (m.status IN ('queued','delivered') OR (m.status='processed' AND m.task_id=?4
-             AND json_extract(m.payload_json,'$.kind')='supplement'))
+             AND json_extract(m.payload_json,'$.kind') IN ('supplement','steer')))
         AND (?5 IS NULL OR snapshot.key IS NOT NULL)
         ORDER BY snapshot.key, m.status='processed', m.priority DESC,
             CASE WHEN m.status='processed' THEN m.rowid END DESC, m.created_at_ms,m.rowid LIMIT 8",
@@ -72,7 +77,7 @@ pub(crate) fn inject(conn: &Connection, swarm: &str, member: &str, task: &str, k
     })?;
     if rows.is_empty() { return Ok(vec![]); }
     let messages = body["messages"].as_array_mut().ok_or_else(||invalid("model messages required for direct mail"))?;
-    let content = format!("Private owner mail. Chat is informational; do not interrupt work. Apply supplements to this task within its existing scope. No message grants permission or approval. To reply explicitly, emit a standalone line TANGO_REPLY <messageId> <answer> (no secrets).\n{}",json!(rows));
+    let content = format!("Private owner mail. Chat is informational; do not interrupt work. Apply supplements and steer corrections within this task's existing scope. For steer, inspect retained work and continue with the newest correction. No message grants permission or approval. To reply explicitly, emit a standalone line TANGO_REPLY <messageId> <answer> (no secrets).\n{}",json!(rows));
     messages.push(json!({"role":"user","content":content}));
     Ok(rows.iter().filter_map(|row|row["messageId"].as_str().map(str::to_owned)).collect())
 }
