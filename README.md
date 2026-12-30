@@ -38,7 +38,8 @@ verified online backups, shadow restore and fail-safe upgrades. See the
 [M0 runtime spec](docs/superpowers/specs/swarm/041-m0-runtime.md) and the "Swarm Runtime" section
 of `docs/reference.md`. The runtime schedules workers, manages Git integration and reviews,
 and exposes a local dashboard. Its **Tango HQ** view turns each Swarm into a walkable 3D office:
-teleport straight to a desk, read its member's activity, or visit the task board. Press `C` or
+teleport straight to a desk, visit the task board, or open the live activity screen to filter
+project history by member, task or denial. Press `C` or
 use the CEO room screen to preview and create projects, diagnose progress, manage budgets and
 approvals, pause, resume or cancel without leaving HQ. Babylon.js and
 the procedural scenery run locally; the regular dashboard remains available without WebGL.

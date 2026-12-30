@@ -197,7 +197,12 @@
         background: #14242c;
       }
       .hq-panel input::placeholder { color: #cedbdb; }
-      .hq-panel > button { float: right; }
+      .hq-panel > button, .hq-activity > button:first-child { float: right; }
+      dialog.hq-activity { width: min(94vw, 940px); padding: clamp(12px, 3vw, 22px); }
+      .hq-activity section { max-height: 47dvh; overflow: auto; }
+      .hq-activity small { color: #b6d6d8; }
+      .hq-activity :is(pre, p) { margin: 6px 0 16px; }
+      .hq-activity select { max-width: 100%; }
       .hq-panel [inert], button:disabled { opacity: .55; }
       dialog::backdrop {
         background: #07181f70;
