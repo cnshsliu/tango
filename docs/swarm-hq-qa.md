@@ -37,19 +37,23 @@ node --test crates/tango-swarm/tests/*.test.mjs
 
 本次通过：E 2、R 9 + 6、J 28。断线只覆盖前端拒绝派发、提交后丢响应不自动重放；演示只覆盖项目操作与 Owner 参数拒绝，不等于已证明全页面零请求。
 
-## 浏览器与传输层（待验证）
+## 浏览器与传输层：交协调员在沙箱外执行（未实测）
 
-当前沙箱拒绝监听 `127.0.0.1`（EPERM）；ego-browser 无法连接 bootstrap；Playwright 启动独立 Chrome 时 SingletonSocket bind 被拒。`hq-browser.mjs` 仅通过 `node --check`，**未生成截图**。在允许本地监听及独立 Chrome 配置的隔离测试机，沿用上方环境，预装 Playwright 和 Chrome，选空闲端口：
+基线 `a561ccff`。此前沙箱记录为回环监听 EPERM、ego bootstrap 不可达。本次仅验证 Node 逻辑，**没有启动监听、浏览器或 Worker，没有实测 FPS、截图或 UI 通过结论**。旧 `hq-browser.mjs` 拦截 RPC，`hq-art-shots.mjs` 也不是本流程；不要运行它们。只在无个人数据的独立测试机/账号执行，需 Node 22、Git（含 `94321f10`）、lsof、可用 WebGL、支持 `--ego-server-name` 的 ego-browser 及已缓存的构建依赖。不要导入浏览器配置、连接已有服务或向脚本传参。在仓库根执行：
 
 ```sh
-cargo test --offline --locked -p tango-swarm --test dashboard dashboard_requires_token
-cargo build --offline --locked -p tango-swarm --bin tango-swarm-runtime
-printf '%s\n' '{"swarm":{"dashboardPort":17868}}' > "$TANGO_HOME/config.json"
-target/debug/tango-swarm-runtime serve --root "$TANGO_SWARM_HOME" &
-qa_pid=$!
-# 仅在该临时实例成功启动并监听后执行；不使用任何已有服务。
-CHROME_CHANNEL=chrome node crates/tango-swarm/tests/hq-browser.mjs 17868 "$HOME/shots"
-kill "$qa_pid"
+node --test crates/tango-swarm/tests/hq-ego.test.mjs
+# 沿用上方临时构建环境；确保二进制来自本次工作树
+cargo build --offline --locked --target-dir target -p tango-swarm --bin tango-swarm-runtime
+node crates/tango-swarm/tests/hq-ego.mjs
 ```
 
-预期输出（非本次证据）：`$HOME/shots/management-desktop.png`（1440×900）、`management-mobile.png`、`pause-confirm-mobile.png`（390×844）。核对中文标题、金额、原因输入、按钮无横向裁切，演示按 C 不开面板且 RPC 次数为零。该脚本拦截 RPC，仅用于布局、导航与故障注入；还需在独立临时实例用真实认证会话从 `/hq` 按表复测，双窗口竞争同一审批，断线重连核对状态和审计，不能以布局截图替代。
+脚本在 `/tmp/hq-ego-*` 下独立创建 HOME、项目、配置和 Runtime，子进程只接收白名单环境。回环动态端口先由 OS 分配；释放后若被抢占则失败，不接管。先核对新子进程 PID、lsof 监听者、临时根内的 `runtime.json` 与 socket，再验证未授权 401、Bearer `runtime.status` 的 PID/runtimeId、空项目集。仅用本次生成的 `auth.token`，由 HQ 自己读取 sessionStorage 并发原认证请求，不访问 Dashboard 页面、不改白名单、不直接访问数据库。随机命名 ego 服务，只创建一个 TaskSpace、使用其 p1；成功后另起一轮 finish。若监听、身份、ego 或触控条件失败，停止并记录失败阶段，勿回退到默认服务或个人页面。正常退出或断言失败时终止自己的 serve 子进程并删除临时 Runtime、项目和配置；失败时保留该隔离空间供诊断，测试机销毁时一并丢弃临时 HOME。
+
+### 证据判读
+
+- 以终端打印的 `evidence` 目录为准。`report.json` 逐阶段写入，须退出码 0 且 `complete: true`；残缺报告只作排错。`created.png` 只证明运行态。每次状态检查另经本实例认证 IPC 只读 `worker.list`（不在 HTTP 白名单），要求非空且所有 processId 为空，同时 `activeProcesses=0`。无执行器、模型、密钥配置；不把运行态、成员或消息回执当成 Worker 执行。
+- `/hq` 大厅 → 总裁室 → 新建调研项目，预览、明确 guarded/¥10、二次确认，390×844 触摸暂停、恢复、预算 ¥15；办公室会议桌向两位成员发送 Owner 会议并看回执，审批桌分别批准/拒绝无执行内容的 `qa` 申请，取消后活动大屏查看原始事件。独立认证 RPC 回读状态、审批 ID/理由/决定人和严格项目审计，检查单次写入。申请造数和独立压力项目走真实 HTTP，不替代被测 UI。检查 `pause-confirm-mobile.png`、`owner.png`、`audit.png` 的中文、金额与按钮可见性。
+- 真实 `/hq/demo` 七档 1/3/6/8/12/16/32，检查人物、工位、屏幕数量及位置，反复 1↔32 检查旧场景 disposed、单场景和网格/材质/纹理/缓存计数；不等于 GPU 显存已回收。用真实页面 Resource Timing 中已知非零的 `/api/rpc` 作阳性对照，演示页检查整页已完成请求为零，覆盖至少两轮 3 秒刷新。`mobile-32.png` 对应 390×844、CDP 真实 touch 序列、可信 touch 指针、按住前进后验证相机移动、触摸地图传送；非实体手机实测。
+- `demo-32.png`、`mobile-32.png` 对应 32 人演示渲染；另建 32 名未启动成员的压力项目，`burst.png` 对应活动大屏打开时并发 32 条真实 Owner 消息，记录至所有消息 ID 出现在原始事件的 `latencyMs` 并核对审计条数。三组均用 Babylon 渲染后回调采样 ≥6.5 秒，报告帧间隔数、耗时、平均 FPS、p95/最大帧间隔和起止缩放。请附测试机 GPU、系统和 ego 版本；不以逻辑测试或刷新率代替实测。
+- 仅对比图的 before 使用另一随机回环端口只读提供 `git show 94321f10` 的演示静态资源；after 使用当前 Runtime 的 `/hq/demo`。三人、1440×900、倍率 1、相同相机坐标，人工并排检查 `before/after-aisle.png`、`before/after-desk.png` 的光照、遮挡和可读性。双窗口审批竞争、断线重连、实体机与全部 TUI 细项尚不在这条自动链路内。
