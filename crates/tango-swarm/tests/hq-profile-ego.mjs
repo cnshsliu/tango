@@ -95,8 +95,30 @@ async function profile({name,host,root,swarmId,ids},checkTab,probe) {
     })()`);
   }
   await guard(); await page.goto(host+'/hq/demo'); await guard('/hq/demo');
+  return {targetId:id,traces};
+}
+
+async function finishProfile({name,host,targetId},checkTab) {
+  const task=await useTaskSpace(name);
+  checkTab(await task.tabs(),targetId);
+  if(await task.page('p1').url()!==host+'/hq/demo') throw Error('route');
+  checkTab(await task.tabs(),targetId);
   await task.finish({keep:[]});
-  return traces;
+  return {finished:true};
+}
+
+let stage='预检';
+export async function runProfile(args,invoke,verify,save) {
+  stage='采集';
+  const {targetId,traces}=await invoke(`{const data=await (${profile})(${JSON.stringify(args)},${checkTab},${probe});console.log('HQ_RESULT:'+JSON.stringify(data));}`,180000);
+  assert.ok(typeof targetId==='string' && targetId.trim());
+  stage='实例与审计核验';
+  await verify(traces);
+  stage='采样核验与保存';
+  await save(traces);
+  stage='归属复核与结束';
+  const scope={name:args.name,host:args.host,targetId};
+  assert.deepEqual(await invoke(`{const data=await (${finishProfile})(${JSON.stringify(scope)},${checkTab});console.log('HQ_RESULT:'+JSON.stringify(data));}`,15000),{finished:true});
 }
 
 async function main() {
@@ -114,6 +136,7 @@ async function main() {
     return egoResult((await done)[0],out,err);
   }
   assert.deepEqual(await invoke(egoScript({phase:'preflight'}),15000),{ready:true});
+  stage='隔离实例准备';
   const home=realpathSync(mkdtempSync('/tmp/hq-profile-')), root=home+'/runtime', project=home+'/project';
   const env={HOME:home,CFFIXED_USER_HOME:home,TMPDIR:home+'/',TANGO_HOME:home+'/tango',TANGO_SWARM_HOME:root,PATH:'/usr/bin:/bin:/usr/sbin:/sbin',GIT_CONFIG_NOSYSTEM:'1',LANG:'en_US.UTF-8'};
   const abort=()=>{round?.kill();child?.kill();};
@@ -155,20 +178,24 @@ async function main() {
     for(let i=0;i<32;i++) ids.push((await rpc('member.add',{swarmId,name:'QA'+i,role:'tester'})).memberId);
     await status();
     const args={name:'hq-profile-'+crypto.randomUUID(),host,root,swarmId,ids};
-    const traces=await invoke(`{const data=await (${profile})(${JSON.stringify(args)},${checkTab},${probe});console.log('HQ_RESULT:'+JSON.stringify(data));}`,180000);
-    await status();verifyBurst((await rpc('audit.query',{swarmId,strictScope:true,limit:500})).events,swarmId,ids,traces.burst.messages);
-    delete traces.burst.messages;
     const summary={};
-    for(const key of ['blank','desktop','mobile','burst']) {
-      const trace=traces[key];assert.ok(trace.raf.length>1&&(key==='blank'||trace.draws.length>1));
-      summary[key]=summarize(trace);
-      const {raf,render,gaps}=summary[key];console.log(key,{raf,render,gaps});
-    }
-    writeFileSync(home+'/profile.json',JSON.stringify({summary,traces},null,2));console.log(home+'/profile.json');
+    await runProfile(args,invoke,async traces=>{
+      await status();
+      verifyBurst((await rpc('audit.query',{swarmId,strictScope:true,limit:500})).events,swarmId,ids,traces.burst.messages);
+      delete traces.burst.messages;
+    },traces=>{
+      for(const key of ['blank','desktop','mobile','burst']) {
+        const trace=traces[key];assert.ok(trace.raf.length>1&&(key==='blank'||trace.draws.length>1));
+        summary[key]=summarize(trace);
+      }
+      writeFileSync(home+'/profile.json',JSON.stringify({summary,traces},null,2));
+    });
+    for(const [key,{raf,render,gaps}] of Object.entries(summary)) console.log(key,{raf,render,gaps});
+    console.log(home+'/profile.json');
   } finally {
     reservation.close();
     if(child?.pid&&child.exitCode===null&&!child.signalCode){const done=once(child,'exit');child.kill();await done;}
     for(const dir of [root,project,env.TANGO_HOME]) rmSync(dir,{recursive:true,force:true});
   }
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)) await main().catch(()=>{console.error('隔离帧诊断失败，未输出原始日志');process.exitCode=1;});
+if(process.argv[1]===fileURLToPath(import.meta.url)) await main().catch(()=>{console.error('隔离帧诊断失败：'+stage);process.exitCode=1;});

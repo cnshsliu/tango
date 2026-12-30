@@ -1,7 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { summarize, probe } from './hq-profile.mjs';
-import { checkTab } from './hq-profile-ego.mjs';
+import { checkTab, runProfile } from './hq-profile-ego.mjs';
+
+const args={name:'hq-profile-random',host:'http://127.0.0.1:23456'};
+const own={label:'p1',openedBy:'agent',targetId:'owned'};
+function simulate(log,{fail,rows=[own],url=args.host+'/hq/demo',targetId='owned',late=rows}={}) {
+  function step(key){log.push(key);if(key===fail) throw Error('private details');}
+  const task={tabs:()=>log.includes('url')?late:rows,
+    page(label){assert.equal(label,'p1');return {url(){step('url');return url;}};},
+    finish(options){assert.deepEqual(options,{keep:[]});step('finish');}};
+  async function invoke(source){
+    if(!log.length){
+      step('collect');assert.doesNotMatch(source,/\.finish\(/);assert.match(source,/targetId/);
+      return {targetId,traces:{burst:{}}};
+    }
+    step('resume');let result;
+    const AsyncFunction=(async()=>{}).constructor;
+    await new AsyncFunction('useTaskSpace','console',source)(name=>{
+      assert.equal(name,args.name);return task;
+    },{log(line){result=JSON.parse(line.slice('HQ_RESULT:'.length));}});
+    return result;
+  }
+  return runProfile(args,invoke,async traces=>{assert.ok(traces.burst);step('verify');},async()=>step('save'));
+}
+
+test('profile finishes in a separate round only after verification and persistence',async()=>{
+  const log=[];await simulate(log);
+  assert.deepEqual(log,['collect','verify','save','resume','url','finish']);
+  for(const fail of log){
+    const events=[];await assert.rejects(simulate(events,{fail}),/private details/);
+    assert.deepEqual(events,log.slice(0,log.indexOf(fail)+1));
+  }
+});
+
+test('profile never closes an ambiguous, changed or off-route page',async()=>{
+  for(const opts of [{targetId:' '},{targetId:null},{rows:[]},{rows:[own,own]},
+    ...[{label:'p2'},{openedBy:undefined},{openedBy:'user'},{targetId:'other'}].map(t=>({rows:[{...own,...t}]})),
+    {late:[own,own]},...['http://127.0.0.1:23457/hq/demo',args.host+'/hq/swarm/x',args.host+'/hq/demo?x',args.host+'/hq/demo#x'].map(url=>({url}))]){
+    const log=[];await assert.rejects(simulate(log,opts));assert.ok(!log.includes('finish'));
+  }
+});
 
 test('profile uses only its new singleton agent tab and isolated HQ routes',()=>{
   const tab={label:'p1',openedBy:'agent',targetId:'a'}, host='http://127.0.0.1:23456';
