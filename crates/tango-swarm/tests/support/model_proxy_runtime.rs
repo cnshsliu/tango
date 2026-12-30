@@ -171,6 +171,9 @@ fn model_request_authorizes_injects_secret_and_audits_metadata_only() {
     };
     let (_t, srv, fx) = setup(cfg, "model-proxy-ok");
     register_secret(&fx.client, &fx, port, &var);
+    let mail = fx.client.request("message.direct", json!({"swarmId":fx.swarm_id,
+        "recipientMemberId":fx.member_id,"taskId":fx.task_id,"kind":"supplement",
+        "text":"next-step-private","idempotencyKey":"next"})).unwrap();
     let prompt = "private-prompt-leaf-secret";
     let result = fx.client.request("model.request", model_params(&fx, json!({
         "model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":prompt}]
@@ -216,6 +219,15 @@ fn model_request_authorizes_injects_secret_and_audits_metadata_only() {
     }
     assert!(!events_text.contains("upstream-secret-xyz"));
     assert!(!events_text.contains(prompt));
+    assert!(raw.contains("next-step-private"));
+    assert!(raw.contains(mail["messageId"].as_str().unwrap()));
+    assert!(!events_text.contains("next-step-private"));
+    for kind in ["message.delivered", "message.read"] {
+        assert!(events_text.contains(kind));
+    }
+    let rows = fx.client.request("message.list",json!({"swarmId":fx.swarm_id})).unwrap();
+    assert_eq!(rows["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["messages"][0]["receipt"], "read");
     let _ = fx
         .client
         .request("runtime.shutdown", json!({"graceMs": 200}));
@@ -410,6 +422,10 @@ fn model_request_approval_denial_fails_closed_and_approval_resumes_once() {
     );
     listener.set_nonblocking(false).unwrap();
 
+    let chat = |text: &str| fx.client.request("message.direct", json!({
+        "swarmId":fx.swarm_id,"recipientMemberId":fx.member_id,"kind":"chat",
+        "text":text,"idempotencyKey":text})).unwrap();
+    let first = chat("chat-before");
     let mut approved_params = model_params(&fx, body);
     approved_params["idempotencyKey"] = json!("approved-key");
     let pending = fx
@@ -418,6 +434,8 @@ fn model_request_approval_denial_fails_closed_and_approval_resumes_once() {
         .unwrap_err();
     assert_eq!(pending.code, ErrorCode::Conflict, "{pending:?}");
     let approved_id = pending.details["approvalId"].as_str().unwrap().to_string();
+    chat("chat-after");
+    let reply_id = first["messageId"].as_str().unwrap().to_owned();
     fx.client
         .request(
             "approval.decide",
@@ -434,6 +452,7 @@ fn model_request_approval_denial_fails_closed_and_approval_resumes_once() {
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
             "data: [DONE]\n\n"
         );
+        let sse = sse.replace("approved-ok", &format!("TANGO_REPLY {reply_id} approved-ok"));
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
         stream.flush().unwrap();
         drop(stream);
@@ -464,6 +483,12 @@ fn model_request_approval_denial_fails_closed_and_approval_resumes_once() {
     );
     assert!(raw.contains("\"model\":\"provider-model\""), "{raw}");
     assert!(raw.contains("approved-prompt"), "{raw}");
+    assert!(raw.contains("chat-before") && !raw.contains("chat-after"));
+    let rows = fx.client.request("message.list",json!({"swarmId":fx.swarm_id})).unwrap();
+    let rows = rows["messages"].as_array().unwrap();
+    assert!(rows.iter().any(|m| m["messageId"]==first["messageId"] && m["receipt"]=="replied"));
+    assert!(rows.iter().any(|m| m["payload"]["text"]=="chat-after" && m["receipt"]=="queued"));
+    assert!(rows.iter().any(|m| m["correlationId"]==first["messageId"] && m["payload"]["text"]=="approved-ok"));
     let replay = fx
         .client
         .request("model.request", approved_params)

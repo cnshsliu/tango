@@ -13,6 +13,8 @@ use crate::protocol::{ErrorCode, RpcError};
 use crate::store::{Store, StoreError};
 use crate::util::uuid_v4;
 
+pub(crate) mod direct;
+
 const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
 const MAX_RECURSION_DEPTH: i64 = 3;
 
@@ -201,6 +203,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "member.heartbeat"
             | "deliverable.add"
             | "acceptance.evaluate"
+            | "message.direct"
             | "message.send"
             | "message.deliver"
             | "message.ack"
@@ -686,6 +689,7 @@ pub fn handle(
         "member.heartbeat" => heartbeat(tx, params, now_ms),
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms, false),
+        "message.direct" => direct::queue(tx, params, now_ms),
         "message.send" => send_message(tx, params, now_ms),
         "message.deliver" => deliver_message(tx, params, now_ms),
         "message.ack" => ack_message(tx, params, now_ms),
@@ -9118,7 +9122,8 @@ fn message_context(
 ) -> Result<(String, Option<String>, String, Option<i64>), RpcError> {
     let row: Option<(String, Option<String>, String, Option<i64>)> = tx
         .query_row(
-            "SELECT swarm_id,recipient_member_id,status,expires_at_ms FROM messages WHERE id=?1",
+            "SELECT swarm_id,recipient_member_id,status,expires_at_ms FROM messages WHERE id=?1 \
+             AND sender_member_id IS NOT ('owner:' || swarm_id)",
             params![message_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -13511,6 +13516,7 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     )?;
     Ok(json!({
         "swarm": swarm,
+        "owner": {"memberId":direct::owner(swarm_id),"role":"owner","kind":"human","name":"Owner"},
         "members": members,
         "tasks": tasks,
         "acceptanceStates": criteria,
@@ -13689,7 +13695,13 @@ fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let rows = list_rows(
         conn,
         "SELECT id,task_id,sender_member_id,recipient_member_id,group_name,intent,correlation_id,\
-         payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms FROM messages \
+         payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms, \
+         CASE WHEN sender_member_id='owner:' || swarm_id THEN CASE \
+           WHEN status='processed' AND EXISTS (SELECT 1 FROM messages reply \
+             WHERE reply.swarm_id=messages.swarm_id AND reply.recipient_member_id=messages.sender_member_id \
+             AND reply.sender_member_id=messages.recipient_member_id AND reply.intent='reply' \
+             AND reply.correlation_id=messages.id) THEN 'replied' \
+           WHEN status='processed' THEN 'read' ELSE status END END FROM messages \
          WHERE swarm_id=?1 \
            AND (?2 IS NULL OR recipient_member_id=?2) \
            AND (?3 IS NULL OR sender_member_id=?3) \
@@ -13722,6 +13734,7 @@ fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "status": r.get::<_, String>(10)?,
                 "createdAtMs": r.get::<_, i64>(11)?,
                 "expiresAtMs": r.get::<_, Option<i64>>(12)?,
+                "receipt": r.get::<_, Option<String>>(13)?,
             }))
         },
     )?;
