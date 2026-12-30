@@ -7,6 +7,105 @@ use tango_swarm::config::SwarmConfig;
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
 use tango_swarm::paths::SwarmRoot;
 
+#[test]
+fn owner_mail_is_scoped_durable_and_not_a_worker() {
+    let t = TestRoot::new("owner-mail");
+    let root = SwarmRoot::at(&t.path);
+    let start = || RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    let create = || c.request("swarm.create", json!({"goal":"mail"})).unwrap()["swarmId"].clone();
+    let sid = create();
+    let other = create();
+    let scope = json!({"swarmId":sid});
+    let detail = c.request("swarm.get", scope.clone()).unwrap();
+    let owner = &detail["owner"]["memberId"];
+    assert_eq!(detail["owner"]["kind"], "human");
+    assert_eq!(detail["members"], json!([]));
+    assert!(c.request("member.session.create", json!({"swarmId":sid,"memberId":owner})).is_err());
+    let member = c.request("member.add", json!({"swarmId":sid,"role":"implementer","name":"worker"})).unwrap()["memberId"].clone();
+    let mail = json!({"swarmId":sid,"recipientMemberId":member,"kind":"chat","text":"private","idempotencyKey":"once"});
+    let sent = c.request("message.direct", mail.clone()).unwrap();
+    let mut bad = mail.clone();
+    bad["swarmId"] = other;
+    assert!(c.request("message.direct", bad).is_err());
+    for method in ["message.deliver", "message.ack"] {
+        assert!(c.request(method, json!({"memberId":member,"messageId":sent["messageId"],"status":"processed"})).is_err());
+    }
+    c.request("runtime.shutdown", json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    let retry = c.request("message.direct", mail).unwrap();
+    assert_eq!(retry["messageId"], sent["messageId"]);
+    assert_eq!(retry["duplicate"], true);
+    let rows = c.request("message.list", scope).unwrap();
+    assert_eq!(rows["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["messages"][0]["senderMemberId"], *owner);
+    assert_eq!(rows["messages"][0]["status"], "queued");
+    c.request("runtime.shutdown", json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn discussion_freezes_audience_and_versions_owner_decisions() {
+    let t = TestRoot::new("discussion");
+    let root = SwarmRoot::at(&t.path);
+    let start = || RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    let sid = c.request("swarm.create", json!({"goal":"discuss"})).unwrap()["swarmId"].clone();
+    let member = |name| c.request("member.add",json!({"swarmId":sid,"role":"implementer","name":name})).unwrap()["memberId"].clone();
+    let a = member("a");
+    let b = member("b");
+    let task = c.request("task.create",json!({"swarmId":sid,"title":"topic"})).unwrap()["taskId"].clone();
+    let post = |p| c.request("message.discuss",p);
+    let meeting = json!({"swarmId":sid,"taskId":task,"goalVersion":1,"kind":"meeting","memberIds":[a,b],"text":"why?","idempotencyKey":"ask"});
+    for (field, value) in [("memberIds",json!([a,a])),("memberIds",json!([a,"foreign"])),("taskId",json!("bad")),("goalVersion",json!(2)),("actor",json!("owner"))] {
+        let mut bad = meeting.clone();
+        bad[field] = value;
+        assert!(post(bad).is_err());
+    }
+    let first = post(meeting.clone()).unwrap();
+    assert_eq!(first["version"],1);
+    member("late");
+    let broadcast = post(json!({"swarmId":sid,"goalVersion":1,"kind":"broadcast","text":"hello","idempotencyKey":"all"})).unwrap();
+    assert_eq!(broadcast["recipientCount"],3);
+    let gated = c.request("action.begin", json!({
+        "swarmId":sid, "actor":a, "actionKind":"deploy", "risk":"high_risk",
+        "idempotencyKey":"deploy-1", "targetService":"test"
+    })).unwrap();
+    assert_eq!(gated["requiresApproval"], true);
+    let mut decision = json!({"swarmId":sid,"goalVersion":1,"kind":"decision","threadId":first["threadId"],"expectedVersion":1,"text":"ship","idempotencyKey":"decide"});
+    assert_eq!(post(decision.clone()).unwrap()["recipientCount"],2);
+    // A decision sent to every participant is not an approval.
+    let pending = c.request("approval.list", json!({"swarmId":sid})).unwrap();
+    assert!(pending["approvals"].as_array().unwrap().iter().any(|row|
+        row["approvalId"] == gated["approvalId"] && row["status"] == "pending"));
+    let dispatch = json!({"actionId":gated["actionId"],"state":"dispatched"});
+    assert_eq!(
+        c.request("action.update", dispatch).unwrap_err().code,
+        tango_swarm::protocol::ErrorCode::Conflict
+    );
+    decision["text"] = json!("hold");
+    assert!(post(decision.clone()).is_err());
+    decision["idempotencyKey"] = json!("revise");
+    assert!(post(decision.clone()).is_err());
+    decision["expectedVersion"] = json!(2);
+    assert_eq!(post(decision).unwrap()["version"],3);
+    c.request("runtime.shutdown",json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    assert_eq!(c.request("message.discuss",meeting).unwrap()["duplicate"],true);
+    let rows = c.request("message.list",json!({"swarmId":sid,"taskId":task})).unwrap();
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.len(),6);
+    assert!(rows.iter().all(|m| m["receipt"]=="queued" && m["payload"]["threadId"]==first["threadId"]));
+    c.request("runtime.shutdown",json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

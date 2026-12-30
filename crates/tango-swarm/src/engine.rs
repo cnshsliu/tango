@@ -260,6 +260,9 @@ pub struct BrokerReply {
 }
 
 pub struct ModelJobMeta {
+    pub direct_ids: Vec<String>,
+    pub lease_id: String,
+    pub fencing_token: i64,
     pub action_id: String,
     pub swarm_id: String,
     pub task_id: String,
@@ -2941,8 +2944,13 @@ impl EngineCore {
                             let charge_model = meta.model.clone();
                             let now = now_ms();
                             let commit_result =
-                                self.commit_write(Actor::runtime(), now, move |tx| {
+                                self.commit_write(Actor::runtime(), now, |tx| {
                                     let mut events = vec![event];
+                                    if reply.status == 200 {
+                                        crate::collab::direct::consumed(
+                                            tx, &meta, &reply.body, now, &mut events,
+                                        )?;
+                                    }
                                     if let Some((usage, cost_cny)) = usage_and_cost {
                                         let charge_events = charge_model_usage(
                                             tx,
@@ -4405,7 +4413,7 @@ impl EngineCore {
             "body": body,
         }))
         .map_err(|error| RpcError::invalid_request(format!("invalid model request: {error}")))?;
-        let normalized_body = request
+        let mut normalized_body = request
             .normalized_body()
             .map_err(|error| RpcError::invalid_request(format!("invalid model body: {error}")))?;
         let Some(config) = self.model_proxy.clone() else {
@@ -4524,6 +4532,10 @@ impl EngineCore {
                 ))
             }
         }
+        let direct_ids = crate::collab::direct::inject(
+            self.store().connection(), &swarm_id, &member_id, &task_id,
+            idempotency_key.as_deref(), &mut normalized_body,
+        )?;
         let params_digest = crate::objects::sha256_hex(
             json!([
                 "model.request",
@@ -4771,6 +4783,12 @@ impl EngineCore {
                         "policyRule": rule,
                     }),
                 ));
+                if !direct_ids.is_empty() {
+                    tx.execute(
+                        "UPDATE action_ledger SET result_json=?1 WHERE id=?2",
+                        params![json!({"directIds":direct_ids}).to_string(), action_id],
+                    )?;
+                }
                 model_rejected = true;
                 return Ok((action_id, events));
             }
@@ -4870,6 +4888,9 @@ impl EngineCore {
             .clone()
             .expect("configured model proxy has a guard");
         let meta = ModelJobMeta {
+            direct_ids,
+            lease_id,
+            fencing_token,
             action_id: action_id.clone(),
             swarm_id,
             task_id,

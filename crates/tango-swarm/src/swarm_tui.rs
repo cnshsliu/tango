@@ -18,7 +18,11 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use serde_json::{json, Value};
 use tango_swarm::client::{Client, StreamItem};
 
+mod owner;
+
 pub struct TuiData {
+    desk: Option<owner::Desk>,
+    desk_busy: bool,
     pub swarms: Vec<Value>,
     pub selected_swarm: usize,
     pub swarm_detail: Option<Value>,
@@ -37,6 +41,8 @@ pub struct TuiData {
 impl Default for TuiData {
     fn default() -> Self {
         Self {
+            desk: None,
+            desk_busy: false,
             swarms: Vec::new(),
             selected_swarm: 0,
             swarm_detail: None,
@@ -274,6 +280,7 @@ fn activity(data: &TuiData, rows: usize) -> Vec<String> {
 }
 
 pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
+    if let Some(desk) = &data.desk { return desk.render(width, height); }
     let tabs = truncate(&tab_bar(data.view, width), width);
     if height < 2 { return vec![tabs; height]; }
     let mut lines: Vec<String> = Vec::new();
@@ -429,7 +436,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
     } else {
         lines.push(truncate(
             &format!(
-                "q quit · Tab/1-4 view · ↑↓/jk select · p pause/resume · a approve · d deny · r refresh  {}",
+                "q quit · h owner · Tab/1-4 · ↑↓/jk · p pause/resume · a approve · d deny · r refresh  {}",
                 data.status
             ),
             width,
@@ -574,14 +581,25 @@ fn event_changes_state(kind: &str) -> bool {
 
 #[derive(Debug)]
 enum Action {
+    OpenDesk(String),
+    Desk(Box<owner::Desk>, (&'static str, Value)),
     Refresh,
     Decide(bool, String),
     Pause(bool, String),
 }
 
 impl Action {
-    fn execute(self, client: &Client) -> String {
+    fn execute(self, client: &Client, result: &mut Option<owner::Desk>) -> String {
         match self {
+            Self::OpenDesk(id) => {
+                *result = Some(owner::Desk::open(client, id));
+                String::new()
+            }
+            Self::Desk(mut desk, (method, args)) => {
+                desk.send(client, method, args);
+                *result = Some(*desk);
+                String::new()
+            }
             Self::Refresh => "refreshed".into(),
             Self::Decide(approved, id) => {
                 let reason = if approved { "approved in swarm TUI" } else { "denied in swarm TUI" };
@@ -640,7 +658,33 @@ fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, mo
         }
         return false;
     }
+    if data.desk_busy {
+        if code == KeyCode::Esc {
+            data.desk = None;
+            data.status = "Request still in progress".into();
+        }
+        return false;
+    }
+    if let Some(desk) = &mut data.desk {
+        if code == KeyCode::Esc {
+            data.desk = None;
+        } else if let Some(request) = desk.key(code) {
+            data.desk_busy = true;
+            *action = Some(Action::Desk(Box::new(desk.clone()), request));
+            desk.set_status("Request pending · input locked · Esc hide (does not cancel)");
+        }
+        return false;
+    }
     match code {
+        KeyCode::Char('h') => {
+            if let Some(id) = data.selected_swarm_id() {
+                data.desk_busy = true;
+                let mut desk = owner::Desk::new(json!({"swarm":{"swarmId":id}}), vec![]);
+                desk.set_status("Opening · input locked · Esc hide");
+                data.desk = Some(desk);
+                *action = Some(Action::OpenDesk(id));
+            }
+        }
         KeyCode::Char('q') | KeyCode::Char('Q') => return true,
         KeyCode::Esc => {
             if data.confirm.is_some() {
@@ -753,18 +797,20 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
         let mut client = Some(client);
         while let Ok((id, action)) = work.recv() {
             let mut note = None;
+            let is_desk = matches!(action, Some(Action::OpenDesk(_) | Action::Desk(..)));
+            let mut desk = None;
             let result = (|| {
                 if client.is_none() {
                     client = Some(Client::connect_local(&root).map_err(|e| e.to_string())?);
                 }
                 let c = client.as_ref().unwrap();
-                note = action.map(|a| a.execute(c));
+                note = action.map(|a| a.execute(c, &mut desk));
                 let mut snapshot = TuiData::default();
                 snapshot.load(c, id.as_deref(), false)?;
                 Ok::<_, String>(snapshot)
             })();
             if result.is_err() { client = None; }
-            if results.send((id, result, note)).is_err() { break; }
+            if results.send((id, result, note, is_desk, desk)).is_err() { break; }
         }
     });
     let mut last_refresh = Instant::now();
@@ -774,8 +820,20 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
     let mut repaint = true;
     let mut previous = Vec::new();
     loop {
-        if let Ok((id, result, note)) = replies.try_recv() {
+        let reply = replies.try_recv();
+        if matches!(reply, Err(mpsc::TryRecvError::Disconnected)) {
+            eprintln!("tango-swarm-runtime: RPC worker disconnected");
+            return 1;
+        }
+        if let Ok((id, result, note, is_desk, desk)) = reply {
             busy = false;
+            if is_desk {
+                data.desk_busy = false;
+                if let Some(current) = &mut data.desk {
+                    if let Some(updated) = desk { *current = updated; }
+                    else { current.set_status("Reconnect failed · not sent · retry or refresh"); }
+                }
+            }
             if let Some(note) = note { data.status = note; }
             match result {
                 Ok(snapshot) if id == data.selected_swarm_id() => data.apply_snapshot(snapshot),
@@ -818,7 +876,11 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
                     }
                     if let Some(a) = action {
                         if pending.is_none() { pending = Some(a); }
-                        else { data.status = "request pending".into(); }
+                        else {
+                            if data.desk_busy { data.desk = None; }
+                            data.desk_busy = false;
+                            data.status = "request pending".into();
+                        }
                     }
                     repaint = true;
                 }
@@ -910,6 +972,46 @@ mod tests {
         data.apply_snapshot(next);
         handle_key(&mut action, &mut data, KeyCode::Char('y'), KeyModifiers::NONE);
         assert!(matches!(action, Some(Action::Decide(false, id)) if id == "first"));
+    }
+
+    #[test]
+    fn owner_commands_pin_scope_and_require_writer_confirmation() {
+        let bundle = json!({"swarm":{"swarmId":"s","goalVersion":3},"owner":{"memberId":"owner:s"},
+            "members":[{"memberId":"m"},{"memberId":"n"}],
+            "tasks":[{"taskId":"t","assigneeMemberId":"m"}]});
+        let mut desk = owner::Desk::new(bundle, vec![json!({"senderMemberId":"owner:s","recipientMemberId":"m",
+            "receipt":"queued","payload":{"threadId":"th","version":2,"goalVersion":3}})]);
+        let (method, args) = desk.parse("steer 1 change direction").unwrap();
+        assert_eq!(method, "message.direct");
+        assert_eq!(args["taskId"], "t");
+        assert_eq!(args["recipientMemberId"], "m");
+        assert_eq!(desk.parse("meeting 1,2 why").unwrap().1["memberIds"], json!(["m","n"]));
+        assert_eq!(desk.parse("decision 1 yes").unwrap().1["expectedVersion"], 2);
+        assert!(desk.parse("review 1 done").is_err());
+        assert!(desk.parse("chat 1").is_err());
+        assert!(desk.parse("steer 1").is_err());
+        assert!(desk.parse("meeting 1,2").is_err());
+        desk.pack = json!({"swarmId":"other","taskId":"t","version":5,"endedAtMs":null});
+        assert!(desk.parse("review 1 CLOSED done").is_err());
+        desk.pack["swarmId"] = json!("s");
+        assert!(desk.parse("review 1 done").is_err());
+        assert_eq!(desk.parse("review 1 CLOSED done").unwrap().1["version"], 5);
+        assert!(desk.parse("approval.decide 1 yes").is_err());
+        let mut data = TuiData { desk: Some(desk), ..Default::default() };
+        let mut action = None;
+        for c in "chat 1 hello".chars() {
+            handle_key(&mut action, &mut data, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(action.is_none());
+        handle_key(&mut action, &mut data, KeyCode::F(2), KeyModifiers::NONE);
+        assert!(matches!(action.take(), Some(Action::Desk(_, ("message.direct", _)))));
+        assert!(render_lines(&data, 100, 20).iter().any(|line| line.contains("input locked")));
+        assert!(render_lines(&data, 100, 20).iter().any(|line| line.contains("chat 1 hello")));
+        handle_key(&mut action, &mut data, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(data.desk.is_none() && data.desk_busy);
+        handle_key(&mut action, &mut data, KeyCode::F(2), KeyModifiers::NONE);
+        assert!(action.is_none());
     }
 
     #[test]

@@ -892,6 +892,34 @@ See [remote worker](swarm-remote-worker.md), [transport](swarm-remote-transport.
 The foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
 event log, object store, IPC and protocol described in `docs/reference.md` ("Swarm Runtime").
 
+- **Message a worker:** As the human `owner` (not a scheduled worker), use `swarm.get` to find
+  the recipient, then send the local Runtime RPC `message.direct`, for example
+  `{"swarmId":"s","recipientMemberId":"m","kind":"supplement","taskId":"t","text":"Check the empty case","idempotencyKey":"note-1"}`.
+  Use `chat` without a task for a non-interrupting note. A supplement targets the recipient's
+  assigned task and can carry into later tool rounds (eight mail slots per request, pending mail
+  first). Neither wakes the worker nor changes approvals. Without another eligible model proxy
+  request, mail may stay queued. Don't send secrets: mail is stored and sent to the model.
+  Check `message.list` → `receipt`: queued → delivered → read → replied. Read means the model
+  returned a finish signal, not that it followed the instruction. Only an explicit, non-truncated
+  answer counts as a reply; look for its `correlationId` matching the original `messageId`.
+- **Ask the team and record a decision:** In Dashboard → Activity, choose **Broadcast to project**
+  or **Ask members** (select 2–8). Optionally choose a topic task. Send only information suitable
+  for every selected worker and its model. Replies are asynchronous, visible to the owner, not
+  forwarded to peers. An idle member can stay queued; read is not agreement. Choose **Record & sync
+  decision** to send your own conclusion to the original audience and keep previous versions and
+  per-member receipts. This neither approves work nor changes the goal. After a goal change start
+  a new discussion.
+- **Correct one running task:** As the local owner, call `message.direct` with
+  `{"swarmId":"s","recipientMemberId":"m","taskId":"t","kind":"steer","text":"Keep the draft but handle empty input first","idempotencyKey":"fix-1"}`.
+  Use the current assignee and reuse the key only for identical retries. The worker stops at
+  a safe boundary, not mid-tool. The Runtime schedules continuation automatically with the
+  existing workspace and queues the correction for the next eligible model request.
+- **Hold one task instead:** Call `task.pause` with `{"swarmId":"s","taskId":"t"}`, then
+  `task.resume` with the same fields to release the hold. Other tasks keep running. Pause and
+  steer require a running Swarm and an assigned or in-progress local task with a live lease;
+  don't stack interruptions. `task.get` may show `paused` while the writer is still exiting.
+  Even an early resume or lease timeout cannot bypass writer exit. Look for a new lease and
+  higher fencing token before expecting progress. Neither action grants approval or extra budget.
 - **Start on demand:** `tango-swarm-runtime connect --root <dir>` probes the endpoint, starts a
   detached runtime if needed, completes the authenticated handshake and prints `runtime.status`.
   Clients and UIs never own runtime state; closing them does not stop an active runtime.
@@ -975,6 +1003,23 @@ integration branch. Set
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
 Approvals). Choose **Tango HQ** for the lobby or **Teleport to office** for the selected Swarm.
 The Teams, Tasks and Activity tables can jump straight to a project, member, monitor or task.
+
+In **Teams**, choose **私聊** next to a member. In a live HQ office, click the person or
+monitor for the same menu. Chat goes to that member; select an assigned task for **Supplement**
+or **Steer** (interrupt and continue). The Dashboard toolbar, office entrance and expandable
+floor map also offer **人工工位** and **会议桌**. These controls are absent in the demo.
+
+- At the meeting table select 2–8 participants or explicitly broadcast to everyone. Record a
+  decision against the latest post to sync the original audience. Check each Runtime receipt:
+  accepted is not read, and only a matching explicit reply appears as an answer. On a stale
+  goal or version, reopen the panel and check the latest thread before sending again.
+- At the human desk choose the task, pause, then reload. Wait for writer exit and successful
+  takeover before opening the package workspace. Commit on the assigned branch or save
+  `report.md` for review. Close all writers and explicitly confirm before handing back.
+  Partial work or a plan requests continuation; abandon leaves the task paused. Closing the
+  panel alone does not release ownership. Use **Approvals** separately for approval decisions.
+- In the Swarm TUI press `h`, then try `chat 1 What is blocked?` or `show 1`. Enter previews
+  writes; verify the target before F2. Type `refresh` for updated receipts and task numbers.
 
 In HQ, click **进入漫游** to capture the mouse, or drag to look around. Walk with `WASD`, hold
 `Shift` to move faster, and press `E`/`F` or click a monitor, board or door. `Esc` dismisses a

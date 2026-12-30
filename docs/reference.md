@@ -1685,9 +1685,9 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
-`task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`,
-`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
+`deliverable.add`, `acceptance.evaluate`, `message.direct|discuss|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
@@ -2066,7 +2066,54 @@ sender/recipient membership, delivery is recipient-only and idempotent, acceptan
 `processed` vs `rejected` terminal decisions (with reason), and queued/delivered messages past
 `expiresAtMs` are swept to `expired` by maintenance or revoked via `message.expire` so offline
 mailboxes cannot execute stale work; `message.list` filters by sender/recipient/intent/status/
-correlation/task. Proactive collaboration uses the same durable ledger via
+correlation/task.
+
+**Owner mail.** `swarm.get` exposes `owner` (`owner:<swarmId>`, human) separately from workers:
+no assignment, session, lease or concurrency slot. The local operator alone can call
+`message.direct {swarmId,recipientMemberId,kind,text,idempotencyKey,taskId?}`. Text and key limits
+are 4096 and 128 UTF-8 bytes. Identical retries return the same `messageId` with `duplicate:true`;
+conflicting reuse fails. `chat` is informational; `supplement` requires `taskId`. Any specified
+work must be assigned to that member in this Swarm (assigned, in progress or paused).
+
+**Owner discussions.** Local owner `message.discuss {swarmId,goalVersion,kind,text,idempotencyKey,...}`
+returns `{threadId,version,recipientCount,duplicate}`. Use the current `swarm.get` goalVersion.
+`broadcast` snapshots all non-stopped members (1–32); `meeting` requires `memberIds` (2–8 distinct
+non-stopped members). Both accept an optional same-project `taskId` as topic, not assignment.
+`decision` requires `threadId,expectedVersion` instead and appends to that original audience,
+goal and task. No approval, task change or acceptance is implied. The first post is v1; max v16.
+Each post stores one owner message per recipient, atomically with `message.discussion` and send
+events. Group `message.list` owner rows by `payload.threadId` and `payload.version`; use their
+individual receipts and correlated replies below. A goal change expires pending discussion mail.
+Each recipient's next eligible proxy request (even on another task in this project) can carry
+the post once through a recognized finish. No wakeup, peer forwarding or extra model round.
+Limits: 2048 UTF-8 bytes text, 128 bytes key, eight posts per project per rolling minute;
+identical requests with a different key in that window are rejected. Retry with the original
+key and fields; conflicting reuse fails.
+
+**Owner task control.** `message.direct` with `kind:"steer"` requires `taskId` and requests
+cooperative interruption with automatic continuation. `task.pause {swarmId,taskId}` instead
+holds just that task until `task.resume {swarmId,taskId}`. These two local owner RPCs accept
+only those fields and return `{taskId,status}`. Resume requires an outstanding owner hold;
+it can be requested before exit. Both pause and steer require a running Swarm, a local
+assigned or in-progress task with a valid active lease and no pending interruption.
+
+`paused` signals the request, not proof of exit. `worker.writerCheck` reports `pauseRequested`
+at worker checkpoints. Neither `lease.pauseAck` nor expiry alone clears a registered writer.
+Only after writer exit and old lease invalidation can the scheduler continue the same attempt
+on the retained worktree with a new lease and higher fencing token. Normal scheduling, budget,
+permission and approval checks still apply. Sibling tasks are not paused.
+
+The Runtime adds up to eight messages per eligible model proxy request before pricing and approval.
+Pending mail comes first (steer, supplement, chat); remaining slots carry processed corrections and
+supplements for this same Swarm, member and task across tool rounds. Approval retries use the
+original selection. This does not edit local worker history or grant permissions.
+`message.list` reports `receipt`: `queued` on storage, `delivered` on HTTP 200 under a valid lease,
+`read` on a recognized assistant SSE finish (`processed`), `replied` only for an explicit standalone
+`TANGO_REPLY <messageId> <answer>` line (answer ≤4096 bytes) on `stop` or `tool_calls`. `length`
+can mark read but cannot create a reply. The first accepted reply links via `correlationId`;
+repeated context does not repeat receipts. Manual delivery and acknowledgement are unavailable.
+
+Proactive collaboration uses the same durable ledger via
 `proposal.create {swarmId,proposerMemberId,kind,taskId?,relatedTaskIds?,payload,priority?,
 idempotencyKey?}` (`share_context`, `report_blocker`, `report_risk` auto-priority 10,
 `propose_task`, `propose_split`, `request_help`, `request_takeover`, `request_release`,
@@ -2178,6 +2225,21 @@ model request cross its old expiry; an already-expired, revoked, or paused lease
 before the child starts. The startup response must name the same `leaseId` and a future
 `expiresAtMs`; an empty response, missing/mismatched identity, or non-extending expiry is rejected
 instead of being mistaken for a successful renewal.
+
+In the interactive Swarm TUI press `h` for the selected project's owner console. Use bare
+one-based numbers from the displayed member (M), task (T) and owner post (P) lists:
+`chat M text`, `supplement T text`, `steer T text`, `meeting M,M text`, `broadcast text`,
+`decision P text`, `pause T`, `resume T`, `take T`, `show T`, or
+`review|partial|plan|abandon T CLOSED note`. For example, `meeting 1,3 What is blocked?`.
+Enter previews writes; F2 submits, Backspace edits, Esc exits; ↑/↓ scroll. `refresh` reloads
+receipts and indices, `show T` reloads the package. Read commands need no confirmation.
+`take` calls `task.humanTakeover`; `CLOSED` confirms all writers are stopped for a versioned
+`task.handback`. Neither a discussion decision nor a handback approves a pending action.
+Owner requests run on the background RPC worker. While input is locked, Esc hides the desk
+without cancelling the request. An explicit `refresh` retains the last uncertain message's
+retry key for identical arguments. If the connection drops, reload the package with `show T` before retrying. A rejected
+`review` (for example, uncommitted changes on the Git task branch) leaves the human hold
+in place. `abandon` releases the hold but keeps the task paused until an explicit `resume T`.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates

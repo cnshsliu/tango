@@ -13,6 +13,11 @@ use crate::protocol::{ErrorCode, RpcError};
 use crate::store::{Store, StoreError};
 use crate::util::uuid_v4;
 
+pub(crate) mod direct;
+mod discussion;
+mod human;
+mod interrupt;
+
 const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
 const MAX_RECURSION_DEPTH: i64 = 3;
 
@@ -186,6 +191,10 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.setBudget"
             | "task.setMaxAttempts"
             | "task.retry"
+            | "task.pause"
+            | "task.resume"
+            | "task.humanTakeover"
+            | "task.handback"
             | "task.dispatch"
             | "task.progress"
             | "task.complete"
@@ -201,6 +210,8 @@ pub fn is_write_method(method: &str) -> bool {
             | "member.heartbeat"
             | "deliverable.add"
             | "acceptance.evaluate"
+            | "message.direct"
+            | "message.discuss"
             | "message.send"
             | "message.deliver"
             | "message.ack"
@@ -671,6 +682,8 @@ pub fn handle(
         "task.setBudget" => set_task_budget(tx, params, now_ms),
         "task.setMaxAttempts" => set_task_max_attempts(tx, params, now_ms),
         "task.retry" => retry_task(tx, params, now_ms),
+        "task.pause" | "task.resume" => interrupt::control(tx, params, now_ms, method == "task.resume"),
+        "task.humanTakeover" | "task.handback" => human::control(tx, root, params, now_ms, method == "task.handback"),
         "task.dispatch" => dispatch(tx, params, now_ms),
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
@@ -686,6 +699,8 @@ pub fn handle(
         "member.heartbeat" => heartbeat(tx, params, now_ms),
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms, false),
+        "message.direct" => direct::queue(tx, params, now_ms),
+        "message.discuss" => discussion::post(tx, params, now_ms),
         "message.send" => send_message(tx, params, now_ms),
         "message.deliver" => deliver_message(tx, params, now_ms),
         "message.ack" => ack_message(tx, params, now_ms),
@@ -1778,6 +1793,7 @@ fn retry_exhausted_task_ids(tx: &Connection, swarm_id: &str) -> Result<Vec<Strin
         .prepare(
             "SELECT t.id FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
              WHERE t.swarm_id=?1 AND t.status='paused' \
+               AND NOT EXISTS (SELECT 1 FROM task_interrupts WHERE task_id=t.id) \
                AND t.attempt >= COALESCE(t.max_attempts, s.max_attempts) \
              ORDER BY t.created_at_ms ASC, t.id ASC",
         )
@@ -3482,7 +3498,9 @@ fn set_task_budget(
         }),
     )];
     let mut resumed = false;
-    if status == "paused" && budget > spent {
+    if status == "paused" && budget > spent && !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_interrupts WHERE task_id=?1)", [task_id], |r|r.get::<_,bool>(0),
+    ).map_err(internal)? {
         let (swarm_state, _budget, _spent, _max_members, _max_concurrency, _max_attempts) =
             swarm_state(tx, &swarm_id)?;
         if matches!(swarm_state.as_str(), "running" | "created")
@@ -3714,8 +3732,17 @@ fn schedule_swarm_impl(
             ));
             continue;
         }
+        // A continuation must pass normal admission on the original member.
+        let continuation: Option<(String, bool)> = tx.query_row(
+            "SELECT l.member_id,i.resume AND l.status!='active' AND l.attempt=?2
+             FROM task_interrupts i JOIN task_leases l ON l.lease_id=i.lease_id WHERE i.task_id=?1",
+            params![task_id, attempt], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(internal)?;
+        if matches!(continuation, Some((_, false))) {
+            continue;
+        }
         let max_attempts = task_max_attempts.unwrap_or(swarm_max_attempts);
-        if attempt >= max_attempts {
+        if attempt >= max_attempts && continuation.is_none() {
             tx.execute(
                 "UPDATE tasks SET status='paused', updated_at_ms=?1 WHERE id=?2",
                 params![now_ms, task_id],
@@ -3876,8 +3903,8 @@ fn schedule_swarm_impl(
         };
         let members = members_collected;
         let chosen = members.into_iter().find(
-            |(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
-                if role == "user" {
+            |(id, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
+                if role == "user" || continuation.as_ref().is_some_and(|(owner, _)| owner != id) {
                     return false;
                 }
                 if *member_budget > 0.0 && member_spent >= member_budget {
@@ -3982,7 +4009,7 @@ fn schedule_swarm_impl(
             }
             continue;
         };
-        let new_attempt = attempt + 1;
+        let new_attempt = if continuation.is_some() { attempt } else { attempt + 1 };
         let next_token: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(fencing_token),0)+1 FROM task_leases",
@@ -4009,22 +4036,26 @@ fn schedule_swarm_impl(
             ],
         )
         .map_err(tx_err)?;
-        tx.execute(
-            "INSERT INTO task_attempts(task_id,member_id,attempt,reason,model,started_at_ms) \
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                task_id,
-                member_id,
-                new_attempt,
-                if attempt == 0 { "initial" } else { "retry" },
-                member_model,
-                now_ms
-            ],
-        )
-        .map_err(tx_err)?;
+        if continuation.is_some() {
+            let message: Option<String> = tx.query_row(
+                "SELECT message_id FROM task_interrupts WHERE task_id=?1", [&task_id], |r| r.get(0),
+            ).map_err(internal)?;
+            tx.execute("DELETE FROM task_interrupts WHERE task_id=?1", [&task_id]).map_err(tx_err)?;
+            events.push(NewEvent::new("task.resumed", json!({
+                "swarmId":swarm_id,"taskId":task_id,"memberId":member_id,"leaseId":lease_id,
+                "messageId":message,"attempt":attempt,"workspaceRetained":true
+            })));
+        } else {
+            tx.execute(
+                "INSERT INTO task_attempts(task_id,member_id,attempt,reason,model,started_at_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![task_id, member_id, new_attempt,
+                    if attempt == 0 { "initial" } else { "retry" }, member_model, now_ms],
+            ).map_err(tx_err)?;
+        }
         tx.execute(
             "UPDATE tasks SET status='assigned', assignee_member_id=?1, attempt=?2, lease_id=?3, \
-             updated_at_ms=?4 WHERE id=?5",
+             pause_requested_at_ms=NULL, updated_at_ms=?4 WHERE id=?5",
             params![member_id, new_attempt, lease_id, now_ms, task_id],
         )
         .map_err(tx_err)?;
@@ -4299,8 +4330,25 @@ fn validate_lease(
     fencing_token: i64,
     now_ms: i64,
 ) -> Result<ActiveLease, RpcError> {
-    let row = tx
-        .query_row(
+    let lease = validate_control_lease(tx, lease_id, fencing_token, now_ms)?;
+    if lease.task_status == "paused" {
+        return Err(conflict("task paused; only lease renewal checks and pause acknowledgement allowed"));
+    }
+    Ok(lease)
+}
+
+fn validate_control_lease(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    fencing_token: i64,
+    now_ms: i64,
+) -> Result<ActiveLease, RpcError> {
+    let row = load_lease(tx, lease_id)?;
+    check_control_lease(tx, row, fencing_token, now_ms)
+}
+
+fn load_lease(tx: &Transaction<'_>, lease_id: &str) -> Result<ActiveLease, RpcError> {
+    tx.query_row(
             "SELECT l.lease_id,l.task_id,l.swarm_id,l.member_id,l.attempt,l.fencing_token,l.expires_at_ms,\
              t.status,t.assignee_member_id,l.runtime_epoch \
              FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.lease_id=?1",
@@ -4322,7 +4370,11 @@ fn validate_lease(
         )
         .optional()
         .map_err(internal)?
-        .ok_or_else(|| not_found("lease not found"))?;
+        .ok_or_else(|| not_found("lease not found"))
+}
+
+fn check_control_lease(tx: &Transaction<'_>, row: ActiveLease, fencing_token: i64, now_ms: i64) -> Result<ActiveLease, RpcError> {
+    let lease_id = &row.lease_id;
     let status: String = tx
         .query_row(
             "SELECT status FROM task_leases WHERE lease_id=?1",
@@ -4842,7 +4894,7 @@ fn renew_lease(
         .get("fencingToken")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
-    let lease = validate_lease(tx, lease_id, fencing_token, now_ms)?;
+    let lease = validate_control_lease(tx, lease_id, fencing_token, now_ms)?;
     let swarm_state_name: String = tx
         .query_row(
             "SELECT state FROM swarms WHERE id=?1",
@@ -5277,6 +5329,12 @@ fn complete_task(
         }
     }
     let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    finish_attempt(tx, &lease, now_ms, false)
+}
+
+// Human submissions use the interrupted attempt for attribution and reviewer
+// exclusion, never reactivating its lease or freeing a now-busy member.
+fn finish_attempt(tx: &Transaction<'_>, lease: &ActiveLease, now_ms: i64, human: bool) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let (risk, task_acceptance): (String, String) = tx
         .query_row(
             "SELECT risk,acceptance_json FROM tasks WHERE id=?1",
@@ -5329,16 +5387,19 @@ fn complete_task(
             return Err(conflict("required acceptance criteria failed"));
         }
     }
-    end_lease(tx, &lease.lease_id, "released", now_ms)?;
+    if human {
+        tx.execute("UPDATE tasks SET assignee_member_id=?2, pause_requested_at_ms=NULL, reviewed_by=NULL WHERE id=?1",
+            params![lease.task_id, lease.member_id]).map_err(tx_err)?;
+        tx.execute("DELETE FROM task_interrupts WHERE task_id=?1", [&lease.task_id]).map_err(tx_err)?;
+    } else {
+        end_lease(tx, &lease.lease_id, "released", now_ms)?;
+        tx.execute("UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, lease.member_id]).map_err(tx_err)?;
+    }
     tx.execute(
         "UPDATE task_attempts SET ended_at_ms=?1, result='completed' \
          WHERE task_id=?2 AND attempt=?3",
         params![now_ms, lease.task_id, lease.attempt],
-    )
-    .map_err(tx_err)?;
-    tx.execute(
-        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2",
-        params![now_ms, lease.member_id],
     )
     .map_err(tx_err)?;
     let mut events = Vec::new();
@@ -5351,7 +5412,11 @@ fn complete_task(
         .optional()
         .map_err(internal)?
         .flatten();
-    let final_status = if risk == "low" {
+    let human_work = human || tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM human_handoffs WHERE task_id=?1 AND outcome IS NOT NULL
+         AND json_extract(package_json,'$.attempt')=?2)", params![lease.task_id,lease.attempt], |r|r.get::<_,bool>(0),
+    ).map_err(internal)?;
+    let final_status = if risk == "low" && !human_work {
         tx.execute(
             "UPDATE tasks SET status='completed', lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
             params![now_ms, lease.task_id],
@@ -6457,7 +6522,7 @@ fn pause_ack(
         .get("fencingToken")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
-    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let lease = validate_control_lease(tx, lease_id, token, now_ms)?;
     let swarm_state_name: String = tx
         .query_row(
             "SELECT state FROM swarms WHERE id=?1",
@@ -6480,8 +6545,9 @@ fn pause_ack(
     let note = opt_str(object, "note").unwrap_or("");
     end_lease(tx, &lease.lease_id, "released", now_ms)?;
     tx.execute(
-        "UPDATE tasks SET status='paused', pause_requested_at_ms=NULL, lease_id=NULL, \
-         assignee_member_id=NULL, updated_at_ms=?1 WHERE id=?2",
+        "UPDATE tasks SET status='paused', pause_requested_at_ms=CASE WHEN EXISTS \
+         (SELECT 1 FROM task_interrupts WHERE task_id=?2) THEN pause_requested_at_ms END, \
+         lease_id=NULL, assignee_member_id=NULL, updated_at_ms=?1 WHERE id=?2",
         params![now_ms, lease.task_id],
     )
     .map_err(tx_err)?;
@@ -6522,8 +6588,10 @@ fn pause_ack(
             |r| r.get(0),
         )
         .map_err(internal)?;
-    let mut swarm_state_value = "pause_requested".to_string();
-    if remaining_active == 0
+    let mut swarm_state_value = swarm_state_name.clone();
+    if swarm_state_name != "pause_requested" {
+        interrupt::advance(tx, &lease.task_id, now_ms, &mut events)?;
+    } else if remaining_active == 0
         && !supervised_writers(tx, &lease.swarm_id)?
         && !active_writers(tx, &lease.swarm_id)?
     {
@@ -7520,6 +7588,12 @@ fn set_goal(
         params![goal, new_version, acceptance_json, now_ms, swarm_id],
     )
     .map_err(tx_err)?;
+    // Do not deliver old discussion prompts or credit late completions to a new goal.
+    tx.execute(
+        "UPDATE messages SET status='expired' WHERE swarm_id=?1 AND sender_member_id=?2
+         AND status IN ('queued','delivered') AND json_extract(payload_json,'$.threadId') IS NOT NULL",
+        params![swarm_id, direct::owner(swarm_id)],
+    ).map_err(tx_err)?;
     // Old acceptance evidence remains in the event log; the current version starts unverified.
     tx.execute(
         "DELETE FROM acceptance_states WHERE swarm_id=?1",
@@ -9174,7 +9248,8 @@ fn message_context(
 ) -> Result<(String, Option<String>, String, Option<i64>), RpcError> {
     let row: Option<(String, Option<String>, String, Option<i64>)> = tx
         .query_row(
-            "SELECT swarm_id,recipient_member_id,status,expires_at_ms FROM messages WHERE id=?1",
+            "SELECT swarm_id,recipient_member_id,status,expires_at_ms FROM messages WHERE id=?1 \
+             AND sender_member_id IS NOT ('owner:' || swarm_id)",
             params![message_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -13567,6 +13642,7 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     )?;
     Ok(json!({
         "swarm": swarm,
+        "owner": {"memberId":direct::owner(swarm_id),"role":"owner","kind":"human","name":"Owner"},
         "members": members,
         "tasks": tasks,
         "acceptanceStates": criteria,
@@ -13730,6 +13806,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         "deliverables": deliverables,
         "attempts": attempts,
         "leases": leases,
+        "humanHandoff": human::latest(conn, task_id)?,
     }))
 }
 
@@ -13745,7 +13822,13 @@ fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let rows = list_rows(
         conn,
         "SELECT id,task_id,sender_member_id,recipient_member_id,group_name,intent,correlation_id,\
-         payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms FROM messages \
+         payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms, \
+         CASE WHEN sender_member_id='owner:' || swarm_id THEN CASE \
+           WHEN status='processed' AND EXISTS (SELECT 1 FROM messages reply \
+             WHERE reply.swarm_id=messages.swarm_id AND reply.recipient_member_id=messages.sender_member_id \
+             AND reply.sender_member_id=messages.recipient_member_id AND reply.intent='reply' \
+             AND reply.correlation_id=messages.id) THEN 'replied' \
+           WHEN status='processed' THEN 'read' ELSE status END END FROM messages \
          WHERE swarm_id=?1 \
            AND (?2 IS NULL OR recipient_member_id=?2) \
            AND (?3 IS NULL OR sender_member_id=?3) \
@@ -13778,6 +13861,7 @@ fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "status": r.get::<_, String>(10)?,
                 "createdAtMs": r.get::<_, i64>(11)?,
                 "expiresAtMs": r.get::<_, Option<i64>>(12)?,
+                "receipt": r.get::<_, Option<String>>(13)?,
             }))
         },
     )?;
@@ -14599,6 +14683,7 @@ pub(crate) fn sweep_pending_pauses(
     now_ms: i64,
     events: &mut Vec<NewEvent>,
 ) -> Result<(), RpcError> {
+    interrupt::sweep(tx, now_ms, events)?;
     let pending: Vec<(String, Option<i64>)> = {
         let mut stmt = tx
             .prepare(
@@ -14769,6 +14854,133 @@ mod exhausted_retry_tests {
             lease["leaseId"].as_str().unwrap().to_string(),
             lease["fencingToken"].as_i64().unwrap(),
         )
+    }
+
+    #[test]
+    fn steer_serializes_ack_exit_and_timeout_without_touching_sibling() {
+        for timeout in [false, true] {
+            let (mut conn, root, dir) = setup();
+            let tx = conn.transaction().unwrap();
+            seed_swarm(&tx, "s", 1);
+            let member = add_member(&tx, &root, "s", "first");
+            let t = create_task(&tx, &root, "s", "one", json!({}), 1100);
+            add_member(&tx, &root, "s", "second");
+            let sibling = create_task(&tx, &root, "s", "two", json!({}), 1101);
+            let other = active_lease(&task_detail(&tx, &sibling));
+            let (lease, token) = active_lease(&task_detail(&tx, &t));
+            let fence = json!({"leaseId":lease,"fencingToken":token});
+            let writer = write(&tx, &root, "worker.writerBegin", json!({"swarmId":"s","taskId":t,"memberId":member,"leaseId":lease,"fencingToken":token}), 1200).unwrap().0;
+            let steer = json!({"swarmId":"s","recipientMemberId":member,"taskId":t,"kind":"steer","text":"check edge","idempotencyKey":"one"});
+            write(&tx, &root, "message.direct", steer.clone(), 1300).unwrap();
+            assert_eq!(write(&tx, &root, "message.direct", steer.clone(), 1301).unwrap().0["duplicate"], true);
+            let mut race = steer;
+            race["idempotencyKey"] = json!("two");
+            assert!(write(&tx, &root, "message.direct", race, 1302).is_err());
+            assert_eq!(write(&tx, &root, "lease.renew", fence.clone(), 1400).unwrap().0["pauseRequested"], true);
+            assert!(validate_broker_lease(&tx, &fence, "s", &member, Some(&t), 1400).is_err());
+            if timeout {
+                tx.execute("UPDATE task_leases SET expires_at_ms=1450 WHERE lease_id=?1", [&lease]).unwrap();
+                sweep_expired_leases(&tx, 1500, &mut vec![]).unwrap();
+            } else {
+                write(&tx, &root, "lease.pauseAck", fence.clone(), 1500).unwrap();
+            }
+            sweep_pending_pauses(&tx, 1600, &mut vec![]).unwrap();
+            assert_eq!(task_detail(&tx, &t)["task"]["status"], "paused");
+            write(&tx, &root, "worker.writerEnd", json!({"writerId":writer["writerId"]}), 1700).unwrap();
+            let after = task_detail(&tx, &t);
+            assert_eq!(after["task"]["attempt"], 1);
+            assert!(active_lease(&after).1 > token);
+            assert!(write(&tx, &root, "lease.renew", fence, 1800).is_err());
+            assert_eq!(active_lease(&task_detail(&tx, &sibling)), other);
+            let mut body = json!({"messages":[]});
+            assert_eq!(direct::inject(&tx, "s", &member, &t, None, &mut body).unwrap().len(), 1);
+            assert!(body.to_string().contains("check edge"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn human_takeover_fences_exit_and_requires_review_or_explicit_handback() {
+        for outcome in ["review", "partial", "plan", "abandon"] {
+            let (mut conn, root, dir) = setup();
+            let tx = conn.transaction().unwrap();
+            seed_swarm(&tx, "s", 1);
+            let m = add_member(&tx, &root, "s", "first");
+            let t = create_task(&tx, &root, "s", "one", json!({}), 1100);
+            let p = json!({"swarmId":"s","taskId":t});
+            let call = |method: &str, args: Value| crate::reports::write(
+                &tx, &root, method, &args, 1200, &RiskPolicy::default(),
+            );
+            let (lease, token) = active_lease(&task_detail(&tx, &t));
+            let writer = json!({"swarmId":"s","memberId":m,"taskId":t,"leaseId":lease,"fencingToken":token});
+            let id = call("worker.writerBegin", writer.clone()).unwrap().0["writerId"].clone();
+            let path = dir.join("workspaces/s").join(&t).join("1");
+            std::fs::create_dir_all(&path).unwrap();
+            call("task.pause", p.clone()).unwrap();
+            call("lease.pauseAck", json!({"leaseId":lease,"fencingToken":token})).unwrap();
+            assert!(call("task.humanTakeover", p.clone()).is_err());
+            call("worker.writerEnd", json!({"writerId":id})).unwrap();
+            let pack = call("task.humanTakeover", p.clone()).unwrap().0;
+            assert_eq!(pack["workspace"], json!(path));
+            assert_eq!(pack["version"], 1);
+            assert_eq!(task_detail(&tx,&t)["humanHandoff"]["editorArgv"][2], json!(path));
+            assert!(call("task.humanTakeover", p.clone()).is_err());
+            assert!(call("task.resume", p.clone()).is_err());
+            assert!(call("worker.writerBegin", writer).is_err());
+            call("task.setBudget", json!({"taskId":t,"budgetCny":5})).unwrap();
+            let mut back = json!({"swarmId":"s","taskId":t,"version":1,"outcome":outcome,"note":"next step"});
+            assert!(call("task.handback", back.clone()).is_err());
+            back["editorClosed"] = json!(true);
+            if outcome == "review" {
+                assert!(call("task.handback", back.clone()).is_err());
+                std::fs::write(path.join("report.md"), "verified report").unwrap();
+            }
+            call("task.handback", back.clone()).unwrap();
+            assert!(call("task.handback", back.clone()).is_err());
+            let detail = task_detail(&tx, &t);
+            match outcome {
+                "review" => {
+                    assert_eq!(detail["task"]["status"], "review");
+                    assert_eq!(detail["task"]["reviewPassed"], false);
+                    let (_, digest) = crate::reports::current_report(&tx, &t).unwrap().unwrap();
+                    assert!(call("task.review", json!({"taskId":t,"reviewerMemberId":m,"approved":true})).is_err());
+                    let reviewer = call("member.add",json!({"swarmId":"s","role":"reviewer","name":"independent"})).unwrap().0;
+                    call("task.review", json!({"taskId":t,"reviewerMemberId":reviewer["memberId"],"approved":true,"evidence":{"digest":digest}})).unwrap();
+                    assert_eq!(task_detail(&tx,&t)["task"]["reviewPassed"],true);
+                }
+                "abandon" => {
+                    assert_eq!(detail["task"]["status"], "paused");
+                    assert_eq!(call("task.humanTakeover", p.clone()).unwrap().0["version"], 2);
+                    assert!(call("task.handback", back).is_err());
+                }
+                _ => {
+                    assert!(active_lease(&detail).1 > token);
+                    assert_eq!(detail["task"]["attempt"], 1);
+                    let mut body = json!({"messages":[]});
+                    direct::inject(&tx, "s", &m, &t, None, &mut body).unwrap();
+                    assert!(body.to_string().contains("next step"));
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn owner_pause_holds_until_explicit_resume() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s", 1);
+        add_member(&tx, &root, "s", "first");
+        let t = create_task(&tx, &root, "s", "one", json!({}), 1100);
+        let p = json!({"swarmId":"s","taskId":t});
+        write(&tx, &root, "task.pause", p.clone(), 1200).unwrap();
+        sweep_pending_pauses(&tx, 1300, &mut vec![]).unwrap();
+        assert_eq!(task_detail(&tx, &t)["task"]["status"], "paused");
+        assert!(task_detail(&tx, &t)["task"]["leaseId"].is_null());
+        write(&tx, &root, "task.resume", p, 1400).unwrap();
+        assert_eq!(task_detail(&tx, &t)["task"]["status"], "assigned");
+        assert_eq!(swarm_state(&tx, "s").unwrap().0, "running");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn fail_active(

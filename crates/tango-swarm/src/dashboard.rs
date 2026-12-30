@@ -374,6 +374,8 @@ fn handle_connection(
     // through the authenticated, same-origin RPC endpoint below.
     if request.method == "GET" {
         let asset: Option<(&str, &[u8])> = match request.path.as_str() {
+            "/owner.js" => Some(("text/javascript", include_bytes!("owner.js"))),
+            "/owner.css" => Some(("text/css", include_bytes!("owner.css"))),
             "/hq.js" => Some(("text/javascript", include_bytes!("hq.js"))),
             "/hq-data.js" => Some(("text/javascript", include_bytes!("hq-data.js"))),
             "/hq-scene.js" => Some(("text/javascript", include_bytes!("hq-scene.js"))),
