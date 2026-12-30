@@ -113,6 +113,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "020_deliverable_idempotency",
         sql: include_str!("../../migrations/020_deliverable_idempotency.sql"),
     },
+    Migration {
+        version: 21,
+        name: "021_task_interrupts",
+        sql: include_str!("../../migrations/021_task_interrupts.sql"),
+    },
 ];
 
 pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;

@@ -14,6 +14,7 @@ use crate::store::{Store, StoreError};
 use crate::util::uuid_v4;
 
 pub(crate) mod direct;
+mod interrupt;
 
 const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
 const MAX_RECURSION_DEPTH: i64 = 3;
@@ -188,6 +189,8 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.setBudget"
             | "task.setMaxAttempts"
             | "task.retry"
+            | "task.pause"
+            | "task.resume"
             | "task.dispatch"
             | "task.progress"
             | "task.complete"
@@ -674,6 +677,7 @@ pub fn handle(
         "task.setBudget" => set_task_budget(tx, params, now_ms),
         "task.setMaxAttempts" => set_task_max_attempts(tx, params, now_ms),
         "task.retry" => retry_task(tx, params, now_ms),
+        "task.pause" | "task.resume" => interrupt::control(tx, params, now_ms, method == "task.resume"),
         "task.dispatch" => dispatch(tx, params, now_ms),
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
@@ -1781,6 +1785,7 @@ fn retry_exhausted_task_ids(tx: &Connection, swarm_id: &str) -> Result<Vec<Strin
         .prepare(
             "SELECT t.id FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
              WHERE t.swarm_id=?1 AND t.status='paused' \
+               AND NOT EXISTS (SELECT 1 FROM task_interrupts WHERE task_id=t.id) \
                AND t.attempt >= COALESCE(t.max_attempts, s.max_attempts) \
              ORDER BY t.created_at_ms ASC, t.id ASC",
         )
@@ -3715,8 +3720,17 @@ fn schedule_swarm_impl(
             ));
             continue;
         }
+        // A continuation must pass normal admission on the original member.
+        let continuation: Option<(String, bool)> = tx.query_row(
+            "SELECT l.member_id,i.resume AND l.status!='active' AND l.attempt=?2
+             FROM task_interrupts i JOIN task_leases l ON l.lease_id=i.lease_id WHERE i.task_id=?1",
+            params![task_id, attempt], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(internal)?;
+        if matches!(continuation, Some((_, false))) {
+            continue;
+        }
         let max_attempts = task_max_attempts.unwrap_or(swarm_max_attempts);
-        if attempt >= max_attempts {
+        if attempt >= max_attempts && continuation.is_none() {
             tx.execute(
                 "UPDATE tasks SET status='paused', updated_at_ms=?1 WHERE id=?2",
                 params![now_ms, task_id],
@@ -3877,8 +3891,8 @@ fn schedule_swarm_impl(
         };
         let members = members_collected;
         let chosen = members.into_iter().find(
-            |(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
-                if role == "user" {
+            |(id, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
+                if role == "user" || continuation.as_ref().is_some_and(|(owner, _)| owner != id) {
                     return false;
                 }
                 if *member_budget > 0.0 && member_spent >= member_budget {
@@ -3983,7 +3997,7 @@ fn schedule_swarm_impl(
             }
             continue;
         };
-        let new_attempt = attempt + 1;
+        let new_attempt = if continuation.is_some() { attempt } else { attempt + 1 };
         let next_token: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(fencing_token),0)+1 FROM task_leases",
@@ -4010,22 +4024,26 @@ fn schedule_swarm_impl(
             ],
         )
         .map_err(tx_err)?;
-        tx.execute(
-            "INSERT INTO task_attempts(task_id,member_id,attempt,reason,model,started_at_ms) \
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            params![
-                task_id,
-                member_id,
-                new_attempt,
-                if attempt == 0 { "initial" } else { "retry" },
-                member_model,
-                now_ms
-            ],
-        )
-        .map_err(tx_err)?;
+        if continuation.is_some() {
+            let message: Option<String> = tx.query_row(
+                "SELECT message_id FROM task_interrupts WHERE task_id=?1", [&task_id], |r| r.get(0),
+            ).map_err(internal)?;
+            tx.execute("DELETE FROM task_interrupts WHERE task_id=?1", [&task_id]).map_err(tx_err)?;
+            events.push(NewEvent::new("task.resumed", json!({
+                "swarmId":swarm_id,"taskId":task_id,"memberId":member_id,"leaseId":lease_id,
+                "messageId":message,"attempt":attempt,"workspaceRetained":true
+            })));
+        } else {
+            tx.execute(
+                "INSERT INTO task_attempts(task_id,member_id,attempt,reason,model,started_at_ms) \
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![task_id, member_id, new_attempt,
+                    if attempt == 0 { "initial" } else { "retry" }, member_model, now_ms],
+            ).map_err(tx_err)?;
+        }
         tx.execute(
             "UPDATE tasks SET status='assigned', assignee_member_id=?1, attempt=?2, lease_id=?3, \
-             updated_at_ms=?4 WHERE id=?5",
+             pause_requested_at_ms=NULL, updated_at_ms=?4 WHERE id=?5",
             params![member_id, new_attempt, lease_id, now_ms, task_id],
         )
         .map_err(tx_err)?;
@@ -4298,6 +4316,19 @@ struct ActiveLease {
 }
 
 fn validate_lease(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    fencing_token: i64,
+    now_ms: i64,
+) -> Result<ActiveLease, RpcError> {
+    let lease = validate_control_lease(tx, lease_id, fencing_token, now_ms)?;
+    if lease.task_status == "paused" {
+        return Err(conflict("task paused; only lease renewal checks and pause acknowledgement allowed"));
+    }
+    Ok(lease)
+}
+
+fn validate_control_lease(
     tx: &Transaction<'_>,
     lease_id: &str,
     fencing_token: i64,
@@ -4846,7 +4877,7 @@ fn renew_lease(
         .get("fencingToken")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
-    let lease = validate_lease(tx, lease_id, fencing_token, now_ms)?;
+    let lease = validate_control_lease(tx, lease_id, fencing_token, now_ms)?;
     let swarm_state_name: String = tx
         .query_row(
             "SELECT state FROM swarms WHERE id=?1",
@@ -6407,7 +6438,7 @@ fn pause_ack(
         .get("fencingToken")
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
-    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let lease = validate_control_lease(tx, lease_id, token, now_ms)?;
     let swarm_state_name: String = tx
         .query_row(
             "SELECT state FROM swarms WHERE id=?1",
@@ -6430,8 +6461,9 @@ fn pause_ack(
     let note = opt_str(object, "note").unwrap_or("");
     end_lease(tx, &lease.lease_id, "released", now_ms)?;
     tx.execute(
-        "UPDATE tasks SET status='paused', pause_requested_at_ms=NULL, lease_id=NULL, \
-         assignee_member_id=NULL, updated_at_ms=?1 WHERE id=?2",
+        "UPDATE tasks SET status='paused', pause_requested_at_ms=CASE WHEN EXISTS \
+         (SELECT 1 FROM task_interrupts WHERE task_id=?2) THEN pause_requested_at_ms END, \
+         lease_id=NULL, assignee_member_id=NULL, updated_at_ms=?1 WHERE id=?2",
         params![now_ms, lease.task_id],
     )
     .map_err(tx_err)?;
@@ -6472,8 +6504,10 @@ fn pause_ack(
             |r| r.get(0),
         )
         .map_err(internal)?;
-    let mut swarm_state_value = "pause_requested".to_string();
-    if remaining_active == 0
+    let mut swarm_state_value = swarm_state_name.clone();
+    if swarm_state_name != "pause_requested" {
+        interrupt::advance(tx, &lease.task_id, now_ms, &mut events)?;
+    } else if remaining_active == 0
         && !supervised_writers(tx, &lease.swarm_id)?
         && !active_writers(tx, &lease.swarm_id)?
     {
@@ -14555,6 +14589,7 @@ pub(crate) fn sweep_pending_pauses(
     now_ms: i64,
     events: &mut Vec<NewEvent>,
 ) -> Result<(), RpcError> {
+    interrupt::sweep(tx, now_ms, events)?;
     let pending: Vec<(String, Option<i64>)> = {
         let mut stmt = tx
             .prepare(
@@ -14725,6 +14760,67 @@ mod exhausted_retry_tests {
             lease["leaseId"].as_str().unwrap().to_string(),
             lease["fencingToken"].as_i64().unwrap(),
         )
+    }
+
+    #[test]
+    fn steer_serializes_ack_exit_and_timeout_without_touching_sibling() {
+        for timeout in [false, true] {
+            let (mut conn, root, dir) = setup();
+            let tx = conn.transaction().unwrap();
+            seed_swarm(&tx, "s", 1);
+            let member = add_member(&tx, &root, "s", "first");
+            let t = create_task(&tx, &root, "s", "one", json!({}), 1100);
+            add_member(&tx, &root, "s", "second");
+            let sibling = create_task(&tx, &root, "s", "two", json!({}), 1101);
+            let other = active_lease(&task_detail(&tx, &sibling));
+            let (lease, token) = active_lease(&task_detail(&tx, &t));
+            let fence = json!({"leaseId":lease,"fencingToken":token});
+            let writer = write(&tx, &root, "worker.writerBegin", json!({"swarmId":"s","taskId":t,"memberId":member,"leaseId":lease,"fencingToken":token}), 1200).unwrap().0;
+            let steer = json!({"swarmId":"s","recipientMemberId":member,"taskId":t,"kind":"steer","text":"check edge","idempotencyKey":"one"});
+            write(&tx, &root, "message.direct", steer.clone(), 1300).unwrap();
+            assert_eq!(write(&tx, &root, "message.direct", steer.clone(), 1301).unwrap().0["duplicate"], true);
+            let mut race = steer;
+            race["idempotencyKey"] = json!("two");
+            assert!(write(&tx, &root, "message.direct", race, 1302).is_err());
+            assert_eq!(write(&tx, &root, "lease.renew", fence.clone(), 1400).unwrap().0["pauseRequested"], true);
+            assert!(validate_broker_lease(&tx, &fence, "s", &member, Some(&t), 1400).is_err());
+            if timeout {
+                tx.execute("UPDATE task_leases SET expires_at_ms=1450 WHERE lease_id=?1", [&lease]).unwrap();
+                sweep_expired_leases(&tx, 1500, &mut vec![]).unwrap();
+            } else {
+                write(&tx, &root, "lease.pauseAck", fence.clone(), 1500).unwrap();
+            }
+            sweep_pending_pauses(&tx, 1600, &mut vec![]).unwrap();
+            assert_eq!(task_detail(&tx, &t)["task"]["status"], "paused");
+            write(&tx, &root, "worker.writerEnd", json!({"writerId":writer["writerId"]}), 1700).unwrap();
+            let after = task_detail(&tx, &t);
+            assert_eq!(after["task"]["attempt"], 1);
+            assert!(active_lease(&after).1 > token);
+            assert!(write(&tx, &root, "lease.renew", fence, 1800).is_err());
+            assert_eq!(active_lease(&task_detail(&tx, &sibling)), other);
+            let mut body = json!({"messages":[]});
+            assert_eq!(direct::inject(&tx, "s", &member, &t, None, &mut body).unwrap().len(), 1);
+            assert!(body.to_string().contains("check edge"));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn owner_pause_holds_until_explicit_resume() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "s", 1);
+        add_member(&tx, &root, "s", "first");
+        let t = create_task(&tx, &root, "s", "one", json!({}), 1100);
+        let p = json!({"swarmId":"s","taskId":t});
+        write(&tx, &root, "task.pause", p.clone(), 1200).unwrap();
+        sweep_pending_pauses(&tx, 1300, &mut vec![]).unwrap();
+        assert_eq!(task_detail(&tx, &t)["task"]["status"], "paused");
+        assert!(task_detail(&tx, &t)["task"]["leaseId"].is_null());
+        write(&tx, &root, "task.resume", p, 1400).unwrap();
+        assert_eq!(task_detail(&tx, &t)["task"]["status"], "assigned");
+        assert_eq!(swarm_state(&tx, "s").unwrap().0, "running");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn fail_active(
