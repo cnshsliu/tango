@@ -256,6 +256,10 @@ fn activity(data: &TuiData, rows: usize) -> Vec<String> {
             "task.stalled" | "task.stalled_escalated" => "No recent stage progress".into(),
             "lease.expired" => "Lease expired".into(),
             "deliverable.added" => format!("Delivered {}", text(p, "refUri")),
+            "swarm.pause_requested" | "swarm.paused" if p["requestedBy"].is_string() => {
+                let label = if kind == "swarm.paused" { "Paused" } else { "Pause requested" };
+                format!("{label} · {} via {} · {}", text(p, "requestedBy"), text(p, "source"), text(p, "reason"))
+            }
             "swarm.goal_updated" => format!("Goal updated · {}", text(p, "reason")),
             _ => format!("{} {}", kind.replace(['.', '_'], " "), text(p, "reason")),
         };
@@ -295,6 +299,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
     );
     let exhausted = data.swarm_detail.as_ref().map(|detail| &detail["swarm"])
         .filter(|swarm| swarm["state"] == "paused" && swarm["pauseReason"] == "attempts_exhausted"
+            && swarm["pauseDetail"]["pauseId"].is_null()
             && swarm["swarmId"].as_str() == data.selected_swarm_id().as_deref());
     if let Some(swarm) = exhausted {
         let task = swarm["pauseDetail"]["exhaustedTaskIds"][0].as_str().unwrap_or("see Tasks");
@@ -589,7 +594,13 @@ impl Action {
             }
             Self::Pause(pause, id) => {
                 let method = if pause { "swarm.pause" } else { "swarm.resume" };
-                match client.request(method, json!({ "swarmId": id })) {
+                let mut params = json!({"swarmId":id});
+                if pause {
+                    params["source"] = json!("tui");
+                    params["requestedBy"] = json!("tui-user");
+                    params["reason"] = json!("pause hotkey");
+                }
+                match client.request(method, params) {
                     Ok(result) => format!("{method} {} → {}", short(&id), text(&result, "state")),
                     Err(error) => format!("swarm action failed: {error}"),
                 }

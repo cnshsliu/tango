@@ -233,8 +233,22 @@ fn cli_swarm_control_workflow() {
     let out = run(&home, &root, &["swarm", "status", &swarm_id, "--json"]);
     let status: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(status["swarm"]["state"], "running");
-    let out = run(&home, &root, &["swarm", "pause", &swarm_id]);
+    let out = run(&home, &root, &["swarm", "pause", &swarm_id,"--by","operator","--reason","maintenance"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let detail = || c.request("swarm.get", json!({"swarmId":swarm_id})).unwrap()["swarm"]["pauseDetail"].clone();
+    assert_eq!(detail()["reason"],"maintenance");
+    c.request("swarm.resume",json!({"swarmId":swarm_id})).unwrap();
+    assert!(detail().is_null());
+    let out = Command::new(bin()).args(["swarm","pause",&swarm_id,"--root"]).arg(root.path())
+        .env("TANGO_HOME",&home).env("TANGO_SCHEDULED_TASK_NAME","budget-check")
+        .env("TANGO_SCHEDULED_SESSION_ID","run-123").output().unwrap();
+    assert!(out.status.success(),"{}",text(&out));
+    let d = detail();
+    assert_eq!(d["requestedBy"],"task:budget-check");
+    assert_eq!(d["source"],"scheduled-task");
+    assert_eq!(d["sessionId"],"run-123");
+    assert_eq!(d["transport"],"ipc");
     let out = run(&home, &root, &["swarm", "resume", &swarm_id]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
     let out = run(&home, &root, &["swarm", "tasks", &swarm_id, "--json"]);

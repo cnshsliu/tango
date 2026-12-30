@@ -122,6 +122,8 @@ pub enum Command {
     SwarmPause {
         root: Option<PathBuf>,
         swarm_id: String,
+        by: Option<String>,
+        reason: Option<String>,
     },
     SwarmLaunch {
         root: Option<PathBuf>,
@@ -326,7 +328,7 @@ USAGE:
     tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
     tango-swarm-runtime swarm list [--json] [--root <dir>]
     tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
-    tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
+    tango-swarm-runtime swarm pause <swarmId> [--by <name>] [--reason <text>] [--root <dir>]
     tango-swarm-runtime swarm resume <swarmId> [--root <dir>]
     tango-swarm-runtime swarm launch <swarmId> [--root <dir>]
     tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
@@ -940,7 +942,8 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 Ok(o) => o,
                 Err(e) => return ParseOutcome::UsageError(e),
             };
-            if let Err(e) = reject_unlisted_flags(&o, &[]) {
+            let allowed: &[&str] = if sub == "pause" { &["--by", "--reason"] } else { &[] };
+            if let Err(e) = reject_unlisted_flags(&o, allowed) {
                 return ParseOutcome::UsageError(e);
             }
             match o.positionals.as_slice() {
@@ -948,6 +951,8 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                     Command::SwarmPause {
                         root: o.root,
                         swarm_id: swarm_id.clone(),
+                        by: o.by,
+                        reason: o.reason,
                     }
                 } else if sub == "launch" {
                     Command::SwarmLaunch { root: o.root, swarm_id: swarm_id.clone() }

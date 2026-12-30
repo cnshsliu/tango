@@ -1831,6 +1831,12 @@ impl EngineCore {
                 }
             }
             _ if crate::collab::is_write_method(method) => {
+                let mut ipc_pause;
+                let params = if method == "swarm.pause" {
+                    ipc_pause = params.clone();
+                    if let Some(obj) = ipc_pause.as_object_mut() { obj.remove("_dashboard"); }
+                    &ipc_pause
+                } else { params };
                 match self.run_collab_write(method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
                     Err(error) => Handled::Response(Response::err(id, error)),
@@ -3389,6 +3395,16 @@ impl EngineCore {
                     ErrorCode::ShuttingDown,
                     "runtime is shutting down",
                 ));
+            }
+            if method == "swarm.pause" {
+                let mut p = params.clone();
+                if let Some(obj) = p.as_object_mut() {
+                    obj.insert("_dashboard".into(), json!(true));
+                    obj.insert("source".into(), json!("dashboard"));
+                    obj.insert("requestedBy".into(), json!("dashboard-user"));
+                    obj.remove("sessionId");
+                }
+                return self.run_collab_write(method, &p);
             }
             return self.run_collab_write(method, params);
         }

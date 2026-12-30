@@ -251,6 +251,17 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
         .expect("dashboard action must be audited");
     assert_eq!(decided["payload"]["decidedBy"], "dashboard-user");
 
+    let paused = post_rpc(port, &cookie, None, true, "swarm.pause", json!({
+        "swarmId":swarm_id,"source":"spoofed","requestedBy":"other","reason":"maintenance"
+    }));
+    assert_eq!(serde_json::from_str::<Value>(&paused.body).unwrap()["ok"],true);
+    let detail = c.request("swarm.get",json!({"swarmId":swarm_id})).unwrap();
+    let audit = &detail["swarm"]["pauseDetail"];
+    assert_eq!(audit["source"],"dashboard");
+    assert_eq!(audit["transport"],"dashboard");
+    assert_eq!(audit["requestedBy"],"dashboard-user");
+    c.request("swarm.resume",json!({"swarmId":swarm_id})).unwrap();
+
     // Dangerous runtime methods are not reachable from the dashboard allowlist.
     let res = post_rpc(port, &cookie, None, true, "runtime.shutdown", json!({}));
     assert_eq!(res.status, 403);

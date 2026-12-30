@@ -183,8 +183,10 @@ fn run_command(command: Command) -> i32 {
             swarm_id,
             json,
         } => run_swarm_status(root, &swarm_id, json),
-        Command::SwarmPause { root, swarm_id } => run_swarm_action(root, &swarm_id, "pause"),
-        Command::SwarmResume { root, swarm_id } => run_swarm_action(root, &swarm_id, "resume"),
+        Command::SwarmPause { root, swarm_id, by, reason } => run_swarm_action(
+            root, &swarm_id, "pause", json!({"requestedBy":by,"reason":reason}),
+        ),
+        Command::SwarmResume { root, swarm_id } => run_swarm_action(root, &swarm_id, "resume", json!({})),
         Command::SwarmLaunch { root, swarm_id } => match launch_team(root, &swarm_id) {
             Ok(result) => { print_json(&result, true); EXIT_OK }
             Err(reason) => { eprintln!("swarm launch: {reason}"); EXIT_ERROR }
@@ -2600,6 +2602,7 @@ fn run_rpc(cmd_root: Option<PathBuf>, method: &str, file: Option<String>) -> i32
             }
         }
     };
+    let params = if method == "swarm.pause" { label_pause(params, "cli-rpc") } else { params };
     match client.request(method, params) {
         Ok(result) => {
             print_json(&result, true);
@@ -3119,7 +3122,21 @@ fn run_swarm_status(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool
     }
 }
 
-fn run_swarm_action(cmd_root: Option<PathBuf>, swarm_id: &str, action: &str) -> i32 {
+fn label_pause(mut params: Value, source: &str) -> Value {
+    if let Ok(name) = std::env::var("TANGO_SCHEDULED_TASK_NAME") {
+        params["source"] = json!("scheduled-task");
+        params["requestedBy"] = json!(format!("task:{name}"));
+        params["sessionId"] = json!(std::env::var("TANGO_SCHEDULED_SESSION_ID").ok());
+    } else {
+        params["source"] = json!(source);
+        if params["requestedBy"].is_null() {
+            params["requestedBy"] = json!("cli-caller");
+        }
+    }
+    params
+}
+
+fn run_swarm_action(cmd_root: Option<PathBuf>, swarm_id: &str, action: &str, mut params: Value) -> i32 {
     let (_root, client) = match ensure_and_connect(cmd_root) {
         Ok(value) => value,
         Err((code, message)) => {
@@ -3128,7 +3145,9 @@ fn run_swarm_action(cmd_root: Option<PathBuf>, swarm_id: &str, action: &str) -> 
         }
     };
     let method = format!("swarm.{action}");
-    match client.request(&method, json!({ "swarmId": swarm_id })) {
+    params["swarmId"] = json!(swarm_id);
+    if action == "pause" { params = label_pause(params, "cli"); }
+    match client.request(&method, params) {
         Ok(result) => {
             print_json(&result, true);
             EXIT_OK

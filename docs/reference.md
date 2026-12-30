@@ -991,6 +991,7 @@ The ones tango reads (beyond the model keys above):
 | --- | --- |
 | `TANGO_HOME` | another tango home than `~/.tango` |
 | `TANGO_BIN` | the serve binary the TUI spawns, and the command a task worker is started with (default: this binary; the standalone `tango-serve` face uses `tango`) |
+| `TANGO_SCHEDULED_TASK_NAME`, `TANGO_SCHEDULED_SESSION_ID` | Scheduled Bash children carry the task name and session ID for attribution. Both `swarm pause` and `rpc swarm.pause` use them to record `source: scheduled-task` and `requestedBy: task:<name>`. These are labels, not credentials. |
 | `TANGO_TASK_LOCK_FD` | set by the scheduler on a task worker it started: the inherited descriptor that holds `~/.tango/locks/task-leader.lock` for the whole run |
 | `TANGO_TUI` | another TUI binary for an interactive launch |
 | `TANGO_RESUME`, `TANGO_MODE`, `TANGO_MODEL` | what a respawned serve opens (see "Serve protocol") |
@@ -1952,6 +1953,15 @@ heartbeat is missing/stale beyond the timeout) then `task.stalled_escalated` (wi
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
 
+**Pause audit.** `swarm.pause` accepts optional single-line `requestedBy`, `source`, `sessionId`
+and `reason` labels (160/64/128/512 characters; use non-sensitive descriptions). Runtime generates
+`pauseId` and `requestedAtMs`, records `transport` (`ipc` or `dashboard`), and carries the attribution
+through `swarm.pause_requested`, `swarm.pause_timeout` and `swarm.paused`, including descendants.
+`swarm.get` exposes `swarm.pauseDetail` while pending and paused. `audit.query` keeps history after
+resume. CLI `--by`/`--reason` are optional; missing reasons are `unspecified`, anonymous clients
+are `unknown`. Caller labels are not authenticated identities and never confer permission. Dashboard
+sets its own source; automatic retry exhaustion, upgrade and policy pauses identify the Runtime.
+
 **Cooperative pause and grace periods.** Without active writers, `swarm.pause {swarmId,graceMs?}`
 with zero or omitted grace revokes leases immediately. With a supervised worker or a registered
 writer anywhere in the subtree (even with zero grace), or `graceMs > 0` (≤ 86400000), the Swarm
@@ -2119,7 +2129,8 @@ tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--roo
 tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
 tango-swarm-runtime swarm list [--json] [--root <dir>]
 tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
-tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
+tango-swarm-runtime swarm pause <swarmId> [--by <name>] [--reason <text>] [--root <dir>]
+tango-swarm-runtime swarm resume <swarmId> [--root <dir>]
 tango-swarm-runtime swarm launch <swarmId> [--root <dir>]
 tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]

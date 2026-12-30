@@ -1765,6 +1765,7 @@ fn swarm_paused_for_exhausted(tx: &Transaction<'_>, swarm_id: &str) -> Result<bo
         .and_then(|detail| {
             detail
                 .get("reason")
+                .filter(|_| detail.get("pauseId").is_none())
                 .and_then(Value::as_str)
                 .map(|reason| reason == "attempts_exhausted")
         })
@@ -1933,6 +1934,7 @@ fn maybe_pause_exhausted_swarm(
     let hint = "Fix the failure, then call task.retry with an exhausted taskId to grant one attempt and resume. Launch missing workers with swarm launch. Resume alone cannot add attempts.";
     let detail = json!({
         "reason": "attempts_exhausted",
+        "requestedBy": "runtime", "source": "scheduler",
         "swarmId": swarm_id,
         "blockedReason": blocked_reason,
         "exhaustedTaskIds": exhausted,
@@ -1948,6 +1950,7 @@ fn maybe_pause_exhausted_swarm(
             "state": "paused",
             "revokedLeases": 0,
             "reason": "attempts_exhausted",
+            "requestedBy": "runtime", "source": "scheduler",
             "blockedReason": blocked_reason,
             "exhaustedTaskIds": detail["exhaustedTaskIds"],
             "actionRequired": "task.retry",
@@ -4126,17 +4129,13 @@ pub(crate) fn begin_upgrade_pauses(
             params![now_ms, deadline, id],
         )
         .map_err(tx_err)?;
-        events.push(NewEvent::new(
-            "swarm.pause_requested",
-            json!({
-                "swarmId": id,
-                "revokedLeases": 0,
-                "cooperative": true,
-                "graceMs": grace_ms,
-                "deadlineAtMs": deadline,
-                "reason": "runtime_upgrade",
-            }),
-        ));
+        let detail = json!({"pauseId":uuid_v4(),"requestedAtMs":now_ms,
+            "requestedBy":"runtime","source":"upgrade","reason":"runtime_upgrade"});
+        store_swarm_pause_detail(tx, id, &detail)?;
+        let mut payload = json!({"swarmId":id,"revokedLeases":0,"cooperative":true,
+            "graceMs":grace_ms,"deadlineAtMs":deadline});
+        payload.as_object_mut().unwrap().extend(detail.as_object().unwrap().clone());
+        events.push(NewEvent::new("swarm.pause_requested", payload));
     }
     Ok(ids)
 }
@@ -4166,6 +4165,7 @@ pub(crate) fn cancel_upgrade_pauses(
             params![now_ms, id],
         )
         .map_err(tx_err)?;
+        clear_swarm_pause_detail(tx, id)?;
         events.push(NewEvent::new(
             "swarm.pause_cancelled",
             json!({"swarmId": id, "cancelledAtMs": now_ms, "reason": "upgrade_drain_timeout"}),
@@ -5985,7 +5985,43 @@ fn supervised_writers(tx: &Transaction<'_>, swarm_id: &str) -> Result<bool, RpcE
     ).map_err(internal)
 }
 
+// Only persist the allowlisted audit fields, never the request body. Labels
+// supplied by a local client are attribution, not an authorization principal.
 fn pause_swarm(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let field = |key: &str, fallback: &str, max: usize| -> Result<String, RpcError> {
+        let s = opt_str(object, key).unwrap_or("").trim();
+        if s.chars().any(char::is_control) || s.chars().count() > max {
+            return Err(invalid(format!("{key} must be a single line of at most {max} characters")));
+        }
+        Ok(if s.is_empty() { fallback } else { s }.to_owned())
+    };
+    let mut detail = json!({
+        "pauseId": uuid_v4(), "requestedAtMs":now_ms,
+        "requestedBy":field("requestedBy", "unknown", 160)?,
+        "source":field("source", "rpc", 64)?,
+        "reason":field("reason", "unspecified", 512)?,
+        "sessionId":field("sessionId", "", 128)?,
+        "transport":if params["_dashboard"] == true { "dashboard" } else { "ipc" },
+    });
+    let (mut result, mut events) = apply_pause(tx, params, now_ms)?;
+    result["pauseId"] = detail["pauseId"].clone();
+    for event in &mut events {
+        if !matches!(event.kind.as_str(), "swarm.pause_requested" | "swarm.paused") { continue; }
+        detail["cascadedFrom"] = event.payload["cascadedFrom"].clone();
+        let id = event.payload["swarmId"].as_str().unwrap();
+        detail["swarmId"] = json!(id);
+        store_swarm_pause_detail(tx, id, &detail)?;
+        event.payload.as_object_mut().unwrap().extend(detail.as_object().unwrap().clone());
+    }
+    Ok((result, events))
+}
+
+fn apply_pause(
     tx: &Transaction<'_>,
     params: &Value,
     now_ms: i64,
@@ -6380,6 +6416,7 @@ fn finalize_cooperative_pause(
         params![now_ms, swarm_id],
     )
     .map_err(tx_err)?;
+    let first_pause_event = events.len();
     if timed_out {
         events.push(NewEvent::new(
             "swarm.pause_timeout",
@@ -6401,6 +6438,11 @@ fn finalize_cooperative_pause(
             "allAcknowledged": !timed_out,
         }),
     ));
+    if let Some(Value::Object(detail)) = load_swarm_pause_detail(tx, swarm_id)? {
+        for event in &mut events[first_pause_event..] {
+            event.payload.as_object_mut().unwrap().extend(detail.clone());
+        }
+    }
     Ok(revoked)
 }
 
@@ -7708,6 +7750,7 @@ fn set_goal(
             json!({
                 "swarmId": swarm_id,
                 "reason": "goal_permission_approval_required",
+                "requestedBy": "runtime", "source": "goal-policy", "changedBy": changed_by,
                 "requiredPermissions": required_permissions,
                 "revokedLeases": revocations,
             }),
@@ -7770,6 +7813,7 @@ fn set_goal(
                 json!({
                     "swarmId": swarm_id,
                     "reason": "goal_budget_approval_required",
+                    "requestedBy": "runtime", "source": "goal-policy", "changedBy": changed_by,
                     "estimatedCostCny": estimate,
                     "spentCny": spent,
                     "budgetCny": budget,
@@ -13446,7 +13490,7 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .optional()
         .map_err(internal)?
         .ok_or_else(|| not_found("swarm not found"))?;
-    let pause_detail = if swarm["state"] == "paused" {
+    let pause_detail = if matches!(swarm["state"].as_str(), Some("paused" | "pause_requested")) {
         load_swarm_pause_detail(conn, &swarm_id)?
     } else {
         None
@@ -14385,6 +14429,7 @@ pub(crate) fn sweep_expired_delegations(
                     "revokedLeases": 0,
                     "cascadedFrom": parent_id,
                     "reason": "delegation_deadline_exceeded",
+                    "requestedBy": "runtime", "source": "delegation-policy",
                 }),
             ));
         }

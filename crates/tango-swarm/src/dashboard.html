@@ -615,7 +615,7 @@ document.querySelectorAll('#tabs button').forEach(btn => btn.onclick = () => {
   renderChrome(); render();
 });
 document.getElementById('swarm-select').onchange = e => { state.swarmId = e.target.value || null; refresh(); };
-document.getElementById('pause-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.pause', { swarmId: state.swarmId }); refresh(); } };
+document.getElementById('pause-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.pause', { swarmId: state.swarmId, reason: 'dashboard pause button' }); refresh(); } };
 document.getElementById('resume-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.resume', { swarmId: state.swarmId }); refresh(); } };
 const dialog = document.getElementById('new-swarm-dialog');
 function populateTemplatePicker() {

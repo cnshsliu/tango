@@ -72,7 +72,13 @@ pub fn insert_event_with_id(
     now_ms: i64,
     ev: &NewEvent,
 ) -> Result<(u64, String), StoreError> {
-    let actor_json = serde_json::to_string(actor)
+    // Finalization may run on a later maintenance tick or worker ACK. Preserve
+    // the original caller for this event only, not the rest of its transaction.
+    let initiator = matches!(ev.kind.as_str(), "swarm.pause_requested" | "swarm.pause_timeout" | "swarm.paused")
+        .then(|| ev.payload["requestedBy"].as_str()).flatten()
+        .filter(|_| ev.payload["transport"].is_string())
+        .map(|id| Actor { kind: "client".into(), id: Some(id.to_string()) });
+    let actor_json = serde_json::to_string(initiator.as_ref().unwrap_or(actor))
         .map_err(|e| StoreError::Invalid(format!("actor serialize: {e}")))?;
     let payload_json = serde_json::to_string(&ev.payload)
         .map_err(|e| StoreError::Invalid(format!("payload serialize: {e}")))?;

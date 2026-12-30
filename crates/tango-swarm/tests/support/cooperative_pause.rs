@@ -99,6 +99,9 @@ fn cooperative_pause_keeps_lease_until_ack_or_timeout_and_can_be_cancelled() {
     assert!(paused["deadlineAtMs"].as_i64().unwrap() > 0);
     let still = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
     assert_eq!(still["swarm"]["state"], "pause_requested");
+    assert_eq!(still["swarm"]["pauseDetail"]["requestedBy"], "unknown");
+    assert_eq!(still["swarm"]["pauseDetail"]["reason"], "unspecified");
+    assert_eq!(still["swarm"]["pauseDetail"]["pauseId"], paused["pauseId"]);
     let task_during = c.request("task.get", json!({ "taskId": task_id })).unwrap();
     assert_eq!(task_during["task"]["status"], "assigned");
     assert_eq!(task_during["task"]["leaseId"], lease_id);
@@ -221,6 +224,8 @@ fn cooperative_pause_keeps_lease_until_ack_or_timeout_and_can_be_cancelled() {
     let child_state = c.request("swarm.get", json!({ "swarmId": child })).unwrap();
     // A descendant with no active leases/writers may finish its cooperative pause
     // before the parent's grace window is cancelled; both states must resume cleanly.
+    assert_eq!(child_state["swarm"]["pauseDetail"]["pauseId"], requested["pauseId"]);
+    assert_eq!(child_state["swarm"]["pauseDetail"]["cascadedFrom"], cancel_id);
     let child_now = child_state["swarm"]["state"].as_str().unwrap_or("");
     assert!(
         matches!(child_now, "pause_requested" | "paused"),
@@ -256,7 +261,9 @@ fn cooperative_pause_keeps_lease_until_ack_or_timeout_and_can_be_cancelled() {
     let (timeout_id, _m, timeout_task, timeout_lease, timeout_token) =
         setup_swarm(&c, "pause timeout");
     let requested = c
-        .request("swarm.pause", json!({ "swarmId": timeout_id, "graceMs": 120 }))
+        .request("swarm.pause", json!({ "swarmId": timeout_id, "graceMs": 120,
+            "requestedBy":"task:watchdog", "source":"scheduled-task", "reason":"budget guard",
+            "sessionId":"run-42", "pauseId":"not-trusted" }))
         .unwrap();
     assert_eq!(requested["state"], "pause_requested");
     assert!(wait_until(
@@ -287,6 +294,22 @@ fn cooperative_pause_keeps_lease_until_ack_or_timeout_and_can_be_cancelled() {
         .unwrap();
     assert_eq!(timeout_event["events"][0]["payload"]["timedOut"], true);
     assert_eq!(timeout_event["events"][0]["payload"]["revokedLeases"], 1);
+    let detail = c.request("swarm.get", json!({"swarmId":timeout_id})).unwrap();
+    let pause = &detail["swarm"]["pauseDetail"];
+    assert_eq!(pause["requestedBy"], "task:watchdog");
+    assert!(pause["pauseId"].is_string());
+    assert_ne!(pause["pauseId"], "not-trusted");
+    let audit = c.request("audit.query",json!({"swarmId":timeout_id,
+        "kinds":["swarm.pause_requested","swarm.pause_timeout","swarm.paused"]})).unwrap();
+    let rows = audit["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        assert_eq!(row["actor"]["id"], "task:watchdog");
+        assert_eq!(row["payload"]["source"], "scheduled-task");
+        assert_eq!(row["payload"]["reason"], "budget guard");
+        assert_eq!(row["payload"]["sessionId"], "run-42");
+        assert_eq!(row["payload"]["pauseId"], pause["pauseId"]);
+    }
     let _: Value = json!({"member": member});
 }
 
