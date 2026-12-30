@@ -797,6 +797,28 @@ pub fn recover_orphaned_processes(
             record.ended_at_ms = None;
             recovered.push(record);
         }
+        // A legacy pause may have stopped a managed loop without recording a
+        // resume marker. Recover only the exact stopped binding for that pause;
+        // never infer permission to start an orphan or an explicitly stopped loop.
+        tx.execute(
+            "INSERT OR IGNORE INTO runtime_meta(key,value)
+             SELECT 'paused_worker:' || m.id,p.id FROM swarm_members m
+             JOIN swarms s ON s.id=m.swarm_id JOIN supervised_processes p ON p.id=m.process_id
+             WHERE s.state='paused' AND s.pause_requested_at_ms IS NOT NULL
+             AND p.owner_id=m.id AND p.owner_kind='swarm_member' AND p.state='stopped'
+             AND p.ended_at_ms>=s.pause_requested_at_ms AND p.started_at_ms<=s.pause_requested_at_ms",
+            [],
+        )?;
+        // Repair pre-upgrade stale process IDs too, before the scheduler can
+        // mistake the last heartbeat of a dead loop for a ready worker.
+        tx.execute(
+            "UPDATE swarm_members SET process_id=NULL, last_heartbeat_ms=NULL, updated_at_ms=?1
+             WHERE process_id IS NOT NULL AND NOT EXISTS (
+               SELECT 1 FROM supervised_processes p WHERE p.id=swarm_members.process_id
+               AND p.owner_kind='swarm_member' AND p.owner_id=swarm_members.id
+               AND p.state IN ('starting','running'))",
+            params![now_ms],
+        )?;
         // A dispatched external action whose runtime died has an unknown outcome;
         // keep it blocked until verified instead of treating it as failed/retryable.
         let dispatched: Vec<(String, Option<String>, Option<String>, String)> = {

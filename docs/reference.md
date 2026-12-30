@@ -2193,7 +2193,15 @@ process through the cross-platform process-tree supervisor (default: current run
 `worker loop` mode), records its process row/ownership, rejects duplicate active workers for a
 member with `CONFLICT`, and broadcasts `process.starting`/`started` + `member.worker_started`;
 `worker stop {memberId,graceMs?}` stops the tree (`member.worker_stopped`), clears the member's
-process id, and `worker.list {swarmId}` shows members' supervised process ids. Managed worker
+process id, and `worker.list {swarmId}` shows members' supervised process ids. The process
+journal clears the matching member binding and heartbeat on exit, including forced pause stops;
+startup also repairs stale bindings from older versions. After a cooperative pause, `swarm.resume`
+queues replacement local implementer/tester `agent-loop` processes previously started by
+`swarm launch` in a software-delivery team. It does not replay arbitrary shell commands, stopped
+members or unknown orphan processes. `workersStarting` lists queued members, not confirmed
+heartbeats; `workersFailed` lists immediate scheduling failures. Check `worker.list` for a new
+process ID and heartbeat; asynchronous failures emit `member.worker_resume_failed`.
+Managed worker
 processes receive only a minimal sanitized environment (PATH/HOME/TMP/locale/OS system keys);
 host credential variables such as API keys are never inherited. Worker commands run inside an
 OS-enforced sandbox when available: macOS `sandbox-exec` (writes confined to worktree, common Git

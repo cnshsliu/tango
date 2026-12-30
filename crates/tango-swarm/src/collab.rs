@@ -6025,6 +6025,18 @@ fn pause_swarm(
                 params![now_ms, deadline_at_ms, id],
             )
             .map_err(tx_err)?;
+            // Remember only processes alive at the start of this pause. The
+            // engine validates the exact native loop shape before restoring it.
+            if current_state != "pause_requested" {
+                tx.execute(
+                    "INSERT OR REPLACE INTO runtime_meta(key,value)
+                     SELECT 'paused_worker:' || m.id, p.id FROM swarm_members m
+                     JOIN supervised_processes p ON p.owner_id=m.id AND p.owner_kind='swarm_member'
+                     WHERE m.swarm_id=?1 AND m.node_id IS NULL AND m.status IN ('idle','busy')
+                     AND p.state IN ('starting','running')",
+                    params![id],
+                ).map_err(tx_err)?;
+            }
             if id != swarm_id {
                 cascaded.push(id.clone());
             }

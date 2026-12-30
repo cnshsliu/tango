@@ -135,12 +135,56 @@ fn pause_waits_for_the_supervised_writer_tree_before_releasing_the_workspace() {
         c.request("runtime.status", json!({})).unwrap()["activeProcesses"],
         0
     );
+    let workers = c.request("worker.list", json!({"swarmId":swarm})).unwrap();
+    assert!(workers["workers"][0]["processId"].is_null(), "stale worker: {workers}");
     assert!(c.request("worker.spawn", spawn).is_err());
     c.request("swarm.resume", json!({"swarmId":swarm})).unwrap();
+    assert_eq!(c.request("runtime.status", json!({})).unwrap()["activeProcesses"], 0,
+        "resume must not replay arbitrary shell commands");
     assert_ne!(
         c.request("task.get", json!({"taskId":task})).unwrap()["task"]["leaseId"],
         lease["leaseId"]
     );
+}
+
+#[test]
+fn resume_restarts_only_the_managed_agent_loop_after_pause() {
+    let t = TestRoot::new("resume-agent");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let c = tango_swarm::client::ensure_runtime_with_binary(
+        &root, &SwarmConfig::default(), Some(&t.config_home()), Path::new(bin()),
+    ).unwrap();
+    struct Shutdown<'a>(&'a Client);
+    impl Drop for Shutdown<'_> {
+        fn drop(&mut self) { let _ = self.0.request("runtime.shutdown", json!({"graceMs":500})); }
+    }
+    let _guard = Shutdown(&c);
+    // No task: an idle loop can prove readiness without making a model request.
+    let created = c.request("swarm.create", json!({"goal":"resume fixture", "templateId":"software-delivery", "autoPlan":false})).unwrap();
+    let id = &created["swarmId"];
+    let mid = &created["template"]["members"][0]["memberId"];
+    let query = json!({"swarmId":id});
+    let member = || c.request("worker.list", query.clone()).unwrap()["workers"].as_array().unwrap()
+        .iter().find(|m| m["memberId"] == *mid).unwrap().clone();
+    let program = t.path.join(format!("tango{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(bin(), &program).unwrap();
+    let first = c.request("worker.spawn", json!({"swarmId":id,"memberId":mid,
+        "args":["worker","agent-loop","--root",root.path(),"--swarm",id,"--member",mid,"--program",program]})).unwrap();
+    assert!(wait_until(|| member()["lastHeartbeatMs"].is_number(), Duration::from_secs(5)));
+    c.request("swarm.pause",query.clone()).unwrap();
+    assert!(wait_until(|| c.request("swarm.get",query.clone()).unwrap()["swarm"]["state"]=="paused",Duration::from_secs(5)));
+    let paused = member();
+    assert!(paused["processId"].is_null() && paused["lastHeartbeatMs"].is_null(), "{paused}");
+    c.request("swarm.resume",query.clone()).unwrap();
+    assert!(wait_until(|| {
+        let m = member();
+        m["processId"].is_string() && m["processId"] != first["processId"] && m["lastHeartbeatMs"].is_number()
+    }, Duration::from_secs(5)), "resume did not restore worker: {}", member());
+    assert_eq!(c.request("runtime.status",json!({})).unwrap()["activeProcesses"],1);
+    c.request("worker.stop",json!({"memberId":mid})).unwrap();
+    c.request("swarm.pause",query.clone()).unwrap();
+    c.request("swarm.resume",query.clone()).unwrap();
+    assert!(member()["processId"].is_null());
 }
 
 #[test]

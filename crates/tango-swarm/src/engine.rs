@@ -234,12 +234,6 @@ pub struct BackupJobSuccess {
     pub database_bytes: u64,
 }
 
-pub struct WorkerSpawnSuccess {
-    pub swarm_id: String,
-    pub member_id: String,
-    pub process: SpawnedProcess,
-}
-
 pub struct WorkerStopSuccess {
     pub swarm_id: String,
     pub member_id: String,
@@ -318,7 +312,9 @@ pub enum JobOutcome {
         result: Result<UpgradeState, RpcError>,
     },
     SpawnWorker {
-        result: Result<WorkerSpawnSuccess, RpcError>,
+        swarm_id: String,
+        member_id: String,
+        result: Result<SpawnedProcess, RpcError>,
     },
     StopWorker {
         result: Result<WorkerStopSuccess, RpcError>,
@@ -607,6 +603,55 @@ pub fn is_mutating_method(method: &str) -> bool {
         || method.starts_with("remote.")
         || crate::delivery::is_write_method(method)
         || matches!(method, "worker.spawn" | "worker.stop")
+}
+
+/// Consume pause markers in the resume transaction. Only the exact local
+/// `swarm launch` invocation is resumable; never replay arbitrary programs,
+/// shell commands, custom arguments or environment from the process journal.
+fn resumable_workers(tx: &Transaction<'_>, root: &SwarmRoot, sid: &str) -> Result<Vec<Value>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT m.id,p.spec_json FROM swarm_members m
+         JOIN runtime_meta r ON r.key='paused_worker:' || m.id
+         JOIN supervised_processes p ON p.id=r.value AND p.owner_id=m.id
+         JOIN swarms s ON m.swarm_id=s.id
+         WHERE m.swarm_id=?1 AND s.template_id='software-delivery'
+         AND m.status='idle' AND m.node_id IS NULL AND m.role IN ('implementer','tester')
+         AND p.owner_kind='swarm_member' AND p.state IN ('stopped','exited')
+         AND NOT EXISTS(SELECT 1 FROM supervised_processes newer
+             WHERE newer.owner_kind=p.owner_kind AND newer.owner_id=m.id AND newer.rowid>p.rowid)"
+    )?;
+    let mut workers = Vec::new();
+    let exe = std::env::current_exe().ok();
+    for row in stmt.query_map(params![sid], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))? {
+        let (mid, raw) = row?;
+        let Ok(spec) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(program) = spec["args"][9].as_str() else { continue };
+        let program_path = std::path::Path::new(program);
+        let tango_name = format!("tango{}", std::env::consts::EXE_SUFFIX);
+        if !program_path.is_absolute() || program_path.file_name() != Some(tango_name.as_ref()) {
+            continue;
+        }
+        let args = json!(["worker","agent-loop","--root",root.path(),"--swarm",sid,"--member",mid,"--program",program]);
+        if exe.as_ref().is_some_and(|path| spec["program"] == json!(path))
+            && spec["args"] == args && spec["cwd"] == json!(root.path())
+        {
+            workers.push(json!({"swarmId":sid,"memberId":mid,"args":args}));
+        }
+    }
+    tx.execute("DELETE FROM runtime_meta WHERE key IN (
+        SELECT 'paused_worker:' || id FROM swarm_members WHERE swarm_id=?1)", params![sid])?;
+    Ok(workers)
+}
+
+fn clear_worker_binding(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::Result<()> {
+    // A delayed exit/stop must never clear the replacement's identity or heartbeat.
+    tx.execute(
+        "UPDATE swarm_members SET process_id=NULL, last_heartbeat_ms=NULL, updated_at_ms=?2
+         WHERE process_id=?1 AND id=(SELECT owner_id FROM supervised_processes
+         WHERE id=?1 AND owner_kind='swarm_member')",
+        params![id, now],
+    )?;
+    Ok(())
 }
 
 pub struct Engine;
@@ -1760,7 +1805,7 @@ impl EngineCore {
                     }),
                 ))
             }
-            "worker.spawn" => match self.start_worker_spawn(conn, id, params) {
+            "worker.spawn" => match self.start_worker_spawn(Some((conn, id)), params) {
                 Ok(()) => Handled::Deferred,
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
@@ -2271,6 +2316,13 @@ impl EngineCore {
                         "UPDATE supervised_processes SET pid=?1, boot_key=?2, state='running' WHERE id=?3",
                         params![pid as i64, boot_key, id],
                     )?;
+                    // Publish ownership with the journal transition, not in the
+                    // asynchronous spawn reply (a short-lived child may already exit).
+                    tx.execute(
+                        "UPDATE swarm_members SET process_id=?1, updated_at_ms=?2 WHERE id=(
+                            SELECT owner_id FROM supervised_processes WHERE id=?1 AND owner_kind='swarm_member')",
+                        params![id, now],
+                    )?;
                     Ok(((), vec![event]))
                 })
                 .map(|_| ())
@@ -2302,6 +2354,7 @@ impl EngineCore {
                         "UPDATE supervised_processes SET state=?1, ended_at_ms=?2, exit_json=?3 WHERE id=?4",
                         params![state.as_str(), ended_at_ms, exit_json, id],
                     )?;
+                    clear_worker_binding(tx, &id, now)?;
                     Ok(((), vec![event]))
                 })
                 .map(|_| ())
@@ -2323,6 +2376,7 @@ impl EngineCore {
                         "UPDATE supervised_processes SET state='unknown' WHERE id=?1",
                         params![id],
                     )?;
+                    clear_worker_binding(tx, &id, now)?;
                     Ok(((), vec![event]))
                 })
                 .map(|_| ())
@@ -2400,6 +2454,7 @@ impl EngineCore {
             self.active.remove(&(conn_id, request_id.clone()));
         }
         let mut shutdown_for_upgrade = false;
+        let internal_spawn = pending.request_id.is_none() && matches!(&outcome, JobOutcome::SpawnWorker { .. });
 
         match outcome {
             JobOutcome::Backup { result } => {
@@ -2518,12 +2573,10 @@ impl EngineCore {
                     }
                 }
             },
-            JobOutcome::SpawnWorker { result } => match result {
+            JobOutcome::SpawnWorker { swarm_id, member_id, result } => match result {
                 Ok(success) => {
-                    let process_id = success.process.id.clone();
-                    let pid = success.process.pid;
-                    let swarm_id = success.swarm_id.clone();
-                    let member_id = success.member_id.clone();
+                    let process_id = success.id;
+                    let pid = success.pid;
                     let event = NewEvent::new(
                         "member.worker_started",
                         json!({
@@ -2533,16 +2586,7 @@ impl EngineCore {
                             "pid": pid,
                         }),
                     );
-                    let member_for_update = member_id.clone();
-                    let process_for_update = process_id.clone();
-                    let now = now_ms();
-                    let updated = self.commit_write(Actor::runtime(), now, move |tx| {
-                        tx.execute(
-                            "UPDATE swarm_members SET process_id=?1, updated_at_ms=?2 WHERE id=?3",
-                            params![process_for_update, now, member_for_update],
-                        )?;
-                        Ok(((), vec![event]))
-                    });
+                    let updated = self.commit_event(Actor::runtime(), event, now_ms());
                     let response = match updated {
                         Ok(_) => Response::ok(
                             pending.request_id.clone().unwrap_or_default(),
@@ -2565,6 +2609,12 @@ impl EngineCore {
                     {
                         let _ = conn
                             .respond_by_id(request_id, Response::err(request_id.clone(), error));
+                    } else {
+                        let _ = self.commit_event(Actor::runtime(), NewEvent::new(
+                            "member.worker_resume_failed",
+                            json!({"swarmId":swarm_id,"memberId":member_id,
+                                "reason":"worker restart failed; check worker.list and run swarm launch"}),
+                        ), now_ms());
                     }
                 }
             },
@@ -2584,15 +2634,7 @@ impl EngineCore {
                             "outcome": outcome,
                         }),
                     );
-                    let member_for_update = success.member_id.clone();
-                    let now = now_ms();
-                    let _ = self.commit_write(Actor::runtime(), now, move |tx| {
-                        tx.execute(
-                            "UPDATE swarm_members SET process_id=NULL, updated_at_ms=?1 WHERE id=?2",
-                            params![now, member_for_update],
-                        )?;
-                        Ok(((), vec![event]))
-                    });
+                    let _ = self.commit_event(Actor::runtime(), event, now_ms());
                     if let (Some(conn), Some(request_id)) =
                         (pending.conn.as_ref(), pending.request_id.as_ref())
                     {
@@ -2981,7 +3023,7 @@ impl EngineCore {
         if pending.mutating {
             self.shared.mutation_finished();
         }
-        if pending.request_id.is_some() {
+        if pending.request_id.is_some() || internal_spawn {
             self.shared.request_finished();
         }
         if shutdown_for_upgrade {
@@ -3377,6 +3419,7 @@ impl EngineCore {
         let policy = self.risk_policy.clone();
         let root = self.root.clone();
         let mut rpc_error: Option<RpcError> = None;
+        let mut restore = Vec::new();
         let result = self
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
@@ -3388,7 +3431,13 @@ impl EngineCore {
                     crate::reports::write(tx, &root, method, params, now, &policy)
                 };
                 match outcome {
-                    Ok((value, events)) => Ok((value, events)),
+                    Ok((value, events)) => {
+                        for event in events.iter().filter(|e| e.kind == "swarm.resumed") {
+                            let Some(sid) = event.payload["swarmId"].as_str() else { continue };
+                            restore.extend(resumable_workers(tx, &root, sid)?);
+                        }
+                        Ok((value, events))
+                    }
                     Err(error) => {
                         rpc_error = Some(error);
                         Err(StoreError::Invalid("collaboration rejected".into()))
@@ -3396,8 +3445,31 @@ impl EngineCore {
                 }
             });
         match result {
-            Ok((value, records)) => {
+            Ok((mut value, records)) => {
                 self.broadcast(&records);
+                // The journal needs the engine thread, so queue these jobs only
+                // after commit and never wait for child startup on this thread.
+                if !restore.is_empty() {
+                    let mut starting = Vec::new();
+                    let mut failed = Vec::new();
+                    for worker in restore {
+                        if self.shared.is_draining() || !self.shared.try_start_request() {
+                            failed.push(worker["memberId"].clone());
+                            continue;
+                        }
+                        self.shared.mutation_started();
+                        match self.start_worker_spawn(None, &worker) {
+                            Ok(()) => starting.push(worker["memberId"].clone()),
+                            Err(_) => {
+                                self.shared.mutation_finished();
+                                self.shared.request_finished();
+                                failed.push(worker["memberId"].clone());
+                            }
+                        }
+                    }
+                    value["workersStarting"] = json!(starting);
+                    value["workersFailed"] = json!(failed);
+                }
                 if matches!(method, "archive.prune" | "team.delete") {
                     let gc_now = now_ms();
                     let root_for_gc = self.root.clone();
@@ -3463,8 +3535,7 @@ impl EngineCore {
 
     fn start_worker_spawn(
         &mut self,
-        conn: &ConnectionHandle,
-        request_id: &str,
+        request: Option<(&ConnectionHandle, &str)>,
         params: &Value,
     ) -> Result<(), RpcError> {
         let object = params
@@ -3622,9 +3693,9 @@ impl EngineCore {
         self.pending_jobs.insert(
             job_id,
             PendingJob {
-                conn_id: Some(conn.id()),
-                conn: Some(conn.clone()),
-                request_id: Some(request_id.to_string()),
+                conn_id: request.map(|(conn, _)| conn.id()),
+                conn: request.map(|(conn, _)| conn.clone()),
+                request_id: request.map(|(_, id)| id.to_string()),
                 cancel: None,
                 backup: false,
                 mutating: true,
@@ -3636,15 +3707,10 @@ impl EngineCore {
             .spawn(move || {
                 let result = supervisor
                     .spawn("swarm_member", &member_id, spec)
-                    .map(|process| WorkerSpawnSuccess {
-                        swarm_id,
-                        member_id,
-                        process,
-                    })
                     .map_err(|error| {
                         RpcError::new(ErrorCode::Internal, format!("worker spawn failed: {error}"))
                     });
-                let outcome = JobOutcome::SpawnWorker { result };
+                let outcome = JobOutcome::SpawnWorker { swarm_id, member_id, result };
                 let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
             });
         if let Err(error) = spawned {
