@@ -106,7 +106,20 @@ function go(path) {
   }
   navigate();
 }
+const demoSize = $('demo-size');
+demoSize.onchange = () => {
+  const { id, type, ref } = route();
+  if (id !== DEMO) return;
+  // Retain a selected desk without reopening a dismissed monitor or board.
+  const path = ['agent', 'screen'].includes(type) && ref
+    ? `${base(DEMO)}/agent/${encodeURIComponent(ref)}`
+    : base(DEMO);
+  history.replaceState(null, '', path);
+  for (const key of ['results', 'title', 'details', 'links']) $(key).replaceChildren();
+  navigate();
+};
 function navigate() {
+  demoSize.hidden = route().id !== DEMO;
   dismiss();
   lastPath = null;
   overhead = null;
@@ -134,7 +147,7 @@ function directoryEntries() {
   const result = destinations(swarms, bundles);
   result.push({
     label: '演示办公室',
-    detail: 'DEMO · 三人团队示例，不产生费用',
+    detail: `DEMO · ${demoSize.value} 人团队示例，不产生费用`,
     path: '/hq/demo',
     alert: false,
   });
@@ -158,7 +171,13 @@ function preview(r) {
     ['Kai', 'Tester', '验证移动端布局', ['运行视口测试', '检查溢出与触控区域', '验证语言切换']],
     ['Nora', 'Reviewer', '审阅变更', ['核对修改范围', '等待测试报告']],
   ];
-  roster = samples.map(([name, role, title, lines], i) => ({
+  demoSize.hidden = false;
+  const count = Number(demoSize.value);
+  for (let i = 4; i <= count; i++) {
+    const [, role, title, lines] = samples[(i - 1) % 3];
+    samples.push([`A${String(i).padStart(2, '0')}`, role, `${title} · ${i}`, lines]);
+  }
+  roster = samples.slice(0, count).map(([name, role, title, lines], i) => ({
     name,
     role,
     memberId: String(i + 1),
@@ -171,7 +190,14 @@ function preview(r) {
     swarm: { goal: '示例项目 · 创作工作台', state: 'DEMO' },
     tasks: roster.map((m) => m.task),
   });
-  if (room?.id !== DEMO) build(r, 'demo');
+  // A removed destination may also be revisited through browser history.
+  if ((['agent', 'screen'].includes(r.type) && !roster.some((m) => m.memberId === r.ref)) ||
+      (r.type === 'task' && !roster.some((m) => m.task.taskId === r.ref))) {
+    history.replaceState(null, '', base(DEMO));
+    r = route();
+  }
+  const layout = `demo-${count}`;
+  if (room?.layout !== layout) build(r, layout);
   entries = directoryEntries();
   room.update.forEach((update) => update());
   updateDock(r);
@@ -483,6 +509,11 @@ function floorPlan() {
   board.id = 'floor-board';
   const door = button('入口', () => go(base(room.id)));
   door.id = 'floor-door';
+  // Keep the end buttons in the margins as the demo gains desk rows.
+  if (room.id === DEMO) {
+    board.style.top = '20px';
+    door.style.top = 'calc(100% - 20px)';
+  }
   const marker = document.createElement('span');
   marker.id = 'locator';
   grid.append(board, door, marker);

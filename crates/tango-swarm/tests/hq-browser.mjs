@@ -91,10 +91,61 @@ try {
   assert.equal(new URL(page.url()).pathname, '/hq/demo/agent/3');
   await page.keyboard.press('Alt+ArrowLeft');
   await page.waitForURL('**/demo/board');
+  await page.waitForSelector('#record[open]');
+  await page.keyboard.press('Escape');
+  await page.click('#floor-door');
+  const size = page.locator('#demo-size');
+  assert.equal(await size.inputValue(), '3');
+  const sizes = ['1', '3', '6', '8', '12', '16', '32'];
+  assert.deepEqual(await size.locator('option').evaluateAll((opts) => opts.map((o) => o.value)), sizes);
+  const checkSize = async (value) => {
+    await size.selectOption(value);
+    const n = Number(value);
+    assert.equal(await page.locator('#floor [data-seat]').count(), n);
+    assert.deepEqual(await page.evaluate(async () => {
+      const { Engine } = await import('/hq-engine.js');
+      const scene = Engine.LastCreatedScene;
+      return [
+        scene.transformNodes.filter((node) => node.name.startsWith('hq_person_')).length,
+        scene.meshes.filter((mesh) => mesh.name === 'seat').length,
+        scene.meshes.filter((mesh) => mesh.name.startsWith('电脑 · ')).length,
+      ];
+    }), [n, n, n]);
+    await page.keyboard.press('Tab');
+    assert.equal(await page.locator('#results [data-dest]').count(), n);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('m');
+    for (const type of ['agent', 'screen'])
+      assert.equal(await page.locator(`[data-dest^="/hq/demo/${type}/"]`).count(), n);
+    await page.keyboard.press('Escape');
+  };
+  const checkMap = async () => {
+    const clear = await page.locator('#floor-grid button').evaluateAll((buttons) => {
+      const boxes = buttons.map((b) => b.getBoundingClientRect());
+      return boxes.every((a, i) => a.width && a.height && boxes.slice(i + 1).every((b) =>
+        a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top));
+    });
+    assert.ok(clear, 'floor destinations must not overlap');
+  };
+  for (const value of sizes) await checkSize(value);
+  await checkMap();
+  await shot('office-32');
+  await page.click('[data-seat="32"]');
+  await page.waitForURL('**/demo/agent/32');
+  await page.waitForFunction(() => document.querySelector('#aim').textContent.includes('32'));
+  await page.keyboard.press('f');
+  await page.waitForSelector('#record[open]');
+  assert.match(await page.innerText('#title'), /32/);
+  await page.keyboard.press('Escape');
+  await checkSize('1');
+  assert.equal(new URL(page.url()).pathname, '/hq/demo');
+  assert.equal(await page.locator('dialog[open]').count(), 0);
   assert.equal(calls, 0, 'demo must not contact Runtime');
   await page.goto(host + '/hq/swarm/sw-test/screen/m-test');
   await page.waitForSelector('#record[open]');
   assert.match(await page.innerText('#details'), /Running QA/);
+  assert.ok(await size.isHidden());
+  assert.equal(await page.locator('#floor [data-seat]').count(), 1);
   offline = true;
   await page.waitForFunction(() => document.querySelector('#live').textContent === 'OFFLINE');
   assert.doesNotMatch(await page.innerText('#details'), /工作中/);
@@ -116,6 +167,13 @@ try {
   await page.click('#floor-toggle');
   await page.waitForSelector('#floor [data-seat="2"]');
   await shot('mobile');
+  await size.selectOption('32');
+  await checkMap();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+  await shot('mobile-32');
+  await page.click('[data-seat="32"]');
+  await page.waitForURL('**/demo/agent/32');
+  assert.ok(await page.locator('#floor-grid').isHidden());
   assert.deepEqual(errors, []);
   console.log('HQ browser checks passed');
 } finally {
