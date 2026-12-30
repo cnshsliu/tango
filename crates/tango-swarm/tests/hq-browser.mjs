@@ -155,6 +155,8 @@ try {
   assert.deepEqual(await cameraPosition(), entrance, 'removed monitor returns to entrance');
   // Back now targets the removed desk, including its saved 32-person camera pose.
   await page.goBack();
+  // goBack resolves at the stale URL, before popstate's replaceState reaches Playwright.
+  await page.waitForURL(host + '/hq/demo');
   assert.equal(new URL(page.url()).pathname, '/hq/demo');
   assert.deepEqual(await cameraPosition(), entrance, 'stale history cannot restore a removed desk');
   assert.equal(await page.locator('dialog[open]').count(), 0);
