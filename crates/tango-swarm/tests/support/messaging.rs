@@ -47,6 +47,51 @@ fn owner_mail_is_scoped_durable_and_not_a_worker() {
     srv.wait().unwrap();
 }
 
+#[test]
+fn discussion_freezes_audience_and_versions_owner_decisions() {
+    let t = TestRoot::new("discussion");
+    let root = SwarmRoot::at(&t.path);
+    let start = || RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    let sid = c.request("swarm.create", json!({"goal":"discuss"})).unwrap()["swarmId"].clone();
+    let member = |name| c.request("member.add",json!({"swarmId":sid,"role":"implementer","name":name})).unwrap()["memberId"].clone();
+    let a = member("a");
+    let b = member("b");
+    let task = c.request("task.create",json!({"swarmId":sid,"title":"topic"})).unwrap()["taskId"].clone();
+    let post = |p| c.request("message.discuss",p);
+    let meeting = json!({"swarmId":sid,"taskId":task,"goalVersion":1,"kind":"meeting","memberIds":[a,b],"text":"why?","idempotencyKey":"ask"});
+    for (field, value) in [("memberIds",json!([a,a])),("memberIds",json!([a,"foreign"])),("taskId",json!("bad")),("goalVersion",json!(2)),("actor",json!("owner"))] {
+        let mut bad = meeting.clone();
+        bad[field] = value;
+        assert!(post(bad).is_err());
+    }
+    let first = post(meeting.clone()).unwrap();
+    assert_eq!(first["version"],1);
+    member("late");
+    let broadcast = post(json!({"swarmId":sid,"goalVersion":1,"kind":"broadcast","text":"hello","idempotencyKey":"all"})).unwrap();
+    assert_eq!(broadcast["recipientCount"],3);
+    let mut decision = json!({"swarmId":sid,"goalVersion":1,"kind":"decision","threadId":first["threadId"],"expectedVersion":1,"text":"ship","idempotencyKey":"decide"});
+    assert_eq!(post(decision.clone()).unwrap()["recipientCount"],2);
+    decision["text"] = json!("hold");
+    assert!(post(decision.clone()).is_err());
+    decision["idempotencyKey"] = json!("revise");
+    assert!(post(decision.clone()).is_err());
+    decision["expectedVersion"] = json!(2);
+    assert_eq!(post(decision).unwrap()["version"],3);
+    c.request("runtime.shutdown",json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    assert_eq!(c.request("message.discuss",meeting).unwrap()["duplicate"],true);
+    let rows = c.request("message.list",json!({"swarmId":sid,"taskId":task})).unwrap();
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.len(),6);
+    assert!(rows.iter().all(|m| m["receipt"]=="queued" && m["payload"]["threadId"]==first["threadId"]));
+    c.request("runtime.shutdown",json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
