@@ -163,6 +163,10 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     let js = http(port, "GET /hq.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     assert!(js.headers.contains("javascript") && js.body.contains("/hq-data.js"));
     assert!(js.body.contains("/owner.js") && js.body.contains("人工工位") && js.body.contains("会议桌"));
+    assert!(js.body.contains("/hq-console.js") && js.body.contains("KeyC"));
+    let console = http(port, "GET /hq-console.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert!(console.headers.contains("javascript") && !console.body.contains(&token));
+    assert!(console.body.contains("swarm.define") && console.body.contains("resource.status"));
     let owner = http(port, "GET /owner.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     assert!(owner.headers.contains("javascript") && !owner.body.contains(&token));
     for method in ["message.direct", "message.discuss", "task.humanTakeover", "task.handback"] {
@@ -272,6 +276,28 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     assert_eq!(audit["transport"],"dashboard");
     assert_eq!(audit["requestedBy"],"dashboard-user");
     c.request("swarm.resume",json!({"swarmId":swarm_id})).unwrap();
+
+    // HQ uses only the authenticated proxy, including the read-only preview.
+    let rpc = |method, params| {
+        let res = post_rpc(port, &cookie, None, true, method, params);
+        let value: Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(value["ok"], true, "{method}: {value}");
+        value["result"].clone()
+    };
+    let mut definition = rpc("swarm.define", json!({"goal":"HQ test", "acceptance":[{"text":"proof"}]}))["definition"].clone();
+    assert_eq!(rpc("swarm.list", json!({}))["swarms"].as_array().unwrap().len(), 1);
+    definition["autonomy"] = json!("supervised");
+    definition["budgetCny"] = json!(10);
+    let id = rpc("swarm.create", definition)["swarmId"].clone();
+    let scope = json!({"swarmId":id});
+    assert_eq!(rpc("coordinator.status", scope.clone())["state"], "running");
+    rpc("swarm.setBudget", json!({"swarmId":id,"budgetCny":15,"reason":"test","changedBy":"dashboard-user"}));
+    assert_eq!(rpc("budget.status", scope.clone())["budgetCny"], 15.0);
+    rpc("swarm.pause", json!({"swarmId":id,"reason":"维护"}));
+    assert_eq!(rpc("swarm.get", scope.clone())["swarm"]["pauseReason"], "维护");
+    assert_eq!(rpc("swarm.resume", scope.clone())["state"], "running");
+    assert_eq!(rpc("swarm.cancel", scope)["state"], "cancelled");
+    assert_eq!(post_rpc(port, &cookie, None, true, "worker.spawn", json!({})).status, 403);
 
     // Dangerous runtime methods are not reachable from the dashboard allowlist.
     let res = post_rpc(port, &cookie, None, true, "runtime.shutdown", json!({}));

@@ -1,0 +1,229 @@
+// HQ panels share the existing authenticated transport, never a separate RPC bridge.
+const modes = { guarded: '防护', supervised: '监督', autonomous: '自主' };
+const states = { running: '运行中', paused: '已暂停', pause_requested: '暂停中', completed: '已完成', cancelled: '已取消' };
+const state = s => states[s.state] || s.state;
+const json = value => JSON.stringify(value, null, 2);
+const money = n => n === 0 ? '不限额' : `¥${n}`;
+function budget(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) throw Error('请填写正数硬预算（元）');
+  return n;
+}
+function reason(value) {
+  const text = value?.trim();
+  if (!text || /[\x00-\x1f\x7f]/.test(text) || [...text].length > 512) throw Error('请填写单行原因，最多 512 字');
+  return text;
+}
+export function createArgs(definition, autonomy, value) {
+  if (!Object.hasOwn(modes, autonomy)) throw Error('请明确选择权限模式');
+  if (!definition?.goal || !definition.acceptance?.length) throw Error('缺少目标或验收标准，请重新预览');
+  const args = { autonomy, budgetCny: budget(value), creationSource: 'hq' };
+  // Copy the reviewed plan, not grants or arbitrary fields from declarative inputs.
+  for (const key of ['goal', 'acceptance', 'projectRoot', 'baseRef', 'templateId', 'templateVersion',
+    'topology', 'maxMembers', 'maxConcurrency', 'maxAttempts', 'autoPlan', 'autoTeam', 'mode', 'tasks']) {
+    if (Object.hasOwn(definition, key)) args[key] = definition[key];
+  }
+  return args;
+}
+function snapshot({ swarmId, state, goalVersion, budgetCny }) {
+  if (!swarmId || swarmId === 'hq-preview') throw Error('演示或无效项目不可写');
+  return { swarmId, state, goalVersion, budgetCny };
+}
+export function projectAction(s, kind, value, note) {
+  const target = snapshot(s);
+  const params = { swarmId: target.swarmId };
+  switch (kind) {
+    case 'pause': params.reason = reason(value); break;
+    case 'resume': case 'cancel': break;
+    case 'setBudget':
+      params.budgetCny = budget(value);
+      if (params.budgetCny < s.spentCny) throw Error('预算不能低于已花费金额');
+      params.changedBy = 'dashboard-user';
+      params.reason = reason(note);
+      break;
+    default: throw Error('未知项目操作');
+  }
+  return { target, method: `swarm.${kind}`, params };
+}
+export async function submit(action, rpc, live) {
+  const { target, method, params } = action;
+  const check = () => { if (!live()) throw Error('连接或场景已改变，请重新打开控制台'); };
+  check();
+  if (target) {
+    const scope = { swarmId: target.swarmId };
+    const { swarm } = await rpc('swarm.get', scope);
+    if (json(snapshot(swarm)) !== json(target)) throw Error('项目已变更，请刷新后重新确认');
+    if (method === 'approval.decide') {
+      const { approvals } = await rpc('approval.list', scope);
+      if (!approvals.some(a => a.swarmId === target.swarmId && a.approvalId === params.approvalId && a.status === 'pending'))
+        throw Error('审批已变更，请刷新');
+    }
+  } else await rpc('runtime.status');
+  check();
+  return rpc(method, params);
+}
+
+function el(tag, text = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+function field(label, type = 'text') {
+  const node = el(type === 'textarea' ? type : 'input');
+  if (type !== 'textarea') node.type = type;
+  if (type === 'number') node.step = 'any';
+  node.placeholder = label;
+  node.setAttribute('aria-label', label);
+  return node;
+}
+// One scene-local modal. Async transitions disable all actions until completion;
+// closing/navigating invalidates pending checks before they can dispatch a write.
+export function managementPanel(title, live) {
+  const dialog = el('dialog'), body = el('div'), error = el('p'), close = el('button', '关闭');
+  dialog.className = 'owner-tools hq-panel';
+  dialog.setAttribute('aria-label', title);
+  error.setAttribute('role', 'alert');
+  dialog.append(close, el('h2', title), error, body);
+  document.body.append(dialog);
+  close.onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.showModal();
+  const active = () => dialog.open && live();
+  async function run(fn) {
+    if (body.inert) return;
+    if (!active()) {
+      error.textContent = '已断线或切换场景，请重新打开。';
+      return;
+    }
+    error.textContent = '正在请求 Runtime…';
+    body.inert = true;
+    try {
+      await fn();
+      error.textContent = '';
+    } catch (e) {
+      error.textContent = `操作失败：${e.message}。若连接中断，请刷新核对结果后再操作。`;
+    } finally {
+      body.inert = false;
+      if (!active()) {
+        body.inert = true;
+        error.textContent = '已断线或切换场景，请重新打开。';
+      }
+      dialog.scrollTop = 0;
+    }
+  }
+  function button(label, fn) {
+    const b = el('button', label);
+    b.onclick = () => run(fn);
+    return b;
+  }
+  return { body, active, button, run, show: (...nodes) => body.replaceChildren(...nodes) };
+}
+
+export function openConsole({ rpc, refresh, live, enter }, id) {
+  const { body, active, button, run, show } = managementPanel('总裁室 · 项目控制台', live);
+  const p = text => el('p', text);
+  const home = () => button('全部项目', overview);
+  const visit = id => button('进入办公室', () => enter(id));
+  async function overview() {
+    const [{ swarms }, g, rt] = await Promise.all([rpc('swarm.list'), rpc('resource.status'), rpc('runtime.status')]);
+    const local = g.localResources;
+    show(button('刷新', overview), button('新建项目', create), el('h3', `全局资源 · ${swarms.length} 个项目`),
+      p(`进程 ${rt.activeProcesses} · 租约 ${g.activeLeases}/${g.globalMaxConcurrency || '∞'} · 排队 ${g.queuedTasks}${g.globalCapacityReached ? ' · 并发已满' : ''}`));
+    if (local) body.append(p([['CPU 核', local.cpuCores], ['内存 MB', local.memoryMb], ['GPU', local.gpuCount]]
+      .map(([name, d]) => `${name} ${d.reserved}/${d.quota || '∞'}`).join(' · ') + (local.quotaLimited ? ' · 配额已满' : '')));
+    for (const s of swarms) body.append(el('hr'), p(`${s.goal}\n${s.swarmId} · ${state(s)} · 已用 ¥${s.spentCny} / ${money(s.budgetCny)}`),
+      button('管理与诊断', () => project(s.swarmId)), visit(s.swarmId));
+  }
+  function confirm(action, title, summary, back) {
+    show(el('h3', `确认${title}？`), p(summary), p(`提交参数\n${json(action.params)}`),
+      button('返回修改', back), button(`确认${title}`, async () => {
+        // Never replay an ambiguous write (e.g. response lost after creation).
+        show(home(), p('正在核对目标并提交，请勿重复操作。'));
+        let result;
+        try {
+          result = await submit(action, rpc, active);
+        } catch (e) {
+          show(home(), p(`${title} · ${summary}`));
+          if (action.target) body.append(button('重新读取项目', () => project(action.target.swarmId)));
+          throw e;
+        }
+        refresh();
+        const sid = action.target?.swarmId || result.swarmId;
+        show(el('h3', `已提交：${title}`), p(`${sid} · ${result.state ? state(result) : result.status || money(result.budgetCny)}`),
+          home(), button('查看项目', () => project(sid)), visit(sid));
+        if (result.workerAction) body.append(p('项目已启动，工作进程尚需独立授权启动；本面板不启动进程。'));
+      }));
+  }
+  function create() {
+    const goal = field('项目目标', 'textarea'), criteria = field('验收标准（一行一项）', 'textarea');
+    const root = field('项目根目录（可选）'), base = field('基准引用（可选）'), template = field('模板 ID（留空自动推荐）');
+    const edit = () => show(home(), el('h3', '新建项目'), goal, criteria, root, base, template, button('只读预览', async () => {
+      const args = { goal: goal.value.trim(), acceptance: criteria.value.split('\n').map(s => s.trim()).filter(Boolean).map(text => ({ text })) };
+      if (!args.goal) throw Error('请填写目标');
+      for (const [k, input] of Object.entries({ projectRoot: root, baseRef: base, templateId: template }))
+        if (input.value.trim()) args[k] = input.value.trim();
+      const preview = await rpc('swarm.define', args);
+      const mode = el('select'), amount = field('硬预算（元）', 'number');
+      mode.setAttribute('aria-label', '权限模式');
+      mode.add(new Option('请选择权限模式', ''));
+      for (const [key, name] of Object.entries(modes)) mode.add(new Option(`${name} · ${key}`, key));
+      const review = () => show(button('修改目标', edit), el('h3', '只读预览 · 尚未创建'),
+        p(`团队：${preview.template?.roles?.map(r => r.role).join('、') || '需手动添加成员'}\n建议预算 ¥${preview.suggestedBudgetCny}`),
+        p(preview.warnings.join('\n')), p(`目标、验收、限制与计划\n${json(preview.definition)}`),
+        p('权限与硬预算须明确指定。不会额外授予工具权限、跳过审批或启动工作进程。'), mode, amount,
+        button('创建并启动', () => confirm({ method: 'swarm.create', params: createArgs(preview.definition, mode.value, amount.value) },
+          '创建并启动', '项目将进入运行态，可能开始调度并消耗预算。', review)));
+      review();
+    }));
+    edit();
+  }
+  async function project(swarmId) {
+    const scope = { swarmId };
+    const [{ swarm: s, tasks }, b, c, { approvals }] = await Promise.all(
+      ['swarm.get', 'budget.status', 'coordinator.status', 'approval.list'].map(method => rpc(method, scope)));
+    if ([s, b, c].some(row => row.swarmId !== swarmId)) throw Error('项目不匹配');
+    const summary = `${s.goal}\n${swarmId} · ${state(s)} · ${s.autonomy} · 已用 ¥${b.spentCny} / ${money(b.budgetCny)}`;
+    const note = field('暂停或调整预算原因'), amount = field('新硬预算（元）', 'number');
+    const review = (action, title) => confirm(action, title, summary, render);
+    const activity = async () => {
+      const { lastEventSeq } = await rpc('runtime.status');
+      const { events } = await rpc('audit.query', { ...scope, afterSeq: Math.max(0, lastEventSeq - 500), limit: 500 });
+      show(button('返回项目', render), button('刷新', activity), el('h3', '近期审计 · ' + swarmId));
+      if (!events.length) body.append(p('最近 500 条全局事件中无此项目记录'));
+      for (const event of events.reverse()) {
+        const details = el('details');
+        details.append(el('summary', `#${event.seq} · ${event.kind}`), p(json(event.payload)));
+        body.append(details);
+      }
+    };
+    const render = () => {
+      show(home(), button('刷新', () => project(swarmId)), visit(swarmId), button('近期审计', activity), el('h3', '项目诊断'), p(summary),
+        p(`预留 ¥${b.reservedBudgetCny} · 剩余 ${b.remainingCny < 0 ? '不限额' : `¥${b.remainingCny}`} · 租约 ${c.activeLeases}/${s.maxConcurrency}\n待调度 ${c.pendingTasks} · 活跃 ${c.activeTasks} · 完成 ${c.completedTasks} · 失败或暂停 ${c.failedTasks}`),
+        p([s.pauseReason, s.blockedReason, ...(s.pauseDetail?.exhaustedTaskIds || []),
+          ...tasks.filter(t => ['blocked', 'failed', 'paused'].includes(t.status)).map(t => `${t.status} · ${t.title} · ${t.taskId}`)].filter(Boolean).join('\n')));
+      if (!['completed', 'cancelled'].includes(s.state)) {
+        body.append(note);
+        if (s.state === 'running') body.append(button('暂停', () => review(projectAction(s, 'pause', note.value), '暂停')));
+        if (['paused', 'pause_requested'].includes(s.state)) body.append(button('恢复', () => review(projectAction(s, 'resume'), '恢复调度')));
+        body.append(button('取消项目', () => review(projectAction(s, 'cancel'), '取消项目并撤销租约（不可恢复）')),
+          amount, button('调整预算', () => review(projectAction(s, 'setBudget', amount.value, note.value), '调整预算')));
+      }
+      body.append(el('h3', `审批中心 · ${approvals.length} 项`));
+      for (const a of approvals.filter(a => a.swarmId === swarmId)) {
+        const detail = `${a.kind} · ${a.status} · ${a.approvalId}\n申请人 ${a.requestedBy || '—'} · 任务 ${a.taskId || '—'}\n${json(a.subject)}`;
+        body.append(p(detail));
+        if (a.status !== 'pending') continue;
+        const why = field('审批理由');
+        body.append(why, ...[true, false].map(approved => {
+          const label = approved ? '批准' : '拒绝';
+          return button(label, () => confirm({ target: snapshot(s), method: 'approval.decide',
+            params: { approvalId: a.approvalId, approved, decidedBy: 'dashboard-user', reason: reason(why.value) } },
+            label, `${summary}\n${detail}`, render));
+        }));
+      }
+    };
+    render();
+  }
+  show(home());
+  run(id ? () => project(id) : overview);
+}

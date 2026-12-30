@@ -35,7 +35,11 @@ try {
     if (offline) return r.abort();
     const { method } = r.request().postDataJSON();
     const data = {
-      'runtime.status': { lastEventSeq: 1 },
+      'runtime.status': { lastEventSeq: 1, activeProcesses: 0 },
+      'resource.status': { activeLeases: 0, queuedTasks: 2, globalMaxConcurrency: 3 },
+      'coordinator.status': { swarmId: swarm.swarmId, pendingTasks: 2 },
+      'budget.status': { swarmId: swarm.swarmId, budgetCny: 5, spentCny: 2.5 },
+      'swarm.define': { definition: { goal: '新项目', acceptance: [{ text: '完成' }] }, warnings: [], suggestedBudgetCny: 10 },
       'swarm.list': { swarms: [swarm] },
       'approval.list': { approvals: [] },
       'swarm.get': {
@@ -180,6 +184,28 @@ try {
   await page.click('[data-dest="/hq/ceo"]');
   await page.waitForFunction(() => document.querySelector('#place').textContent.includes('总裁室'));
   await shot('ceo');
+  await page.keyboard.press('c');
+  const panel = page.locator('.hq-panel[open]');
+  const press = name => panel.getByRole('button', { name, exact: true }).click();
+  await panel.getByText(/排队 2/).waitFor();
+  await press('管理与诊断');
+  await panel.getByLabel('暂停或调整预算原因').fill('维护');
+  await press('暂停');
+  await panel.getByText(/确认暂停？/).waitFor();
+  assert.match(await panel.innerText(), /sw-test/);
+  await press('返回修改');
+  await press('全部项目');
+  await press('新建项目');
+  await panel.getByLabel('项目目标').fill('新项目');
+  await press('只读预览');
+  await press('创建并启动');
+  await panel.getByText(/请明确选择权限模式/).waitFor();
+  await panel.getByLabel('权限模式').selectOption('guarded');
+  await panel.getByLabel('硬预算（元）').fill('5');
+  await press('创建并启动');
+  await panel.getByText(/确认创建并启动？/).waitFor();
+  await page.keyboard.press('Escape');
+  assert.equal(new URL(page.url()).pathname, '/hq/ceo');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(host + '/hq/demo');
   await page.waitForFunction(() => document.querySelector('#live').textContent.includes('DEMO'));

@@ -377,6 +377,7 @@ fn handle_connection(
             "/owner.js" => Some(("text/javascript", include_bytes!("owner.js"))),
             "/owner.css" => Some(("text/css", include_bytes!("owner.css"))),
             "/hq.js" => Some(("text/javascript", include_bytes!("hq.js"))),
+            "/hq-console.js" => Some(("text/javascript", include_bytes!("hq-console.js"))),
             "/hq-data.js" => Some(("text/javascript", include_bytes!("hq-data.js"))),
             "/hq-scene.js" => Some(("text/javascript", include_bytes!("hq-scene.js"))),
             "/hq-engine.js" => Some(("text/javascript", include_bytes!("../vendor/hq-engine.js.gz"))),
