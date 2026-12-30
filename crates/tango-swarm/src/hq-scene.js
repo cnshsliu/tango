@@ -2189,6 +2189,21 @@ export function buildRoom(B, scene, options = {}) {
     persons.push(makePerson(desk, i, dx, dz));
   }
 
+  for (const { x, z, meeting } of opt.stations || []) {
+    blocks.push({ x1: x - 1.4, x2: x + 1.4, z1: z - 1.2, z2: z + 1.1 });
+    if (meeting) {
+      addBox(M.woodWarm, 2.45, 0.08, 1.15, x, 0.72, z);
+      for (const side of [-1, 1]) {
+        addBox(M.metalBlack, 0.12, 0.68, 0.84, x + side * 0.92, 0.34, z);
+        addBox(M.woodDark, 2.1, 0.42, 0.35, x, 0.21, z + side * 0.9);
+      }
+    } else {
+      buildDesk(x, z, 0, makeRng(7331));
+      buildChair(x - 0.57, z - 0.64, 1);
+    }
+    addBox(M.metalBlack, 0.14, 0.26, 0.1, x, 0.85, z + 0.06);
+    addBox(M.metalBlack, 1.61, 0.94, 0.06, x, 1.28, z + 0.04);
+  }
   placeMainFurniture();
   placePedestal();
   placePlants();

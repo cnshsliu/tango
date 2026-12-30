@@ -17,7 +17,10 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use serde_json::{json, Value};
 use tango_swarm::client::{Client, EventStream, StreamItem};
 
+mod owner;
+
 pub struct TuiData {
+    desk: Option<owner::Desk>,
     pub swarms: Vec<Value>,
     pub selected_swarm: usize,
     pub swarm_detail: Option<Value>,
@@ -36,6 +39,7 @@ pub struct TuiData {
 impl Default for TuiData {
     fn default() -> Self {
         Self {
+            desk: None,
             swarms: Vec::new(),
             selected_swarm: 0,
             swarm_detail: None,
@@ -262,6 +266,7 @@ fn activity(data: &TuiData, rows: usize) -> Vec<String> {
 }
 
 pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
+    if let Some(desk) = &data.desk { return desk.render(width, height); }
     let tabs = truncate(&tab_bar(data.view, width), width);
     if height < 2 { return vec![tabs; height]; }
     let mut lines: Vec<String> = Vec::new();
@@ -417,7 +422,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
     } else {
         lines.push(truncate(
             &format!(
-                "q quit · Tab/1-4 view · ↑↓/jk select · p pause/resume · a approve · d deny · r refresh  {}",
+                "q quit · h owner · Tab/1-4 · ↑↓/jk · p pause/resume · a approve · d deny · r refresh  {}",
                 data.status
             ),
             width,
@@ -615,7 +620,16 @@ fn handle_key(client: &Client, data: &mut TuiData, code: KeyCode, modifiers: Key
         }
         return false;
     }
+    if let Some(desk) = &mut data.desk {
+        if code == KeyCode::Esc { data.desk = None; } else { desk.key(client, code); }
+        return false;
+    }
     match code {
+        KeyCode::Char('h') => {
+            if let Some(id) = data.selected_swarm_id() {
+                data.desk = Some(owner::Desk::open(client, id));
+            }
+        }
         KeyCode::Char('q') | KeyCode::Char('Q') => return true,
         KeyCode::Esc => {
             if data.confirm.is_some() {
@@ -757,6 +771,31 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_commands_pin_scope_and_require_writer_confirmation() {
+        let bundle = json!({"swarm":{"swarmId":"s","goalVersion":3},"owner":{"memberId":"owner:s"},
+            "members":[{"memberId":"m"},{"memberId":"n"}],
+            "tasks":[{"taskId":"t","assigneeMemberId":"m"}]});
+        let mut desk = owner::Desk::new(bundle, vec![json!({"senderMemberId":"owner:s","recipientMemberId":"m",
+            "receipt":"queued","payload":{"threadId":"th","version":2,"goalVersion":3}})]);
+        let (method, args) = desk.parse("steer 1 change direction").unwrap();
+        assert_eq!(method, "message.direct");
+        assert_eq!(args["taskId"], "t");
+        assert_eq!(args["recipientMemberId"], "m");
+        assert_eq!(desk.parse("meeting 1,2 why").unwrap().1["memberIds"], json!(["m","n"]));
+        assert_eq!(desk.parse("decision 1 yes").unwrap().1["expectedVersion"], 2);
+        assert!(desk.parse("review 1 done").is_err());
+        assert!(desk.parse("chat 1").is_err());
+        assert!(desk.parse("steer 1").is_err());
+        assert!(desk.parse("meeting 1,2").is_err());
+        desk.pack = json!({"swarmId":"other","taskId":"t","version":5,"endedAtMs":null});
+        assert!(desk.parse("review 1 CLOSED done").is_err());
+        desk.pack["swarmId"] = json!("s");
+        assert!(desk.parse("review 1 done").is_err());
+        assert_eq!(desk.parse("review 1 CLOSED done").unwrap().1["version"], 5);
+        assert!(desk.parse("approval.decide 1 yes").is_err());
+    }
 
     #[test]
     fn activity_summarizes_selected_swarm_and_retains_raw_events() {

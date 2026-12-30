@@ -138,6 +138,11 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
         "criticalPath",
         "task-detail",
         "member-detail",
+        "data-owner-chat",
+        "owner-desk",
+        "owner-meeting",
+        "confirm(`Approve",
+        "confirm(`Deny",
         "message-table",
         "handoff-table",
         "budget-adjust-btn",
@@ -157,6 +162,12 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     }
     let js = http(port, "GET /hq.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     assert!(js.headers.contains("javascript") && js.body.contains("/hq-data.js"));
+    assert!(js.body.contains("/owner.js") && js.body.contains("人工工位") && js.body.contains("会议桌"));
+    let owner = http(port, "GET /owner.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert!(owner.headers.contains("javascript") && !owner.body.contains(&token));
+    for method in ["message.direct", "message.discuss", "task.humanTakeover", "task.handback"] {
+        assert!(owner.body.contains(method));
+    }
     let engine = http(port, "GET /hq-engine.js HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     assert_eq!(engine.status, 200);
     assert!(engine.headers.contains("Content-Encoding: gzip"));

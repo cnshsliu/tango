@@ -2215,6 +2215,16 @@ before the child starts. The startup response must name the same `leaseId` and a
 `expiresAtMs`; an empty response, missing/mismatched identity, or non-extending expiry is rejected
 instead of being mistaken for a successful renewal.
 
+In the interactive Swarm TUI press `h` for the selected project's owner console. Use bare
+one-based numbers from the displayed member (M), task (T) and owner post (P) lists:
+`chat M text`, `supplement T text`, `steer T text`, `meeting M,M text`, `broadcast text`,
+`decision P text`, `pause T`, `resume T`, `take T`, `show T`, or
+`review|partial|plan|abandon T CLOSED note`. For example, `meeting 1,3 What is blocked?`.
+Enter previews writes; F2 submits, Backspace edits, Esc exits; ↑/↓ scroll. `refresh` reloads
+receipts and indices, `show T` reloads the package. Read commands need no confirmation.
+`take` calls `task.humanTakeover`; `CLOSED` confirms all writers are stopped for a versioned
+`task.handback`. Neither a discussion decision nor a handback approves a pending action.
+
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates
 the labels on narrow terminals, keeps the selected row visible (`↑↓`/`j k`), and supports

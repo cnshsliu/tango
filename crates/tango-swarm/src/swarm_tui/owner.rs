@@ -1,0 +1,205 @@
+//! Modal owner console. Indices and versions stay pinned until an explicit refresh.
+use super::*;
+use tango_swarm::util::uuid_v4;
+
+pub(super) struct Desk {
+    bundle: Value,
+    mail: Vec<Value>,
+    pub(super) pack: Value,
+    input: String,
+    status: String,
+    scroll: usize,
+    retry: Option<(Value, String)>,
+    pending: Option<(&'static str, Value)>,
+}
+
+fn index(s: &str) -> Option<usize> {
+    s.parse::<usize>().ok()?.checked_sub(1)
+}
+
+impl Desk {
+    pub(super) fn new(bundle: Value, mut mail: Vec<Value>) -> Self {
+        mail.sort_by_key(|m| std::cmp::Reverse(m["createdAtMs"].as_i64()));
+        Self { bundle, mail, pack: Value::Null, input: String::new(), status: String::new(),
+            scroll: 0, retry: None, pending: None }
+    }
+
+    pub(super) fn open(client: &Client, id: String) -> Self {
+        let args = json!({"swarmId":id});
+        match client.request("swarm.get", args.clone()).and_then(|b| {
+            client.request("message.list", args).map(|m| Self::new(b, m["messages"].as_array().cloned().unwrap_or_default()))
+        }) {
+            Ok(desk) => desk,
+            Err(e) => {
+                let mut desk = Self::new(json!({"swarm":{"swarmId":id}}), vec![]);
+                desk.status = format!("Unavailable: {e}");
+                desk
+            }
+        }
+    }
+
+    fn posts(&self) -> impl Iterator<Item = &Value> {
+        self.mail.iter().filter(|m| m["senderMemberId"] == self.bundle["owner"]["memberId"])
+    }
+
+    pub(super) fn parse(&self, line: &str) -> Result<(&'static str, Value), &'static str> {
+        let (kind, rest) = line.trim().split_once(' ').ok_or("Missing target or text")?;
+        let rest = rest.trim();
+        let (target, body) = rest.split_once(' ').unwrap_or((rest, ""));
+        let swarm = &self.bundle["swarm"];
+        if self.bundle["owner"]["memberId"] != format!("owner:{}", text(swarm,"swarmId")) {
+            return Err("Owner unavailable; refresh first");
+        }
+        if matches!(kind, "chat" | "supplement" | "steer" | "meeting" | "decision") && body.trim().is_empty() {
+            return Err("Missing message text");
+        }
+        let mut args = json!({"swarmId":swarm["swarmId"]});
+        let member = |s: &str| index(s).and_then(|i| self.bundle["members"][i]["memberId"].as_str()).ok_or("Unknown member number");
+        let task = || index(target).and_then(|i| self.bundle["tasks"].get(i)).ok_or("Unknown task number");
+        match kind {
+            "chat" | "supplement" | "steer" => {
+                let recipient = if kind == "chat" { member(target)? } else {
+                    args["taskId"] = task()?["taskId"].clone();
+                    task()?["assigneeMemberId"].as_str().ok_or("No assignee")?
+                };
+                args["recipientMemberId"] = json!(recipient);
+                args["kind"] = json!(kind);
+                args["text"] = json!(body.trim());
+                Ok(("message.direct", args))
+            }
+            "meeting" | "broadcast" | "decision" => {
+                args["goalVersion"] = swarm["goalVersion"].clone();
+                args["kind"] = json!(kind);
+                args["text"] = json!(if kind == "broadcast" { rest } else { body.trim() });
+                if kind == "meeting" {
+                    args["memberIds"] = json!(target.split(',').map(member).collect::<Result<Vec<_>, _>>()?);
+                } else if kind == "decision" {
+                    let post = index(target).and_then(|i| self.posts().nth(i)).ok_or("Unknown post number")?;
+                    let p = &post["payload"];
+                    if !p["threadId"].is_string() || p["goalVersion"] != swarm["goalVersion"] {
+                        return Err("Select a current discussion post");
+                    }
+                    args["threadId"] = p["threadId"].clone();
+                    args["expectedVersion"] = p["version"].clone();
+                }
+                Ok(("message.discuss", args))
+            }
+            "pause" | "resume" | "take" | "show" if body.is_empty() => {
+                args["taskId"] = task()?["taskId"].clone();
+                let method = match kind {
+                    "pause" => "task.pause",
+                    "resume" => "task.resume",
+                    "take" => "task.humanTakeover",
+                    _ => return Ok(("task.get", json!({"taskId":args["taskId"]}))),
+                };
+                Ok((method, args))
+            }
+            "review" | "partial" | "plan" | "abandon" => {
+                let (closed, note) = body.split_once(' ').unwrap_or((body, ""));
+                if closed != "CLOSED" || self.pack["swarmId"] != swarm["swarmId"] || self.pack["taskId"] != task()?["taskId"] || !self.pack["endedAtMs"].is_null() {
+                    return Err("show task first; type CLOSED only after stopping all writers");
+                }
+                Ok(("task.handback", json!({"swarmId":swarm["swarmId"],"taskId":self.pack["taskId"],
+                    "version":self.pack["version"],"editorClosed":true,"outcome":kind,"note":note})))
+            }
+            _ => Err("Unknown owner command"),
+        }
+    }
+
+    pub(super) fn key(&mut self, client: &Client, code: KeyCode) {
+        match code {
+            KeyCode::Up => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll += 1,
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::Char(c) if self.pending.is_none() => self.input.push(c),
+            KeyCode::Backspace => { self.pending = None; self.input.pop(); }
+            KeyCode::Enter if self.pending.is_none() => {
+                if self.input.trim() == "refresh" {
+                    *self = Self::open(client, text(&self.bundle["swarm"], "swarmId"));
+                    return;
+                }
+                match self.parse(&self.input) {
+                    Ok(("task.get", args)) => self.send(client, "task.get", args),
+                    Ok(request) => { self.pending = Some(request); self.scroll = 0; }
+                    Err(e) => self.status = e.into(),
+                }
+            }
+            KeyCode::F(2) => {
+                if let Some((method, args)) = self.pending.take() { self.send(client, method, args); }
+            }
+            _ => (),
+        }
+    }
+
+    fn send(&mut self, client: &Client, method: &str, mut args: Value) {
+        if method.starts_with("message.") {
+            if self.retry.as_ref().map(|r| &r.0) != Some(&args) {
+                self.retry = Some((args.clone(), uuid_v4()));
+            }
+            args["idempotencyKey"] = json!(self.retry.as_ref().unwrap().1);
+        }
+        let result = match client.request(method, args) {
+            Ok(v) => v,
+            Err(e) => { self.status = e.to_string(); return; }
+        };
+        self.input.clear();
+        self.scroll = 0;
+        if method == "task.get" {
+            self.pack = result["humanHandoff"].clone();
+            self.status = format!("Task {} · {}", result["task"]["status"], if self.pack.is_null() {"no package"} else {"package below"});
+        } else {
+            *self = Self::open(client, text(&self.bundle["swarm"], "swarmId"));
+            if method == "task.humanTakeover" { self.pack = result; }
+            self.status = format!("{method} accepted · {}", self.status);
+        }
+    }
+
+    pub(super) fn render(&self, width: usize, height: usize) -> Vec<String> {
+        let mut rows = vec![];
+        let mut add = |s: String| {
+            let mut line = String::new();
+            let mut cells = 0;
+            for c in s.chars() {
+                let w = c.width().unwrap_or(1);
+                if cells + w > width { rows.push(std::mem::take(&mut line)); cells = 0; }
+                line.push(if c.is_control() {' '} else {c});
+                cells += w;
+            }
+            rows.push(line);
+        };
+        if let Some((method, args)) = &self.pending {
+            add(format!("{method} {args}"));
+        } else {
+            add(format!("Owner · {} · goal v{}", self.bundle["swarm"]["swarmId"], self.bundle["swarm"]["goalVersion"]));
+            add("chat M text | supplement T text | steer T text (interrupt & continue)".into());
+            add("meeting M,M text | broadcast text | decision P text (not approval)".into());
+            add("pause T | resume T | take T (after exit) | show T | refresh".into());
+            add("review/partial/plan/abandon T CLOSED note · stop all writers first".into());
+            if !self.pack.is_null() { add(self.pack.to_string()); }
+            for (i,m) in self.bundle["members"].as_array().into_iter().flatten().enumerate() {
+                add(format!("M{} {} {} {}", i+1, text(m,"name"), text(m,"status"), text(m,"memberId")));
+            }
+            for (i,t) in self.bundle["tasks"].as_array().into_iter().flatten().enumerate() {
+                add(format!("T{} {} {} → {}", i+1, text(t,"status"), text(t,"title"), text(t,"assigneeMemberId")));
+            }
+            for (i,m) in self.posts().enumerate() {
+                add(format!("P{} {} → {} {}", i+1, text(m,"receipt"), text(m,"recipientMemberId"), m["payload"]));
+                if m["receipt"] == "replied" {
+                    if let Some(reply) = self.mail.iter().find(|r| r["intent"] == "reply" && r["correlationId"] == m["messageId"] && r["senderMemberId"] == m["recipientMemberId"] && r["recipientMemberId"] == m["senderMemberId"]) {
+                        add(format!("  ↳ {}", text(&reply["payload"],"text")));
+                    }
+                }
+            }
+        }
+        let n = height.saturating_sub(3);
+        let start = self.scroll.min(rows.len().saturating_sub(n));
+        let mut out: Vec<_> = rows.iter().skip(start).take(n).map(|l| truncate(l,width)).collect();
+        out.resize(n, String::new());
+        out.push(truncate(if self.pending.is_some() { "F2 confirm · Backspace edit · Esc exit" } else { "Enter preview · ↑↓ scroll · Esc exit" }, width));
+        out.push(truncate(&self.status, width));
+        let tail = self.input.chars().rev().take(width.saturating_sub(3)/2).collect::<Vec<_>>();
+        out.push(truncate(&format!("> {}_", tail.into_iter().rev().collect::<String>()), width));
+        out.truncate(height);
+        out
+    }
+}
