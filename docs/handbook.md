@@ -982,8 +982,11 @@ or star a destination. The office floor plan shows your heading and each desk's 
 working, amber for waiting, grey for offline. Click a desk, board or entrance to teleport. On small
 screens tap **工位地图** to expand it. `Tab` lists this office's members. `Home` returns to the lobby;
 `Alt+Left`/`Alt+Right` revisit locations. The CEO room shows aggregate project status and spend.
-Open `/hq/demo` to explore an explicitly labeled three-person sample without any running jobs.
-Its desk data is illustrative and does not dispatch tasks or incur charges. In real offices,
+Open `/hq/demo` to meet Mika, Kai and Nora. Use the demo-only headcount menu in the header to
+choose 1, 3 (default), 6, 8, 12, 16 or 32 people. The people, desks, monitors, floor plan, member
+list and teleport search update together. On phones, expand and scroll the map for later rows.
+If your desk disappears, you return to the entrance. These are sample records only: no agents
+are created, no models are called and no charges accrue. In real offices,
 a worker without a current signal has an empty seat; its monitor can still show history. A
 monitor summarizes real events, not a desktop recording. Approval decisions stay in the Dashboard.
 

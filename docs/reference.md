@@ -2241,7 +2241,9 @@ records (category/tier/user-required/blocked tasks/decisions).
 
 **Tango HQ** uses the same loopback port and authenticated RPCs. The data-free WebGL shell and
 bundled Babylon.js modules load locally without CDN requests. Visit `/hq` (lobby), `/hq/ceo`,
-`/hq/demo` (isolated sample data, no worker or model calls),
+`/hq/demo` (isolated sample data, no worker creation or model calls; only this office offers
+an in-page selector for 1, 3 [default], 6, 8, 12, 16 or 32 members; removed desk and screen
+links return to the entrance),
 `/hq/swarm/<id>` or append `/board`, `/agent/<memberId>`, `/screen/<memberId>` or `/task/<taskId>`.
 IDs are URL-encoded; `?map` opens the directory. Authenticate through the Dashboard first; never
 share its token in a deep link. HQ polls every three seconds while visible and keeps up to 500
