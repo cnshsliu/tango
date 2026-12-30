@@ -82,11 +82,43 @@ fn owner_interrupt_rpc_waits_for_writer_exit_and_reuses_dirty_worktree() {
         let held = detail();
         assert_eq!(held["task"]["status"], "paused");
         assert_eq!(held["leases"].as_array().unwrap().len(), leases.len());
+        if !steer {
+            // A pause ACK is not proof of writer exit.
+            assert_eq!(
+                c.request("task.humanTakeover", target.clone()).unwrap_err().code,
+                tango_swarm::protocol::ErrorCode::Conflict
+            );
+        }
         rpc("worker.writerEnd", id);
         if !steer {
             let stopped = detail();
             assert_eq!(stopped["task"]["status"], "paused");
             assert!(stopped["task"]["leaseId"].is_null());
+            let pack = rpc("task.humanTakeover", target.clone());
+            assert_eq!(pack["workspaceKind"], "git");
+            assert_eq!(pack["version"], 1);
+            let mut back = json!({"swarmId":swarm,"taskId":task,"version":1,
+                "outcome":"review","note":"unfinished draft","editorClosed":true});
+            // Reconnect through a second client. A dirty review must roll back
+            // without releasing the hold or publishing a deliverable.
+            let peer = Client::connect_local(&root).unwrap();
+            assert_eq!(
+                peer.request("task.handback", back.clone()).unwrap_err().code,
+                tango_swarm::protocol::ErrorCode::Conflict
+            );
+            assert!(peer.request("task.resume", target.clone()).is_err());
+            assert!(peer.request("task.humanTakeover", target.clone()).is_err());
+            let held = detail();
+            assert_eq!(held["humanHandoff"]["endedAtMs"], Value::Null);
+            assert_eq!(held["humanHandoff"]["version"], 1);
+            assert_eq!(held["deliverables"], stopped["deliverables"]);
+            assert_eq!(held["leases"], stopped["leases"]);
+            back["outcome"] = json!("abandon");
+            peer.request("task.handback", back.clone()).unwrap();
+            assert!(c.request("task.handback", back).is_err());
+            let released = detail();
+            assert_eq!(released["humanHandoff"]["outcome"], "abandon");
+            assert_eq!(released["task"]["status"], "paused");
             rpc("task.resume", target.clone());
         }
         let after = detail();

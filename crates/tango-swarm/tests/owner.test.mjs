@@ -27,5 +27,10 @@ test('decision pins thread and version; handback requires explicit writer confir
     { swarmId: 's', goalVersion: 3, kind: 'decision', text: 'yes', threadId: 'th', expectedVersion: 2 });
   const pack = { swarmId: 's', taskId: 't', version: 2, endedAtMs: null };
   assert.throws(() => handbackArgs(pack, 'plan', 'note', false));
-  assert.equal(handbackArgs(pack, 'plan', 'note', true).version, 2);
+  assert.throws(() => handbackArgs(pack, 'abandon', '', 'true'));
+  assert.throws(() => handbackArgs({ ...pack, endedAtMs: 42 }, 'partial', 'note', true));
+  const withLocalDetails = { ...pack, workspace: '/local', editorArgv: ['code'], owner: 'owner:s' };
+  assert.deepEqual(handbackArgs(withLocalDetails, 'plan', 'note', true), {
+    swarmId: 's', taskId: 't', version: 2, outcome: 'plan', note: 'note', editorClosed: true
+  });
 });
