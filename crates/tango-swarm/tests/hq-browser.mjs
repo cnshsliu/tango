@@ -176,6 +176,9 @@ try {
   assert.equal(new URL(page.url()).pathname, '/hq/demo');
   assert.deepEqual(await cameraPosition(), entrance, 'stale history cannot restore a removed desk');
   assert.equal(await page.locator('dialog[open]').count(), 0);
+  assert.ok(await page.locator('#manage').isDisabled());
+  await page.keyboard.press('c');
+  assert.equal(await page.locator('.hq-panel[open]').count(), 0);
   assert.equal(calls, 0, 'demo must not contact Runtime');
   await page.goto(host + '/hq/swarm/sw-test/screen/m-test');
   await page.waitForSelector('#record[open]');
@@ -204,11 +207,25 @@ try {
   const press = name => panel.getByRole('button', { name, exact: true }).click();
   await panel.getByText(/排队 2/).waitFor();
   await press('管理与诊断');
+  const checkPanel = async name => {
+    await panel.getByText('项目诊断', { exact: true }).waitFor();
+    assert.ok(await panel.evaluate(node => {
+      const box = node.getBoundingClientRect();
+      return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
+        node.scrollWidth <= node.clientWidth;
+    }), `${name}: management panel must fit without horizontal scrolling`);
+    await shot(name);
+  };
+  await checkPanel('management-desktop');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await checkPanel('management-mobile');
   await panel.getByLabel('暂停或调整预算原因').fill('维护');
   await press('暂停');
   await panel.getByText(/确认暂停？/).waitFor();
   assert.match(await panel.innerText(), /sw-test/);
+  await shot('pause-confirm-mobile');
   await press('返回修改');
+  await page.setViewportSize({ width: 1440, height: 900 });
   await press('全部项目');
   await press('新建项目');
   await panel.getByLabel('项目目标').fill('新项目');

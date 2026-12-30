@@ -1,4 +1,5 @@
 mod common;
+mod hq_runtime;
 use common::TestRoot;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
