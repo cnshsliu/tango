@@ -1684,7 +1684,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
-`task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover|pause|resume|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`,
 `deliverable.add`, `acceptance.evaluate`, `message.direct|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
@@ -2065,8 +2065,21 @@ are 4096 and 128 UTF-8 bytes. Identical retries return the same `messageId` with
 conflicting reuse fails. `chat` is informational; `supplement` requires `taskId`. Any specified
 work must be assigned to that member in this Swarm (assigned, in progress or paused).
 
+**Owner task control.** `message.direct` with `kind:"steer"` requires `taskId` and requests
+cooperative interruption with automatic continuation. `task.pause {swarmId,taskId}` instead
+holds just that task until `task.resume {swarmId,taskId}`. These two local owner RPCs accept
+only those fields and return `{taskId,status}`. Resume requires an outstanding owner hold;
+it can be requested before exit. Both pause and steer require a running Swarm, a local
+assigned or in-progress task with a valid active lease and no pending interruption.
+
+`paused` signals the request, not proof of exit. `worker.writerCheck` reports `pauseRequested`
+at worker checkpoints. Neither `lease.pauseAck` nor expiry alone clears a registered writer.
+Only after writer exit and old lease invalidation can the scheduler continue the same attempt
+on the retained worktree with a new lease and higher fencing token. Normal scheduling, budget,
+permission and approval checks still apply. Sibling tasks are not paused.
+
 The Runtime adds up to eight messages per eligible model proxy request before pricing and approval.
-Pending mail comes first (supplements before chats); remaining slots carry the newest processed
+Pending mail comes first (steer, supplement, chat); remaining slots carry processed corrections and
 supplements for this same Swarm, member and task across tool rounds. Approval retries use the
 original selection. This does not edit local worker history or grant permissions.
 `message.list` reports `receipt`: `queued` on storage, `delivered` on HTTP 200 under a valid lease,

@@ -20,6 +20,97 @@ fn git(repo: &Path, args: &[&str]) {
 }
 
 #[test]
+fn owner_interrupt_rpc_waits_for_writer_exit_and_reuses_dirty_worktree() {
+    let t = TestRoot::new("owner-interrupt");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "initial"]);
+    let runtime = t.path.join("runtime");
+    let root = SwarmRoot::at(&runtime);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let rpc = |method: &str, params: Value| c.request(method, params).unwrap();
+    let swarm = rpc(
+        "swarm.create",
+        json!({"goal":"interrupt", "autonomy":"guarded", "budgetCny":20,
+            "projectRoot":repo, "baseRef":"main", "acceptance":[{"id":"a1","text":"done"}]}),
+    )["swarmId"].clone();
+    let member = rpc(
+        "member.add",
+        json!({"swarmId":swarm,"role":"implementer","name":"m1","capabilities":["code"]}),
+    )["memberId"].clone();
+    let task = rpc(
+        "task.create",
+        json!({"swarmId":swarm,"title":"local work","requiredCapabilities":["code"]}),
+    )["taskId"].clone();
+    let target = json!({"swarmId":swarm,"taskId":task});
+    let detail = || rpc("task.get", json!({"taskId":task}));
+    let wt = rpc("worktree.create", json!({"taskId":task}));
+    let draft = runtime.join(wt["worktreePath"].as_str().unwrap()).join("draft");
+    std::fs::write(&draft, "unfinished").unwrap();
+
+    for steer in [true, false] {
+        let before = detail();
+        let lease = &before["task"]["leaseId"];
+        let leases = before["leases"].as_array().unwrap();
+        let old = leases.iter().find(|l| l["leaseId"] == *lease).unwrap();
+        let token = old["fencingToken"].as_i64().unwrap();
+        let fence = json!({"leaseId":lease,"fencingToken":token});
+        let writer = rpc(
+            "worker.writerBegin",
+            json!({"swarmId":swarm,"taskId":task,"memberId":member,
+                "leaseId":lease,"fencingToken":token}),
+        );
+        let id = json!({"writerId":writer["writerId"]});
+        assert_eq!(rpc("worker.writerCheck", id.clone())["pauseRequested"], false);
+        if steer {
+            let sent = rpc(
+                "message.direct",
+                json!({"swarmId":swarm,"recipientMemberId":member,"taskId":task,
+                    "kind":"steer","text":"check edge","idempotencyKey":"edge-1"}),
+            );
+            assert!(sent["messageId"].is_string());
+        } else {
+            assert_eq!(rpc("task.pause", target.clone())["status"], "paused");
+        }
+        let check = rpc("worker.writerCheck", id.clone());
+        assert_eq!(check["pauseRequested"], true);
+        assert_eq!(check["swarmState"], "running");
+        rpc("lease.pauseAck", fence.clone());
+        let held = detail();
+        assert_eq!(held["task"]["status"], "paused");
+        assert_eq!(held["leases"].as_array().unwrap().len(), leases.len());
+        rpc("worker.writerEnd", id);
+        if !steer {
+            let stopped = detail();
+            assert_eq!(stopped["task"]["status"], "paused");
+            assert!(stopped["task"]["leaseId"].is_null());
+            rpc("task.resume", target.clone());
+        }
+        let after = detail();
+        assert_eq!(after["task"]["status"], "assigned");
+        assert_eq!(after["task"]["assigneeMemberId"], member);
+        assert_ne!(after["task"]["leaseId"], *lease);
+        let active = after["leases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["leaseId"] == after["task"]["leaseId"])
+            .unwrap();
+        assert_eq!(active["status"], "active");
+        assert!(active["fencingToken"].as_i64().unwrap() > token);
+        assert_eq!(
+            c.request("lease.renew", fence).unwrap_err().code,
+            tango_swarm::protocol::ErrorCode::Conflict
+        );
+        assert_eq!(after["task"]["worktreePath"], wt["worktreePath"]);
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "unfinished");
+    }
+}
+
+#[test]
 fn goal_versioning_applies_impact_and_preserves_history() {
     let t = TestRoot::new("goal-versioning");
     let repo = t.path.join("repo");

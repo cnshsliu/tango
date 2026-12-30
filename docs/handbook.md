@@ -900,6 +900,17 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
   Check `message.list` → `receipt`: queued → delivered → read → replied. Read means the model
   returned a finish signal, not that it followed the instruction. Only an explicit, non-truncated
   answer counts as a reply; look for its `correlationId` matching the original `messageId`.
+- **Correct one running task:** As the local owner, call `message.direct` with
+  `{"swarmId":"s","recipientMemberId":"m","taskId":"t","kind":"steer","text":"Keep the draft but handle empty input first","idempotencyKey":"fix-1"}`.
+  Use the current assignee and reuse the key only for identical retries. The worker stops at
+  a safe boundary, not mid-tool. The Runtime schedules continuation automatically with the
+  existing workspace and queues the correction for the next eligible model request.
+- **Hold one task instead:** Call `task.pause` with `{"swarmId":"s","taskId":"t"}`, then
+  `task.resume` with the same fields to release the hold. Other tasks keep running. Pause and
+  steer require a running Swarm and an assigned or in-progress local task with a live lease;
+  don't stack interruptions. `task.get` may show `paused` while the writer is still exiting.
+  Even an early resume or lease timeout cannot bypass writer exit. Look for a new lease and
+  higher fencing token before expecting progress. Neither action grants approval or extra budget.
 - **Start on demand:** `tango-swarm-runtime connect --root <dir>` probes the endpoint, starts a
   detached runtime if needed, completes the authenticated handshake and prints `runtime.status`.
   Clients and UIs never own runtime state; closing them does not stop an active runtime.
