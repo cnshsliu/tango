@@ -57,6 +57,142 @@ export function memberTarget(B, scene, x, z) {
   return hit;
 }
 
+export function gestureKey(e, canvas, focus) {
+  if (focus !== canvas || e.target !== canvas || e.defaultPrevented || e.repeat || e.isComposing ||
+      e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return null;
+  return e.code === 'KeyR' ? 'reward' : e.code === 'KeyP' ? 'warning' : null;
+}
+
+// Unlike E, use actual body triangles, not the invisible seat proxy. Include
+// non-pickable furniture in the nearest-hit test, but never the view model.
+export function aimedMember(scene, camera, swarmId) {
+  if (!swarmId) return null;
+  const hit = scene.pickWithRay(camera.getForwardRay(2.5), mesh =>
+    mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0 && !mesh.metadata?.visitor);
+  const memberId = hit?.pickedMesh?.metadata?.agent;
+  return memberId && hit.distance <= 2.5 ? { swarmId, memberId } : null;
+}
+
+export function visitorArms(B, scene, camera) {
+  const node = (name, parent) => {
+    const n = new B.TransformNode(name, scene);
+    n.parent = parent;
+    return n;
+  };
+  const rig = node('visitor-arms', camera);
+  function material(color) {
+    const m = new B.StandardMaterial(color, scene);
+    m.diffuseColor = B.Color3.FromHexString(color);
+    m.emissiveColor = m.diffuseColor.scale(.25);
+    m.specularColor = new B.Color3(.12,.12,.12);
+    return m;
+  }
+  const navy = material('#234361'), linen = material('#eee6cf'), skin = material('#c48360'),
+    gold = material('#f4b433'), red = material('#cc412e');
+  function part(parent, mat, shape, x, y, z, w, h, d) {
+    const m = B.MeshBuilder[shape]('visitor-part', {height:1, segments:6, tessellation:16}, scene);
+    m.parent = parent;
+    m.material = mat;
+    m.position.set(x,y,z);
+    m.scaling.set(w,h,d);
+    m.metadata = { visitor:true };
+    m.isPickable = false;
+    m.renderingGroupId = 1;
+    return m;
+  }
+  const hands = [-1,1].map(side => {
+    const wrist = node(side < 0 ? 'visitor-left' : 'visitor-right', rig);
+    const band = (mat,z,width,length) => {
+      part(wrist,mat,'CreateCylinder',0,0,z,width,length,width*.84).rotation.x = Math.PI/2;
+    };
+    band(navy,-.156,.128,.26);
+    band(gold,-.034,.13,.006);
+    band(linen,-.015,.113,.031);
+    band(skin,.014,.088,.034);
+    part(wrist,skin,'CreateSphere',0,0,.063,.109,.063,.112);
+    part(wrist,skin,'CreateSphere',-side*.052,.009,.078,.035,.036,.078).rotation.y = -side*.36;
+    const fingers = [.078,.086,.079,.063].map((length,i) => {
+      const digit = node('finger', wrist);
+      digit.position.set(side*(i-1.5)*.023,0,.092);
+      part(digit,skin,'CreateSphere',0,0,length*.36,.024,.029,length);
+      part(digit,skin,'CreateSphere',0,-.013,length*.79,.022,.025,.039).rotation.x = .69;
+      return digit;
+    });
+    return { wrist, fingers };
+  });
+  const reward = node('reward', hands[1].wrist), warning = node('warning', hands[1].wrist);
+  for (const prop of [reward, warning]) {
+    prop.position.set(-.035,0,.1);
+    prop.rotation.z = .56;
+    part(prop,navy,'CreateBox',0,.028,0,.026,.162,.026);
+  }
+  part(reward,gold,'CreateCylinder',0,.162,0,.157,.025,.157).rotation.x = Math.PI/2;
+  part(reward,linen,'CreateBox',0,.162,-.015,.072,.072,.01).rotation.z = Math.PI/4;
+  part(warning,red,'CreateBox',0,.165,0,.133,.154,.018);
+  part(warning,linen,'CreateBox',0,.186,-.012,.022,.066,.008);
+  part(warning,linen,'CreateSphere',0,.125,-.012,.024,.024,.01);
+
+  // Lower -> swap below frame -> raise -> present once -> lower -> empty.
+  let pending, held, phase, dip, elapsed, stride = 0;
+  function equip(kind) {
+    held = kind;
+    reward.setEnabled(kind === 'reward');
+    warning.setEnabled(kind === 'warning');
+  }
+  function reset() {
+    const cancelled = !!pending;
+    equip(null);
+    pending = null;
+    phase = 'idle';
+    dip = elapsed = 0;
+    return cancelled;
+  }
+  function tick(dt, aspect, walking, reduced, aim) {
+    let action;
+    if (phase === 'lower') {
+      dip = Math.min(1,dip + dt*5);
+      if (dip === 1) {
+        equip(pending?.kind);
+        phase = 'raise';
+      }
+    } else if (phase === 'raise') {
+      dip = Math.max(0,dip - dt*5);
+      if (!dip) {
+        phase = held ? 'present' : 'idle';
+        elapsed = 0;
+      }
+    } else if (phase === 'present') {
+      elapsed += dt;
+      if (elapsed >= .32) {
+        const hit = aim();
+        action = hit && hit.swarmId === pending.swarmId && hit.memberId === pending.memberId ? pending : null;
+        pending = null;
+        phase = 'lower';
+      }
+    }
+    stride += walking ? dt*10 : 0;
+    const sway = walking && !reduced ? Math.sin(stride) : 0;
+    const breath = reduced ? 0 : .005*Math.sin(performance.now()*.002);
+    hands.forEach(({wrist,fingers}, i) => {
+      const side = i ? 1 : -1, grip = i && held, drop = i*dip*dip*(3-2*dip);
+      const reach = phase === 'present' && i ? Math.sin(Math.PI*Math.min(1,elapsed/.32)) : 0;
+      wrist.position.set(side*Math.min(.316,aspect*.155)*(grip ? .79 : 1),
+        (grip ? -.15 : -.221) + breath + side*.009*sway - drop*.55,
+        .47 + side*.019*sway + reach*.09);
+      wrist.rotation.set(grip ? -.08 : .19, -side*Math.min(.42,aspect*.26), -side*.56);
+      fingers.forEach((f,j) => { f.rotation.x = grip ? 1.38 : .32 + j*.09; });
+    });
+    return action;
+  }
+  reset();
+  tick(0,1,false,true);
+  return { tick, reset, visible: value => rig.setEnabled(value), start(kind, lock) {
+    if (pending?.kind === kind) return;
+    pending = { ...lock, kind };
+    phase = 'lower';
+  } };
+}
+
 export function canStand(room, x, z) {
   return Math.abs(x) < room.width / 2 - 0.4 && Math.abs(z) < room.depth / 2 - 0.4 &&
     !room.obstacles.some(o => x > o.x1 - 0.16 && x < o.x2 + 0.16 && z > o.z1 - 0.16 && z < o.z2 + 0.16);
@@ -1569,6 +1705,7 @@ export function buildRoom(B, scene, options = {}) {
         else for (const part of parts) part.parent = joint;
       }
     }
+    for (const mesh of root.getChildMeshes()) mesh.metadata.agent = desk.identity;
     const beacon = own(B.MeshBuilder.CreateBox('hq_signal_' + index,
       { width: 0.46, height: 0.024, depth: 0.094 }, scene));
     beacon.position.set(dx, 1.832, dz + 0.05);

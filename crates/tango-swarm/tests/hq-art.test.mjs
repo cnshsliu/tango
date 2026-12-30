@@ -5,6 +5,18 @@ import { buildRoom, deskSignal, renderScale, officeLayout, canStand, memberTarge
 import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 
+import { gestureKey, visitorArms, aimedMember } from '../src/hq-scene.js';
+
+test('only deliberate canvas shortcuts start gestures', () => {
+  const canvas = {}, e = { target: canvas, code: 'KeyR' };
+  assert.equal(gestureKey(e, canvas, canvas), 'reward');
+  assert.equal(gestureKey({ ...e, code: 'KeyP' }, canvas, canvas), 'warning');
+  for (const extra of [{ code: 'KeyE' }, { target: {} }, { keyCode: 229 },
+    ...['defaultPrevented','repeat','isComposing','altKey','ctrlKey','metaKey','shiftKey'].map(k => ({[k]:true}))])
+    assert.equal(gestureKey({ ...e, ...extra }, canvas, canvas), null);
+  assert.equal(gestureKey(e, canvas, {}), null);
+});
+
 test('vendored Babylon geometry follows desk signals without rebuilding the scene', async () => {
   const bytes = readFileSync(new URL('../vendor/hq-engine.js.gz', import.meta.url));
   const B = await import('data:text/javascript;base64,' + gunzipSync(bytes).toString('base64'));
@@ -22,6 +34,8 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
   const person = scene.getTransformNodeByName('hq_person_0');
   const light = scene.getMeshByName('hq_signal_0');
   assert.equal(person.isEnabled(), false);
+  const camera = new B.FreeCamera('visitor', new B.Vector3(1.83, 1.1, -2), scene);
+  const arms = visitorArms(B, scene, camera);
   const count = scene.meshes.length;
   assert.ok(scene.meshes.some(m => m.material?.name === 'hq_sign_人工工位'));
   signal = 'typing'; tick(1);
@@ -32,6 +46,39 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
   signal = 'idle'; tick(2);
   assert.ok(elbow.rotation.x === 0);
   assert.equal(light.material.name, 'hq_glowWarm');
+  const left = scene.getTransformNodeByName('visitor-left');
+  const reward = scene.getTransformNodeByName('reward'), warning = scene.getTransformNodeByName('warning');
+  assert.ok(left.isEnabled() && left.getChildMeshes().length >= 9);
+  assert.ok(!reward.isEnabled() && !warning.isEnabled());
+  for (const mesh of camera.getChildMeshes()) assert.equal(mesh.isPickable, false);
+  for (const mesh of scene.meshes) mesh.computeWorldMatrix(true);
+  const lock = aimedMember(scene, camera, 's');
+  assert.deepEqual(lock, { swarmId: 's', memberId: 'm' });
+  const wall = B.MeshBuilder.CreateBox('block', {size:0.2}, scene);
+  wall.position.set(1.83,1.1,-1.5); wall.isPickable = false; wall.computeWorldMatrix(true);
+  assert.equal(aimedMember(scene, camera, 's'), null);
+  wall.dispose();
+  camera.position.z = -5;
+  assert.equal(aimedMember(scene, camera, 's'), null);
+  arms.start('reward', lock);
+  const step = (n, target = lock) => Array.from({length:n}, () => arms.tick(.05, 1.6, false, false, () => target)).filter(Boolean);
+  step(6);
+  assert.ok(reward.isEnabled() && !warning.isEnabled());
+  arms.start('warning', lock);
+  step(1);
+  assert.ok(!warning.isEnabled());
+  step(7);
+  assert.ok(!reward.isEnabled() && warning.isEnabled());
+  assert.deepEqual(step(35), [{...lock, kind:'warning'}]);
+  assert.ok(!reward.isEnabled() && !warning.isEnabled());
+  for (const change of [{memberId:'other'}, {swarmId:'other'}]) {
+    arms.start('reward', lock);
+    assert.deepEqual(step(35, {...lock, ...change}), []);
+  }
+  arms.start('warning', lock); step(6); arms.reset();
+  assert.deepEqual(step(35), []);
+  arms.visible(false);
+  assert.equal(left.isEnabled(), false);
   signal = 'away'; tick(3);
   assert.equal(person.isEnabled(), false);
   assert.equal(scene.meshes.length, count);
