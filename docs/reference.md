@@ -991,7 +991,7 @@ The ones tango reads (beyond the model keys above):
 | --- | --- |
 | `TANGO_HOME` | another tango home than `~/.tango` |
 | `TANGO_BIN` | the serve binary the TUI spawns, and the command a task worker is started with (default: this binary; the standalone `tango-serve` face uses `tango`) |
-| `TANGO_SCHEDULED_TASK_NAME`, `TANGO_SCHEDULED_SESSION_ID` | Scheduled Bash children carry the task name and session ID for attribution. Both `swarm pause` and `rpc swarm.pause` use them to record `source: scheduled-task` and `requestedBy: task:<name>`. These are labels, not credentials. |
+| `TANGO_SCHEDULED_TASK_NAME`, `TANGO_SCHEDULED_SESSION_ID` | Foreground and background Bash commands from `tango task run`, including those of its sub-agents, carry the task name and the scheduling agent’s session ID. Both `swarm pause` and `rpc swarm.pause` use them to record `source: scheduled-task` and `requestedBy: task:<name>`. These are labels, not credentials. |
 | `TANGO_TASK_LOCK_FD` | set by the scheduler on a task worker it started: the inherited descriptor that holds `~/.tango/locks/task-leader.lock` for the whole run |
 | `TANGO_TUI` | another TUI binary for an interactive launch |
 | `TANGO_RESUME`, `TANGO_MODE`, `TANGO_MODEL` | what a respawned serve opens (see "Serve protocol") |

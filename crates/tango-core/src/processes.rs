@@ -186,6 +186,20 @@ pub fn start_process_with_resource(
     policy: &str,
     deps: &[String],
 ) -> Result<String, String> {
+    start_process_with_resource_env(command, cwd, kind, policy, deps, &BTreeMap::new())
+}
+
+/// [`start_process_with_resource`] with per-agent extra environment layered over the env files.
+/// Used by the bash tool so a scheduled task's background subprocesses carry the same identity
+/// as its foreground ones without touching this process's environment.
+pub fn start_process_with_resource_env(
+    command: &str,
+    cwd: &str,
+    kind: &str,
+    policy: &str,
+    deps: &[String],
+    extra_env: &BTreeMap<String, String>,
+) -> Result<String, String> {
     validate_policy(policy)?;
     validate_resource_kind(kind)?;
     validate_depends_on(deps)?;
@@ -202,7 +216,7 @@ pub fn start_process_with_resource(
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
         .current_dir(cwd)
-        .envs(child_env_at(cwd, &Default::default()))
+        .envs(child_env_at(cwd, extra_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

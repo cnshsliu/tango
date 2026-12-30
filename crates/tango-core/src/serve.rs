@@ -3549,6 +3549,7 @@ fn run_serve(
             emit: Arc::new(move |name: &str, p: Value| svc.on_task_event(name, p)),
             max_turns,
             workers: sv.background.workers.clone(),
+            child_env: Default::default(),
         })
     };
     let tools = crate::host::Toolset {
@@ -3557,6 +3558,7 @@ fn run_serve(
         task: Some(crate::host::task_runner(sub)),
         ask_secret: Some(sv.ask_secret_fn()),
         readonly: false,
+        child_env: Default::default(),
     };
     let mut bus = HostBus::new(
         &config,

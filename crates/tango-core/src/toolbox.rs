@@ -2,6 +2,7 @@
 //! the TS registry by scripts/gen-tool-schemas.mjs), dispatch by name, and writeEffect.
 use crate::tools;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::sync::{atomic::AtomicBool, Arc};
 
 pub fn builtin_schemas() -> Vec<Value> {
@@ -65,17 +66,24 @@ fn bash_resource_args(i: &Value) -> Result<(String, Vec<String>), String> {
 /// `bash` with `background: true`: the resource-aware start path. `resourceKind` and
 /// `dependsOn` ride on the same call (the model never needs a separate tool to say what a
 /// background process is); the validation of both happens before the spawn.
-fn bash_background_resource(cwd: &str, command: &str, on_complete: &str, i: &Value) -> Value {
+fn bash_background_resource(
+    cwd: &str,
+    command: &str,
+    on_complete: &str,
+    i: &Value,
+    extra_env: &BTreeMap<String, String>,
+) -> Value {
     let (kind, deps) = match bash_resource_args(i) {
         Ok(v) => v,
         Err(e) => return tools::error(e),
     };
-    let id = match crate::processes::start_process_with_resource(
+    let id = match crate::processes::start_process_with_resource_env(
         command,
         cwd,
         &kind,
         on_complete,
         &deps,
+        extra_env,
     ) {
         Ok(id) => id,
         Err(e) => return tools::error(e),
@@ -123,6 +131,19 @@ pub fn execute(
     abort: Option<&Arc<AtomicBool>>,
     deadline: Option<std::time::Instant>,
 ) -> Option<Value> {
+    execute_with_env(name, i, cwd, session_id, abort, deadline, &BTreeMap::new())
+}
+
+/// [`execute`] with per-agent extra environment for child processes (the task agent's Toolset).
+pub fn execute_with_env(
+    name: &str,
+    i: &Value,
+    cwd: &str,
+    session_id: &str,
+    abort: Option<&Arc<AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+    extra_env: &BTreeMap<String, String>,
+) -> Option<Value> {
     let s = |k: &str| i[k].as_str().unwrap_or("").to_string();
     let n = |k: &str, d: u64| {
         i[k].as_u64()
@@ -144,8 +165,9 @@ pub fn execute(
                 ""
             }),
             i,
+            extra_env,
         ),
-        "bash" => tools::bash_tool_until(
+        "bash" => tools::bash_tool_until_with_env(
             cwd,
             &s("command"),
             // the model picks the timeout, within a ceiling: a foreground call that waits on
@@ -154,6 +176,7 @@ pub fn execute(
             bash_timeout(i["timeout"].as_f64()),
             abort,
             deadline,
+            extra_env,
         ),
         "grep" => tools::grep_tool(
             cwd,

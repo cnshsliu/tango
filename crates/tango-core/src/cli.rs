@@ -4,6 +4,7 @@ use crate::agent::{Agent, Inbox, Live, LiveContext, Shared};
 use crate::host::{HostBus, HttpModel, Listener, PermState, SharedBus, Toolset};
 use crate::serve::{interface_language, parse_language, sessions_dir, Opened, VERSION};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -412,6 +413,19 @@ fn open_with_tasks(
     listeners: Vec<Listener>,
     task_events: TaskEvents,
 ) -> Result<Open, String> {
+    open_with_scheduled_task(args, perm, abort, listeners, task_events, None)
+}
+
+/// `scheduled_task`: Some(name) for a `tango task run` agent, whose bash children carry
+/// TANGO_SCHEDULED_TASK_NAME and the actual session ID in its per-agent child env.
+fn open_with_scheduled_task(
+    args: &Args,
+    perm: Shared<PermState>,
+    abort: Arc<AtomicBool>,
+    listeners: Vec<Listener>,
+    task_events: TaskEvents,
+    scheduled_task: Option<&str>,
+) -> Result<Open, String> {
     let o = crate::serve::open_session(&crate::serve::Args {
         model: args.model.clone(),
         cwd: args.cwd.clone(),
@@ -435,6 +449,10 @@ fn open_with_tasks(
         effort,
         model_note,
     } = o;
+    let task_env = match scheduled_task {
+        Some(name) => crate::scheduler::scheduled_child_env(name, &store.id),
+        None => BTreeMap::new(),
+    };
     let store: Shared<crate::session::SessionStore> = Arc::new(Mutex::new(store));
     let agent = make_agent(
         &store,
@@ -452,6 +470,7 @@ fn open_with_tasks(
         &abort,
         listeners,
         task_events,
+        task_env,
     );
     let warning = model_note.or_else(|| {
         if crate::swarm_model_stdio::enabled() {
@@ -490,6 +509,7 @@ fn make_agent(
     abort: &Arc<AtomicBool>,
     listeners: Vec<Listener>,
     task_events: TaskEvents,
+    child_env: BTreeMap<String, String>,
 ) -> A {
     let config = config.clone();
     let model = model.clone();
@@ -567,6 +587,7 @@ fn make_agent(
             emit: task_events,
             max_turns,
             workers: Default::default(),
+            child_env: child_env.clone(),
         })
     };
     let tools = Toolset {
@@ -575,6 +596,7 @@ fn make_agent(
         task: Some(crate::host::task_runner(sub)),
         ask_secret: None,
         readonly: false,
+        child_env,
     };
     let mut bus = HostBus::new(
         &config,
@@ -1145,7 +1167,23 @@ fn open_cli_agent(
     perm: &Shared<PermState>,
     abort: &Arc<AtomicBool>,
 ) -> Result<Open, String> {
-    let o = open_agent(args, perm.clone(), abort.clone(), cli_listeners())?;
+    open_cli_agent_with_scheduled_task(args, perm, abort, None)
+}
+
+fn open_cli_agent_with_scheduled_task(
+    args: &Args,
+    perm: &Shared<PermState>,
+    abort: &Arc<AtomicBool>,
+    scheduled_task: Option<&str>,
+) -> Result<Open, String> {
+    let o = open_with_scheduled_task(
+        args,
+        perm.clone(),
+        abort.clone(),
+        cli_listeners(),
+        Arc::new(|_, _| {}),
+        scheduled_task,
+    )?;
     stderr_lines(&o, true);
     if let Some((zh, en)) = crate::gateways::hub_key_notice() {
         eprintln!("{}", dim(if cli_lang_zh() { &zh } else { &en }));
@@ -1185,6 +1223,7 @@ struct RunOutcome {
 
 /// One scheduled task: a headless prompt in its own session; a quiet run leaves no session.
 fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>) -> Result<RunOutcome, String> {
+    let task_name = t["name"].as_str().unwrap_or("").to_string();
     perm.lock().unwrap().mode = if t["mode"] == "auto" {
         "auto".into()
     } else {
@@ -1202,7 +1241,7 @@ fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>) -> Result<RunOutco
     a.yes = t["mode"] == "auto";
     let timeout = crate::scheduler::task_timeout(t)?;
     let task_abort = Arc::new(AtomicBool::new(false));
-    let o = open_cli_agent(&a, perm, &task_abort)?;
+    let o = open_cli_agent_with_scheduled_task(&a, perm, &task_abort, Some(&task_name))?;
     let mut agent = o.agent;
     let timeout = timeout.or_else(|| {
         agent.wait_guard.as_ref().and_then(|guard| {
@@ -2265,5 +2304,59 @@ mod tests {
             "an id prefix still works"
         );
         assert!(super::resolve_session_with(&live, "nope", &alias_of).is_err());
+    }
+
+    #[test]
+    fn scheduled_task_agent_carries_its_name_and_actual_session_id() {
+        let _g = crate::env_guard();
+        let saved_home = std::env::var_os("TANGO_HOME");
+        let saved_stdio = std::env::var_os("TANGO_SWARM_MODEL_STDIO");
+        let dir = std::env::temp_dir().join(format!("tango-sched-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("TANGO_HOME", &dir);
+        std::env::set_var("TANGO_SWARM_MODEL_STDIO", "1");
+        let args = super::Args { cwd: Some(dir.to_string_lossy().into_owned()), ..Default::default() };
+        let perm = std::sync::Arc::new(std::sync::Mutex::new(super::PermState::new("ask")));
+        let abort = std::sync::Arc::new(super::AtomicBool::new(false));
+        let o = super::open_with_scheduled_task(
+            &args,
+            perm,
+            abort,
+            vec![],
+            std::sync::Arc::new(|_, _| {}),
+            Some("nightly digest"),
+        )
+        .expect("open a scheduled task agent");
+        let sid = o.store.lock().unwrap().id.clone();
+        assert!(!sid.is_empty());
+        assert_eq!(
+            o.agent.tools.child_env.get(crate::scheduler::SCHEDULED_TASK_NAME_ENV).map(String::as_str),
+            Some("nightly digest")
+        );
+        assert_eq!(
+            o.agent.tools.child_env.get(crate::scheduler::SCHEDULED_SESSION_ID_ENV).map(String::as_str),
+            Some(sid.as_str())
+        );
+        // A normal agent gets no scheduled-task env.
+        let plain = super::open_with_scheduled_task(
+            &args,
+            std::sync::Arc::new(std::sync::Mutex::new(super::PermState::new("ask"))),
+            std::sync::Arc::new(super::AtomicBool::new(false)),
+            vec![],
+            std::sync::Arc::new(|_, _| {}),
+            None,
+        )
+        .expect("open a plain agent");
+        assert!(plain.agent.tools.child_env.is_empty());
+        match saved_home {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        match saved_stdio {
+            Some(v) => std::env::set_var("TANGO_SWARM_MODEL_STDIO", v),
+            None => std::env::remove_var("TANGO_SWARM_MODEL_STDIO"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

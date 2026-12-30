@@ -3,6 +3,7 @@
 use crate::env_file::child_env_at;
 use crate::shell::{kill_process_tree, shell_invocation};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -403,11 +404,24 @@ pub fn bash_tool_until(
     abort: Option<&Arc<AtomicBool>>,
     deadline: Option<std::time::Instant>,
 ) -> Value {
+    bash_tool_until_with_env(cwd, command, timeout_secs, abort, deadline, &BTreeMap::new())
+}
+
+/// [`bash_tool_until`] with per-agent extra environment layered over the env files. The caller
+/// (the task agent's Toolset) owns the map; this process's own environment is never mutated.
+pub fn bash_tool_until_with_env(
+    cwd: &str,
+    command: &str,
+    timeout_secs: f64,
+    abort: Option<&Arc<AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+    extra_env: &BTreeMap<String, String>,
+) -> Value {
     let inv = shell_invocation(command, false, false);
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
         .current_dir(cwd)
-        .envs(child_env_at(cwd, &Default::default()))
+        .envs(child_env_at(cwd, extra_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1074,6 +1088,42 @@ mod more_tests {
             .unwrap()
             .starts_with("stopped:"));
         assert!(process_logs_tool("p999", 5)["isError"] == true);
+        crate::processes::reset();
+    }
+    /// Background bash started through the per-agent env path: the child sees the scheduled
+    /// task identity and this process's environment is left untouched.
+    #[cfg(unix)]
+    #[test]
+    fn background_bash_uses_per_agent_env_without_touching_process_env() {
+        let _table = crate::processes::TEST_TABLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::processes::reset();
+        let saved_name = std::env::var_os(crate::scheduler::SCHEDULED_TASK_NAME_ENV);
+        let saved_sid = std::env::var_os(crate::scheduler::SCHEDULED_SESSION_ID_ENV);
+        let env = crate::scheduler::scheduled_child_env("bg night", "sess-bg-7");
+        let input = json!({
+            "command": "printf '%s|%s' \"$TANGO_SCHEDULED_TASK_NAME\" \"$TANGO_SCHEDULED_SESSION_ID\"",
+            "background": true
+        });
+        let r = crate::toolbox::execute_with_env("bash", &input, ".", "sess-bg-7", None, None, &env)
+            .expect("bash is a built-in");
+        let text = r["content"][0]["text"].as_str().unwrap_or("");
+        let id = text
+            .strip_prefix("started p")
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|n| format!("p{n}"))
+            .unwrap_or_else(|| panic!("started line names the process: {text}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if crate::processes::get_process(&id).map(|p| p.done).unwrap_or(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let logs = process_logs_tool(&id, 50);
+        let out = logs["content"][0]["text"].as_str().unwrap_or("");
+        assert!(out.contains("bg night|sess-bg-7"), "background child env: {out}");
+        assert_eq!(std::env::var_os(crate::scheduler::SCHEDULED_TASK_NAME_ENV), saved_name);
+        assert_eq!(std::env::var_os(crate::scheduler::SCHEDULED_SESSION_ID_ENV), saved_sid);
         crate::processes::reset();
     }
     #[test]

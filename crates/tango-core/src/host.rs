@@ -230,6 +230,10 @@ pub struct Toolset {
     /// None: no interactive client attached (one-shot CLI, sub-agents): `ask_secret` is not offered
     pub ask_secret: Option<SecretAskFn>,
     pub readonly: bool,
+    /// Per-agent extra environment for child processes (bash foreground/background), layered
+    /// over the env files by `child_env_at`. Empty for ordinary agents; a scheduled task run
+    /// carries its task name and actual session ID here so nothing touches the process env.
+    pub child_env: BTreeMap<String, String>,
 }
 
 impl Toolset {
@@ -368,7 +372,15 @@ impl ToolExec for Toolset {
                 Err(e) => crate::tools::error(e),
             });
         }
-        if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort), deadline) {
+        if let Some(r) = crate::toolbox::execute_with_env(
+            name,
+            input,
+            cwd,
+            session_id,
+            Some(abort),
+            deadline,
+            &self.child_env,
+        ) {
             return Ok(r);
         }
         let hit = self
@@ -1340,6 +1352,9 @@ pub struct SubCtx {
     /// serve's Background Center overlays this book on persisted worker sessions; nothing removes
     /// an entry, so a finished worker still shows its last status.
     pub workers: Shared<BTreeMap<String, BgWorkItem>>,
+    /// Scheduled-task identity shared by every child agent in the run: forwarded to the
+    /// sub-agent's Toolset so its bash children carry the same env as the parent's.
+    pub child_env: BTreeMap<String, String>,
 }
 
 pub use crate::background::merge_workers;
@@ -1642,6 +1657,7 @@ fn run_sub(
         task: None,
         ask_secret: None,
         readonly: def.readonly,
+        child_env: ctx.child_env.clone(),
     };
     let inbox: Shared<Inbox> = Default::default();
     let live = Arc::new(std::sync::Mutex::new(crate::agent::Live {
@@ -2316,6 +2332,7 @@ mod task_log_tests {
             task: None,
             ask_secret: None,
             readonly: false,
+            child_env: Default::default(),
         };
         let abort = Arc::new(AtomicBool::new(false));
         let t0 = std::time::Instant::now();
@@ -2357,6 +2374,7 @@ mod task_log_tests {
             task: Some(run),
             ask_secret: None,
             readonly: false,
+            child_env: Default::default(),
         };
         let abort = Arc::new(AtomicBool::new(false));
         let deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(17));
@@ -2419,6 +2437,7 @@ mod task_log_tests {
             task: None,
             ask_secret: None,
             readonly: false,
+            child_env: Default::default(),
         };
         // no interactive client: not offered, and a direct call explains why
         assert!(!read_only.has("ask_secret"));
@@ -2439,6 +2458,7 @@ mod task_log_tests {
                 Some("sk-super-secret\n".to_string())
             })),
             readonly: false,
+            child_env: Default::default(),
         };
         assert!(tools.has("ask_secret"));
         assert!(tools.schemas().iter().any(|s| s["name"] == "ask_secret"));
@@ -2470,6 +2490,7 @@ mod task_log_tests {
             task: None,
             ask_secret: Some(Arc::new(|_: &str, _: &str| None)),
             readonly: false,
+            child_env: Default::default(),
         };
         let r = cancelled
             .execute_call("c2", "ask_secret", &json!({"name":"OTHER_KEY"}), ".", "s", &abort, None)
@@ -2480,6 +2501,55 @@ mod task_log_tests {
             Some(v) => std::env::set_var("TANGO_HOME", v),
             None => std::env::remove_var("TANGO_HOME"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_task_env_reaches_bash_children_without_touching_process_env() {
+        let _guard = crate::env_guard();
+        let save = |k: &str| std::env::var_os(k);
+        let saved_name = save(crate::scheduler::SCHEDULED_TASK_NAME_ENV);
+        let saved_sid = save(crate::scheduler::SCHEDULED_SESSION_ID_ENV);
+        let dir = std::env::temp_dir().join(format!("tango-sched-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let abort = Arc::new(AtomicBool::new(false));
+        let env = crate::scheduler::scheduled_child_env("nightly digest", "sess-actual-42");
+        let command = json!({
+            "command": "printf '%s|%s' \"$TANGO_SCHEDULED_TASK_NAME\" \"$TANGO_SCHEDULED_SESSION_ID\""
+        });
+        let mut task_tools = Toolset {
+            mcp: Default::default(),
+            sub_agents: vec![],
+            task: None,
+            ask_secret: None,
+            readonly: false,
+            child_env: env,
+        };
+        let out = task_tools
+            .execute_call("c1", "bash", &command, &dir.to_string_lossy(), "sess-actual-42", &abort, None)
+            .unwrap();
+        assert_eq!(out["isError"], json!(false), "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("nightly digest|sess-actual-42"), "scheduled env reaches bash: {text}");
+        // A sibling agent without the per-agent map sees neither variable, and the process env
+        // itself was never modified.
+        let mut plain = Toolset {
+            mcp: Default::default(),
+            sub_agents: vec![],
+            task: None,
+            ask_secret: None,
+            readonly: false,
+            child_env: Default::default(),
+        };
+        let out = plain
+            .execute_call("c2", "bash", &command, &dir.to_string_lossy(), "s-other", &abort, None)
+            .unwrap();
+        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        assert_eq!(text, "|", "a plain agent has no scheduled env: {text}");
+        assert_eq!(save(crate::scheduler::SCHEDULED_TASK_NAME_ENV), saved_name);
+        assert_eq!(save(crate::scheduler::SCHEDULED_SESSION_ID_ENV), saved_sid);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

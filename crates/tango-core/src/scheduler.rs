@@ -205,6 +205,26 @@ pub fn send_feishu(webhook: &str, title: &str, text: &str) -> Result<(), String>
 }
 
 pub const QUIET_OUTPUT: &str = "…";
+/// Environment variables handed to bash children of a scheduled task run. They live in the
+/// task agent's per-agent child-env map (never the process environment) so concurrent sessions
+/// in the same process never see another task's identity.
+pub const SCHEDULED_TASK_NAME_ENV: &str = "TANGO_SCHEDULED_TASK_NAME";
+pub const SCHEDULED_SESSION_ID_ENV: &str = "TANGO_SCHEDULED_SESSION_ID";
+
+/// The extra child environment for a scheduled task run's bash subprocesses.
+pub fn scheduled_child_env(
+    task_name: &str,
+    session_id: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut env = std::collections::BTreeMap::new();
+    if !task_name.is_empty() {
+        env.insert(SCHEDULED_TASK_NAME_ENV.to_string(), task_name.to_string());
+    }
+    if !session_id.is_empty() {
+        env.insert(SCHEDULED_SESSION_ID_ENV.to_string(), session_id.to_string());
+    }
+    env
+}
 /// A run whose whole final text is `…` had nothing to report: no card, no session kept.
 pub fn is_quiet(text: &str) -> bool {
     crate::jsstr::trim(text) == QUIET_OUTPUT
@@ -737,6 +757,20 @@ mod tests {
         assert_eq!(next["ok"], true);
         assert_eq!(next["timedOut"], false);
         assert!(due.is_empty());
+    }
+    #[test]
+    fn scheduled_child_env_names_the_task_and_actual_session() {
+        let env = scheduled_child_env("nightly digest", "sess-abc123");
+        assert_eq!(
+            env.get(SCHEDULED_TASK_NAME_ENV).map(String::as_str),
+            Some("nightly digest")
+        );
+        assert_eq!(
+            env.get(SCHEDULED_SESSION_ID_ENV).map(String::as_str),
+            Some("sess-abc123")
+        );
+        assert_eq!(env.len(), 2);
+        assert!(scheduled_child_env("", "").is_empty());
     }
     #[test]
     fn intervals() {
