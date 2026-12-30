@@ -5,7 +5,9 @@ import { auditSummary } from '../src/hq-data.js';
 
 test('32-member board ignores stale replies, retries, masks raw data and stops when closed', async t => {
   const node = () => ({ children: [], setAttribute() {}, showModal() { this.open = true; },
-    append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; },
+    append(...items) { this.children.push(...items); }, replaceChildren(...items) { this.children = items; },
+    prepend(...items) { this.children.unshift(...items); },
+    removeChild(item) { this.children.splice(this.children.indexOf(item), 1); }, get lastChild() { return this.children.at(-1); },
     remove() {}, close() { this.open = false; this.onclose(); } });
   globalThis.document = { body: node(), createElement: node };
   globalThis.Option = class { constructor(label, value) { this.value = value; } };
@@ -20,6 +22,8 @@ test('32-member board ignores stale replies, retries, masks raw data and stops w
     calls.push(params);
     if (calls.length === 1) return new Promise(resolve => { stale = resolve; });
     if (calls.length === 2) throw Error('offline');
+    if (calls.length === 6) return {events:[]};
+    if (calls.length > 3) return {events: Array.from({length:32}, (_,i)=>event(params.afterSeq+32-i))};
     return { events: [{...event(5), token:'SENSITIVE'}] };
   }, 's');
   await flush();
@@ -40,9 +44,33 @@ test('32-member board ignores stale replies, retries, masks raw data and stops w
   raw.onclick();
   assert.doesNotMatch(list.children[1].textContent, /SENSITIVE/);
   assert.match(list.children[1].textContent, /已隐藏/);
+  const retained = list.children[1];
+  let controlWrites = 0;
+  for (const control of [raw, denied]) {
+    const value = control.textContent;
+    Object.defineProperty(control, 'textContent', {get:()=>value,set:()=>controlWrites++});
+  }
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].afterSeq, 5);
+  assert.equal(list.children.length, 66);
+  assert.equal(list.children[65], retained);
+  assert.match(list.children[0].textContent, /^#37/);
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(list.children.length, 100);
+  assert.match(list.children[98].textContent, /^#20/);
+  const first = list.children[0];
+  t.mock.timers.tick(1000);
+  await flush();
+  assert.equal(list.children[0], first);
+  assert.equal(controlWrites, 0, 'live inserts must not rebuild unchanged controls');
   close.onclick();
   t.mock.timers.tick(3000);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 6);
+  const page = {rows:[event(10)],more:true};
+  assert.equal(await auditPage(async()=>({events:[]}),{swarmId:'s'},page),page);
 });
 
 const event = seq => ({ seq, kind: 'task.progress', payload: { swarmId: 's', taskId: 't', message: '正在验证' } });

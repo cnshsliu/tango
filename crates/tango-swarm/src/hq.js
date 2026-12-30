@@ -1,5 +1,5 @@
 import * as B from '/hq-engine.js';
-import { buildRoom, deskSignal, qualitySampler, officeLayout, canStand, memberTarget } from '/hq-scene.js';
+import { buildRoom, deskSignal, qualitySampler, officeLayout, canStand, memberTarget, monitorUpload, cacheOpaqueRoom, fitMonitorLine } from '/hq-scene.js';
 import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
 import { openOwner } from '/owner.js';
 import { openConsole, canRetry, openActivity } from '/hq-console.js';
@@ -494,12 +494,9 @@ function display(name, anchor, draw, action, flip = false) {
   const ctx = tex.getContext(),
     height = tex.getSize().height * 1024 / tex.getSize().width;
   ctx.scale(tex.getSize().width / 1024, tex.getSize().width / 1024);
-  let previous;
-  room.update.push(() => {
-    const [tag, title, lines] = draw(),
-      signature = JSON.stringify([tag, title, lines]);
-    if (signature === previous) return;
-    previous = signature;
+  plane.freezeWorldMatrix();
+  material.freeze();
+  const upload = monitorUpload(plane, ([tag, title, lines]) => {
     const accent = tag.startsWith('离线') ? '#a4b7ce' : tag.startsWith('在线') ? '#ffcb86' : '#89ffcd';
     const bg = ctx.createLinearGradient(0, 0, 1024, height);
     const offline = tag.startsWith('离线');
@@ -516,9 +513,7 @@ function display(name, anchor, draw, action, flip = false) {
     const line = (text, top, size, color) => {
       ctx.font = `600 ${size}px system-ui,sans-serif`;
       ctx.fillStyle = color;
-      let s = cleanText(text, 110);
-      while (s.length && ctx.measureText(s).width > 930) s = s.slice(0, -1);
-      ctx.fillText(s + (s.length < String(text).length ? '…' : ''), 36, top);
+      ctx.fillText(fitMonitorLine(cleanText(text, 110), s => ctx.measureText(s).width), 36, top);
     };
     line(tag, 53, 27, accent);
     line(title, 114, 49, '#f1fbff');
@@ -532,6 +527,7 @@ function display(name, anchor, draw, action, flip = false) {
     }
     tex.update();
   });
+  room.update.push(() => upload(draw()));
 }
 function build(r, layout) {
   forgetView();
@@ -602,7 +598,9 @@ function build(r, layout) {
     );
     const hit = memberTarget(B, scene, x, z);
     room.update.push(() => {
-      hit.isPickable = roster[i].signal !== 'away';
+      const enabled = roster[i].signal !== 'away';
+      if (hit.isPickable === enabled) return;
+      hit.isPickable = enabled;
       lastPick = '';
     });
     hit.metadata = { label: '成员 · ' + roster[i].name, action: () => {
@@ -639,6 +637,7 @@ function build(r, layout) {
     () => showDirectory(),
     true,
   );
+  if (desks.length >= 16) cacheOpaqueRoom(scene);
 }
 const compactMap = matchMedia('(max-width:800px), (max-height:550px)');
 function expandMap(open) {
@@ -698,16 +697,21 @@ function floorPlan() {
     grid.append(seat);
     room.update.push(() => {
       const m = roster[i];
+      const title = `${m.name} · ${m.role} · ${presence(m)}`;
+      if (seat.title === title) return;
       seat.textContent = m.name || m.role;
-      seat.title = `${m.name} · ${m.role} · ${presence(m)}`;
+      seat.title = title;
       seat.setAttribute('aria-label', `传送到 ${seat.title}`);
       seat.dataset.signal = m.active ? 'live' : m.online ? 'idle' : 'away';
     });
   });
+  let lastX, lastZ, lastYaw;
   room.locate = () => {
     if (grid.hidden) return;
     const pos = overhead?.pos || camera.position,
       yaw = (overhead?.rot || camera.rotation).y;
+    if (pos.x === lastX && pos.z === lastZ && yaw === lastYaw) return;
+    lastX = pos.x; lastZ = pos.z; lastYaw = yaw;
     marker.style.left = `${(0.5 + pos.x / room.width) * 100}%`;
     marker.style.top = `${(0.5 - pos.z / room.depth) * 100}%`;
     marker.style.transform = `translate(-50%,-50%) rotate(${yaw}rad)`;

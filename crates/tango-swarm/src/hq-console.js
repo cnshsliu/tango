@@ -102,6 +102,7 @@ const PAGE = 50;
 export async function auditPage(rpc, filter, previous, beforeSeq) {
   const cursor = beforeSeq ? { beforeSeq } : { afterSeq: previous?.rows[0]?.seq || 0 };
   const { events } = await rpc('audit.query', { ...filter, strictScope: true, newestFirst: true, limit: PAGE + 1, ...cursor });
+  if (previous && !events.length) return previous;
   const unique = new Map((previous?.rows || []).map(e => [e.seq, e]));
   for (const e of events) {
     if (e.payload?.swarmId === filter.swarmId && Number.isSafeInteger(e.seq) && (!beforeSeq || e.seq < beforeSeq))
@@ -121,27 +122,38 @@ export function openActivity(rpc, id) {
   const member = el('select'), task = el('select'), denied = el('button'), raw = el('button');
   const latest = el('button', '回到实时'), older = el('button', '更早记录');
   const members = new Map(), tasks = new Map();
+  const clock = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'medium' });
   function options(select, label, values, key) {
     select.setAttribute('aria-label', label);
     select.append(new Option(label, ''));
     for (const [id, row] of values) select.append(new Option(`${cleanText(row[key])} · ${id}`, id));
   }
   let page, before, timer, generation = 0, ready = false, deniedOnly = false, verbose = false;
-  function paint() {
-    raw.textContent = verbose ? '切换到摘要' : '查看原始事件';
-    denied.textContent = deniedOnly ? '仅拒绝：开' : '仅拒绝：关';
-    denied.setAttribute('aria-pressed', String(deniedOnly));
-    older.disabled = !page?.more;
-    list.replaceChildren();
+  function paint(previous) {
+    if (!previous) {
+      raw.textContent = verbose ? '切换到摘要' : '查看原始事件';
+      denied.textContent = deniedOnly ? '仅拒绝：开' : '仅拒绝：关';
+      denied.setAttribute('aria-pressed', String(deniedOnly));
+    }
+    if (older.disabled !== !page?.more) older.disabled = !page?.more;
+    // A live page is a descending sequence: prepend the new prefix and
+    // evict only the overflow. Resets and format changes start from scratch.
+    const head = previous?.rows[0]?.seq;
+    if (!head) list.replaceChildren();
     if (!page) return;
     if (!page.rows.length) list.append(el('p', '暂无匹配的活动'));
+    const added = [];
     for (const e of page.rows) {
+      if (head && e.seq <= head) break;
       const p = e.payload, mid = p.memberId || p.actor?.id || e.actor?.id;
-      const meta = [`#${e.seq}`, new Date(e.occurredAtMs).toLocaleString('zh-CN'), e.kind,
+      const time = new Date(e.occurredAtMs);
+      const meta = [`#${e.seq}`, Number.isFinite(+time) ? clock.format(time) : '时间未知', e.kind,
         members.get(mid)?.name, mid, tasks.get(p.taskId)?.title, p.taskId, e.eventId];
-      list.append(el('small', cleanText(meta.filter(Boolean).join(' · '), 600)),
+      added.push(el('small', cleanText(meta.filter(Boolean).join(' · '), 600)),
         verbose ? el('pre', safeJson(e)) : el('p', auditSummary(e, tasks)));
     }
+    list.prepend(...added);
+    while (list.children.length > PAGE * 2) list.removeChild(list.lastChild);
   }
   async function load() {
     const token = ++generation;
@@ -162,11 +174,13 @@ export function openActivity(rpc, id) {
       const next = await auditPage(rpc, { swarmId: id, deniedOnly,
         memberId: member.value || undefined, taskId: task.value || undefined }, page, before);
       if (!valid()) return;
-      const changed = !page || next.rows[0]?.seq !== page.rows[0]?.seq;
+      const previous = page;
       page = next;
-      status.textContent = `${before ? '历史 · 已停止跟随' : '实时 · 每 3 秒更新'} · ${page.rows.length} 条`;
-      if (changed) paint();
-      if (before) return;
+      const label = `${before ? '历史 · 已停止跟随' : '实时 · 每秒更新'} · ${page.rows.length} 条`;
+      if (status.textContent !== label) status.textContent = label;
+      if (!previous || page.rows[0]?.seq !== previous.rows[0]?.seq) paint(previous);
+      if (!before) timer = setTimeout(load, 1000);
+      return;
     } catch (e) {
       if (!valid()) return;
       status.textContent = `活动连接中断，自动重试中：${cleanText(e.message)}`;

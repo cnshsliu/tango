@@ -2345,7 +2345,11 @@ Idle and demo seats never type. Offline workers are not animated. In rooms with 
 the HUD skips backdrop blur and distant idle workers use one frozen, vertex-colored mesh each
 (beyond 7 scene units, returning to full detail within 6). Close views and live typing use the
 original articulated models. The extra idle meshes increase total mesh count but replace many
-enabled parts at distance. Render resolution adapts from the first frame of each room in 750 ms
+enabled parts at distance. Large rooms bake diffuse light on fixed matte surfaces and cull
+whole off-camera seats. With WebGL 2 depth textures, a stationary view can reuse the opaque
+room's color and depth until the view, size, roster or pose changes. Screens, moving figures,
+signals and translucent surfaces still render live; off-camera monitor changes coalesce until
+the next visible draw. Render resolution adapts from the first frame of each room in 750 ms
 windows (hardware scale 1–1.75): below 28 fps increase scale by 0.25, below 20 by 0.5; recover
 by 0.25 after four consecutive windows above 52 fps. Gaps of at least one second reset sampling.
 Only the current room is rendered. Favorites,
@@ -2358,7 +2362,7 @@ recent destinations and transition preferences are local to the browser. See the
 | `2` Tasks | 项目白板 → 查看任务：依赖、近期进度、历次执行与失败原因、交付物摘要；暂停且次数耗尽时可填理由并二次确认增加一次机会（可能自动恢复调度） | `swarm.get`、`task.get`、`audit.query`、`task.retry`；提交前复核任务 ID、状态、尝试次数和上限 |
 | 成员活动 | 点击电脑查看执行、模型、累计费用、允许工具与最近 20 条动作；只展示本项目该成员的动作摘要，不展开参数、结果、凭据或私聊正文 | `swarm.get`、`audit.query`、`action.list`；授权工具不表示已调用，未上报的调用不推断 |
 | `3` Approvals，`a/d`、`y` | 白板旁审批桌、小地图或待审批提醒 → 核对申请详情，填理由并二次确认批准或拒绝 | `approval.list/decide`，仅本项目待审批项；刷新不替换确认目标，提交前重读并比对原申请 |
-| `4` Activity，`v` | 白板旁活动大屏、小地图或项目诊断 → 摘要 / 脱敏原始事件、仅拒绝、成员和任务筛选、历史翻页 | `swarm.get`、`audit.query`，按项目每 3 秒增量轮询，按序号去重，每页 50 条，断线自动重试 |
+| `4` Activity，`v` | 白板旁活动大屏、小地图或项目诊断 → 摘要 / 脱敏原始事件、仅拒绝、成员和任务筛选、历史翻页 | `swarm.get`、`audit.query`，按项目每秒增量轮询，按序号去重，每页 50 条，断线每 3 秒重试 |
 | `h` 人工工位，F2 | 人工工位、会议桌、成员私聊 | `message.list/direct/discuss`，`task.get/pause/resume/humanTakeover/handback` |
 | CLI 创建向导 | 新建项目 → 只读预览 → 显式权限和硬预算 → 二次确认 | `swarm.define` → `swarm.create`，启动项目调度，不等同于 CLI 工作进程启动 |
 | RPC 项目管理 | 全局资源、管理与诊断、调预算、取消 | `resource.status`、`budget.status`、`coordinator.status`、`swarm.setBudget`、`swarm.cancel` |
