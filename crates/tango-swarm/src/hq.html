@@ -187,6 +187,18 @@
         max-height: 80dvh;
         color: inherit;
       }
+      .hq-panel input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 10px;
+        margin: 6px 0;
+        border: 1px solid var(--edge);
+        border-radius: 8px;
+        background: #14242c;
+      }
+      .hq-panel input::placeholder { color: #cedbdb; }
+      .hq-panel > button { float: right; }
+      .hq-panel [inert], button:disabled { opacity: .55; }
       dialog::backdrop {
         background: #07181f70;
         backdrop-filter: blur(4px);
@@ -628,7 +640,7 @@
         <option value="32">32 人</option>
       </select>
       <button id="home">大厅</button
-      ><button id="map" class="primary">传送 M</button><a id="dashboard" href="/">Dashboard</a>
+      ><button id="map" class="primary">传送 M</button><button id="manage" disabled>管理 C</button>
     </header>
     <aside id="dock" aria-label="传送快捷方式"></aside>
     <div id="touch" aria-label="移动">

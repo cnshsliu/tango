@@ -1035,7 +1035,13 @@ list and teleport search update together. On phones, expand and scroll the map f
 If your desk disappears, you return to the entrance. These are sample records only: no agents
 are created, no models are called and no charges accrue. In real offices,
 a worker without a current signal has an empty seat; its monitor can still show history. A
-monitor summarizes real events, not a desktop recording. Approval decisions stay in the Dashboard.
+monitor summarizes real events, not a desktop recording.
+
+**HQ 项目控制台。** 点击总裁室大屏、轻触顶部 **管理 C** 或按 `C`。大厅和总裁室先显示全局资源与全部项目；办公室直接进入本项目。点击 **管理与诊断** 查看预算、排队、租约、暂停原因和失败任务，展开 **近期审计** 核对事件。面板是快照，点 **刷新** 获取最新状态。待审批提示也直接打开场景内控制台；核对申请人、任务和内容，填写理由后批准或拒绝。
+
+1. 选 **新建项目**，输入目标，可逐行填写验收标准，并指定目录、基准引用和模板 ID。**只读预览** 不创建项目。核对推荐团队、推断的验收项、计划与警告。
+2. 明确选择权限模式、填写正数硬预算（元），点 **创建并启动**，核对最终参数再确认。启动指项目进入 `running`，不代表工作进程已启动。HQ 不开放 CLI 的 `--launch` 或进程控制。
+3. 暂停或调整预算须填写原因。恢复可能继续消耗预算；取消项目会撤销租约且不可恢复。写入前核对项目 ID 和操作，**返回修改** 或 `Esc` 可放弃尚未提交的操作。超时后先刷新核对结果，勿直接重试。断线或演示时不可提交。
 
 The New Swarm dialog can apply a built-in, user or project team template (`template.list`
 populates it at open time) or let the Runtime auto-select one from the goal text. Runtime-managed workers can be launched with `worker.spawn` / stopped with

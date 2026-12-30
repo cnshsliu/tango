@@ -2,6 +2,7 @@ import * as B from '/hq-engine.js';
 import { buildRoom } from '/hq-scene.js';
 import { team, destinations } from '/hq-data.js';
 import { openOwner } from '/owner.js';
+import { openConsole } from '/hq-console.js';
 
 const $ = (id) => document.getElementById(id),
   canvas = $('world');
@@ -120,6 +121,7 @@ demoSize.onchange = () => {
   navigate();
 };
 function navigate() {
+  $('manage').disabled = true;
   demoSize.hidden = route().id !== DEMO;
   dismiss();
   lastPath = null;
@@ -205,7 +207,7 @@ function preview(r) {
   $('live').textContent = 'DEMO · 示例数据';
   $('live').dataset.state = 'offline';
   $('place').textContent = '演示办公室 · 不连接真实任务';
-  $('dashboard').href = token ? '/embed' : '/';
+  $('manage').disabled = true;
   $('error').textContent = '';
   $('notice').hidden = true;
   lastPath = current();
@@ -319,6 +321,14 @@ $('query').onkeydown = (e) => {
     $('results').querySelector('.selected')?.scrollIntoView({ block: 'nearest' });
   }
 };
+function manage() {
+  const path = current(), id = route().id;
+  const live = () => current() === path && id !== DEMO && !$('manage').disabled &&
+    $('live').dataset.state === 'live' && navigator.onLine;
+  if (!live()) return;
+  dismiss();
+  openConsole({ rpc, refresh, live, enter: sid => go(base(sid)) }, id);
+}
 function collaborate(options) {
   const id = route().id;
   if (!id || id === DEMO || room.id !== id) return;
@@ -361,7 +371,7 @@ function renderRecord() {
       ),
     );
   if (room.id !== DEMO)
-    $('links').append(button('审批中心', () => location.assign($('dashboard').href + '&approvals')));
+    $('links').append(button('管理 / 审批中心', manage));
 }
 function presence(m) {
   return m.active ? '工作中' : m.online ? '在线 · 等待' : '离线';
@@ -495,7 +505,7 @@ function build(r, layout) {
     hit.metadata = { label: '成员 · ' + roster[i].name, action: () => openRecord({ mid }) };
   });
   display(
-    r.id ? '项目白板' : '项目传送台',
+    r.id ? '项目白板' : r.kind === 'ceo' ? '项目控制台' : '项目传送台',
     board,
     () => {
       const sw = bundles.get(r.id);
@@ -510,10 +520,10 @@ function build(r, layout) {
             r.kind === 'ceo' ? '总裁室   /   指挥中心' : '项目大厅   /   欢迎回来',
             swarms.length
               ? swarms.slice(0, 5).map((s) => `${s.state}    ${s.goal}`)
-              : ['在 Dashboard 创建首个项目'],
+              : ['按 C 创建首个项目'],
           ];
     },
-    () => (r.id ? go(base(r.id) + '/board') : showDirectory()),
+    () => (r.id ? go(base(r.id) + '/board') : r.kind === 'ceo' ? manage() : showDirectory()),
   );
   display(
     '传送门',
@@ -690,7 +700,7 @@ async function refresh() {
     $('live').textContent = r.id
       ? `${roster.filter((m) => m.active).length}/${roster.length} 工作中`
       : `${swarms.length} PROJECTS`;
-    $('dashboard').href = (token ? '/embed' : '/') + '?swarm=' + encodeURIComponent(r.id || '');
+    $('manage').disabled = false;
     const alert =
       entries.find((x) => x.alert && x.path.includes('/task/')) ||
       entries.find((x) => x.alert && /^\/hq\/swarm\/[^/]+$/.test(x.path));
@@ -703,7 +713,7 @@ async function refresh() {
     if (waiting) {
       $('notice').hidden = false;
       $('notice').textContent = `${waiting} 项待审批 · 打开审批中心`;
-      $('notice').onclick = () => location.assign($('dashboard').href + '&approvals');
+      $('notice').onclick = manage;
     }
     if (lastPath !== path) {
       lastPath = path;
@@ -714,6 +724,8 @@ async function refresh() {
     $('error').textContent = e.message;
     $('error').append(button('返回大厅', () => go('/hq')));
     $('live').dataset.state = 'offline';
+    $('manage').disabled = true;
+    document.querySelector('.hq-panel[open]')?.close();
     $('live').textContent = 'OFFLINE';
     roster.forEach((m) => {
       m.active = false;
@@ -797,6 +809,7 @@ $('home').onclick = () => go('/hq');
 $('view').onclick = toggleView;
 $('staff').onclick = () => showDirectory(true);
 $('map').onclick = () => showDirectory();
+$('manage').onclick = manage;
 document
   .querySelectorAll('[data-dismiss]')
   .forEach((b) => (b.onclick = () => b.closest('dialog').close()));
@@ -829,6 +842,7 @@ window.onkeydown = (e) => {
     showDirectory();
     return;
   }
+  if (e.code === 'KeyC') return manage();
   if (e.code === 'Home') go('/hq');
   if (e.code === 'KeyV') toggleView();
   if (e.code === 'Escape') {

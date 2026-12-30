@@ -2336,6 +2336,20 @@ recent scoped events. Computers show up to eight attributed summaries, not raw t
 Heartbeats expire after 30 seconds; recent task execution evidence can indicate activity for up
 to 120 seconds. Offline workers are not animated. Only the current room is rendered. Favorites,
 recent destinations and transition preferences are local to the browser. See the handbook for controls.
+### HQ 功能矩阵（`swarm_tui.rs` / `swarm_tui/owner.rs` 与 Runtime RPC）
+
+| TUI / 其他入口 | HQ 场景入口 | RPC 与范围 |
+|---|---|---|
+| `1` Swarms，`j/k`，`r`，`p` | 总裁室大屏、`C` / 管理、选择项目、刷新、暂停含原因或恢复 | `swarm.list/get/pause/resume` |
+| `2` Tasks | 项目白板、成员电脑、任务传送 | `swarm.get` 的任务与分配 |
+| `3` Approvals，`a/d`、`y` | 项目审批中心，核对 ID、理由并确认 | `approval.list/decide`，仅本项目待审批项 |
+| `4` Activity，`v` | 近期审计，展开事件详情 | `runtime.status`、`audit.query`，最近 500 个全局序号内的项目事件；非 TUI 流订阅 |
+| `h` 人工工位，F2 | 人工工位、会议桌、成员私聊 | `message.list/direct/discuss`，`task.get/pause/resume/humanTakeover/handback` |
+| CLI 创建向导 | 新建项目 → 只读预览 → 显式权限和硬预算 → 二次确认 | `swarm.define` → `swarm.create`，启动项目调度，不等同于 CLI 工作进程启动 |
+| RPC 项目管理 | 全局资源、管理与诊断、调预算、取消 | `resource.status`、`budget.status`、`coordinator.status`、`swarm.setBudget`、`swarm.cancel` |
+
+HQ 使用已有 `/api/rpc` 鉴权、来源和 CSRF 检查。控制台确认时固定目标，提交前重读状态、目标版本和预算；不是服务端原子版本锁，最终以 Runtime 校验为准。不会调用 `worker.spawn`、密钥或运行时管理接口。
+
 The engine license is served at `/hq-license.txt`; maintainers can rebuild the pinned, compressed
 engine with `sh crates/tango-swarm/vendor/build-hq-engine.sh`. Cargo builds use the checked-in bundle.
 The clickable floor plan tracks the camera and uses the same safe landing points as the directory.
