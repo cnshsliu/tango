@@ -17,69 +17,105 @@ export function checkTab(rows,id,host,url) {
   return t.targetId;
 }
 
-// One round, one new TaskSpace. Never attach to a supplied tab or Runtime.
-async function profile({name,host,root,swarmId,ids},checkTab,probe) {
-  const fs=await import('node:fs/promises');
-  const task=await createTaskSpace(name), id=checkTab(await task.tabs());
-  const page=task.page('p1');
+// Only the blank control creates a space. Subsequent rounds require its exact target.
+async function profile({name,host,root,swarmId,ids,phase,targetId},checkTab,probe,d) {
+  const io=await import('node:fs/promises');
+  const blank=phase==='blank', mobile=phase==='mobile', burst=phase==='burst';
+  d.step=blank?'创建空间':'恢复空间';
+  const task=blank?await createTaskSpace(name):await useTaskSpace(name);
+  d.step='页面归属';
+  const id=checkTab(await task.tabs(),targetId), page=task.page('p1');
+  async function ownedUrl() {
+    d.step='页面归属';checkTab(await task.tabs(),id);
+    d.step='页面地址';const url=await page.url();
+    d.step='页面归属';checkTab(await task.tabs(),id);
+    d.step='页面地址';return url;
+  }
   async function guard(path) {
-    checkTab(await task.tabs(),id);
-    const url=await page.url();
-    checkTab(await task.tabs(),id,host,url);
-    if(path && new URL(url).pathname!==path) throw Error('unexpected path');
+    const url=await ownedUrl();
+    if(url!==(path==='about:blank'?path:host+path)) throw Error();
   }
   async function evaluate(expression) {
+    d.step='探针调用';
     const r=await page.cdp('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});
-    if(r.exceptionDetails) throw Error('probe');
+    d.step='探针回包';
+    if(r.exceptionDetails||!r.result?.value) throw Error();
+    if(r.result.value.failed){d.step=r.result.value.failed;throw Error();}
     return r.result.value;
   }
   async function size(mobile) {
     await page.cdp('Emulation.setDeviceMetricsOverride',{mobile,width:mobile?390:1440,height:mobile?844:900,deviceScaleFactor:1});
     await page.cdp('Emulation.setTouchEmulationEnabled',{enabled:mobile,maxTouchPoints:5});
   }
-  const traces={};
-  await size(false);
-  // Control before loading any application code. Only a fresh blank page qualifies.
-  if(await page.url()!=='about:blank') throw Error('not blank');
-  traces.blank=await evaluate(`(async()=>{const stop=(${probe})(window);await new Promise(r=>setTimeout(r,6600));return stop()})()`);
-  for(const phase of ['desktop','mobile','burst']) {
-    const mobile=phase==='mobile', burst=phase==='burst';
+  const demo='/hq/demo', desk=demo+'/agent/2';
+  if(blank) {
+    const initial=await ownedUrl();
+    if(initial==='chrome://new-tab-page/') {
+      d.step='页面导航';await page.goto('about:blank');
+      await guard('about:blank');
+    } else if(initial!=='about:blank') throw Error();
+  } else await guard(phase==='desktop'?'about:blank':burst?desk:demo);
+  if(phase==='finish') {
+    d.step='结束空间';await task.finish({keep:[]});return {finished:true};
+  }
+  d.step='设备模拟';await size(mobile);
+  let trace;
+  if(blank) {
+    await guard('about:blank');
+    trace=await evaluate(`(async()=>{
+      const stop=(${probe})(window);let result;
+      try {await new Promise(r=>setTimeout(r,6600));if(document.hidden)throw Error();}
+      finally {result=stop();}
+      return result;
+    })()`);
+    await guard('about:blank');
+  } else {
     if(burst) {
-      await guard();
-      await page.evaluate(t=>sessionStorage.setItem('tango.swarm.token',t),(await fs.readFile(root+'/auth.token','utf8')).trim());
+      await guard(desk);
+      d.step='隔离认证';
+      await page.evaluate(t=>sessionStorage.setItem('tango.swarm.token',t),(await io.readFile(root+'/auth.token','utf8')).trim());
     }
-    await size(mobile);
-    const path=burst?'/hq/swarm/'+swarmId:'/hq/demo';
-    await page.goto(host+path); await guard(path);
+    const path=burst?'/hq/swarm/'+swarmId:demo;
+    d.step='页面导航';await page.goto(host+path); await guard(path);
+    d.step='工位加载';
     if(!burst) {
       await page.waitForFunction(()=>document.querySelectorAll('#floor [data-seat]').length===3);
       await page.selectOption('#demo-size','32');
     }
     await page.waitForFunction(()=>document.querySelectorAll('#floor [data-seat]').length===32);
-    if(mobile) await page.evaluate(()=>document.querySelector('[data-seat="2"]').click());
+    if(mobile) {
+      d.step='移动工位';await page.evaluate(()=>document.querySelector('[data-seat="2"]').click());
+    }
     if(burst) {
+      d.step='活动大屏';
       for(const [selector,label] of [['#floor-grid','活动大屏'],['dialog[open]','查看原始事件']]) {
         await page.waitForFunction(([s,t])=>[...document.querySelectorAll(s+' button')].some(b=>b.textContent===t&&!b.disabled),[selector,label]);
         await page.evaluate(([s,t])=>[...document.querySelectorAll(s+' button')].find(b=>b.textContent===t).click(),[selector,label]);
       }
       await page.waitForFunction(()=>[...document.querySelectorAll('.hq-activity pre')].some(p=>p.textContent.includes('swarm.created')));
     }
-    await guard();
-    traces[phase]=await evaluate(`(async()=>{
-      const B=await import('/hq-engine.js'), s=B.Engine.LastCreatedScene, e=s.getEngine();
-      await s.whenReadyAsync();
+    await guard(mobile?desk:path);
+    trace=await evaluate(`(async()=>{
+      let failed='引擎加载';try {
+      const B=await import('/hq-engine.js'), s=B.Engine.LastCreatedScene;
+      failed='场景就绪';
+      if(!s?.activeCamera)throw Error();
+      await s.whenReadyAsync();const e=s.getEngine();
+      failed='挂载探针';
       const scale=e.getHardwareScalingLevel(), stop=(${probe})(window,s,e);
       const wait=ms=>new Promise(r=>setTimeout(r,ms));
       let messages,latencyMs,trace;
       try {
         const start=performance.now();
         if(${burst}) {
-          const token=sessionStorage.getItem('tango.swarm.token');
+          failed='突发请求';const token=sessionStorage.getItem('tango.swarm.token');
           messages=await Promise.all(${JSON.stringify(ids)}.map(async(recipientMemberId,i)=>{
             const res=await fetch('/api/rpc',{method:'POST',redirect:'error',headers:{'Content-Type':'application/json','X-Tango-Dashboard':'1',Authorization:'Bearer '+token},
               body:JSON.stringify({method:'message.direct',params:{swarmId:${JSON.stringify(swarmId)},recipientMemberId,kind:'chat',text:'突发 '+i,idempotencyKey:'profile-'+i}})});
-            return (await res.json()).result.messageId;
+            const data=await res.json();if(!data.ok||!data.result.messageId)throw Error();
+            return data.result.messageId;
           }));
+          failed='突发可见';
           while(true){
             const text=[...document.querySelectorAll('.hq-activity pre')].map(p=>p.textContent).join(' ');
             if(messages.every(id=>text.includes(id))) break;
@@ -88,42 +124,67 @@ async function profile({name,host,root,swarmId,ids},checkTab,probe) {
           }
           latencyMs=performance.now()-start;
         }
-        await wait(Math.max(200,6600-performance.now()+start));
+        failed='帧采样';await wait(Math.max(200,6600-performance.now()+start));
         if(s.isDisposed||document.hidden) throw Error('invalid view');
       } finally {trace=stop();}
       return {...trace,scale,endScale:e.getHardwareScalingLevel(),messages,latencyMs};
+      }catch{return {failed};}
     })()`);
+    await guard(mobile?desk:path);
+    if(burst){d.step='返回演示页';await page.goto(host+demo);await guard(demo);}
   }
-  await guard(); await page.goto(host+'/hq/demo'); await guard('/hq/demo');
-  return {targetId:id,traces};
+  d.step='采样落盘';
+  await io.writeFile(root+'/'+phase+'.json',JSON.stringify(trace),{flag:'wx',mode:0o600});
+  return {targetId:id,phase};
 }
 
-async function finishProfile({name,host,targetId},checkTab) {
-  const task=await useTaskSpace(name);
-  checkTab(await task.tabs(),targetId);
-  if(await task.page('p1').url()!==host+'/hq/demo') throw Error('route');
-  checkTab(await task.tabs(),targetId);
-  await task.finish({keep:[]});
-  return {finished:true};
+const steps=['初始化','创建空间','恢复空间','页面归属','页面地址','设备模拟','隔离认证','页面导航','工位加载','移动工位','活动大屏',
+  '探针调用','探针回包','引擎加载','场景就绪','挂载探针','突发请求','突发可见','帧采样','返回演示页','采样落盘','结束空间'];
+class Diagnostic extends Error {}
+export function profileResult(code,out,err) {
+  if(code!==0) throw new Diagnostic(code===null?'调用中断或超时':'调用退出');
+  let value;
+  try {value=egoResult(code,out,err);}catch{throw new Diagnostic('回包解析');}
+  if('failed' in value) throw new Diagnostic(steps.includes(value.failed)?value.failed:'回包解析');
+  return value;
 }
-
+function script(args) {
+  return `{
+    const d={step:'初始化'};let result;
+    const run=${profile};
+    const checkTab=${checkTab};
+    const probe=${probe};
+    try {result=await run(${JSON.stringify(args)},checkTab,probe,d);}
+    catch {result={failed:${JSON.stringify(steps)}.includes(d.step)?d.step:'初始化'};}
+    console.log('HQ_RESULT:'+JSON.stringify(result));
+  }`;
+}
 let stage='预检';
 export async function runProfile(args,invoke,verify,save) {
-  stage='采集';
-  const {targetId,traces}=await invoke(`{const data=await (${profile})(${JSON.stringify(args)},${checkTab},${probe});console.log('HQ_RESULT:'+JSON.stringify(data));}`,180000);
-  assert.ok(typeof targetId==='string' && targetId.trim());
+  const traces={};let targetId;
+  for(const [phase,label] of Object.entries({blank:'空白页',desktop:'桌面',mobile:'移动',burst:'突发'})) {
+    stage=label;
+    const result=await invoke(script({...args,phase,targetId}),180000);
+    if(result.phase!==phase||typeof result.targetId!=='string'||!result.targetId.trim()||
+      (targetId!==undefined&&targetId!==result.targetId))throw new Diagnostic('回包解析');
+    targetId=result.targetId;
+    stage=label+'采样读取';
+    const trace=JSON.parse(readFileSync(args.root+'/'+phase+'.json','utf8'));
+    assert.ok(trace.raf.length>1&&(phase==='blank'||trace.draws.length>1));
+    traces[phase]=trace;
+  }
   stage='实例与审计核验';
   await verify(traces);
   stage='采样核验与保存';
   await save(traces);
   stage='归属复核与结束';
-  const scope={name:args.name,host:args.host,targetId};
-  assert.deepEqual(await invoke(`{const data=await (${finishProfile})(${JSON.stringify(scope)},${checkTab});console.log('HQ_RESULT:'+JSON.stringify(data));}`,15000),{finished:true});
+  const scope={name:args.name,host:args.host,targetId,phase:'finish'};
+  if((await invoke(script(scope),15000)).finished!==true)throw new Diagnostic('回包解析');
 }
 
 async function main() {
   assert.equal(process.argv.length,2);
-  const ego=execFileSync('/usr/bin/which',['ego-browser'],{encoding:'utf8'}).trim();
+  const ego=execFileSync('/usr/bin/which',['ego-browser'],{encoding:'utf8',stdio:['ignore','pipe','ignore']}).trim();
   const egoEnv=Object.fromEntries(['HOME','PATH','TMPDIR','USER','LOGNAME','LANG','XDG_RUNTIME_DIR'].filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
   let round, child;
   async function invoke(source,timeout) {
@@ -133,7 +194,8 @@ async function main() {
     round.stderr.setEncoding('utf8').on('data',s=>err+=s);
     const done=once(round,'close');
     round.stdin.on('error',()=>{}).end(source+'\n');
-    return egoResult((await done)[0],out,err);
+    const [code]=await done.catch(()=>{throw new Diagnostic('调用启动');});
+    return profileResult(code,out,err);
   }
   assert.deepEqual(await invoke(egoScript({phase:'preflight'}),15000),{ready:true});
   stage='隔离实例准备';
@@ -198,4 +260,6 @@ async function main() {
     for(const dir of [root,project,env.TANGO_HOME]) rmSync(dir,{recursive:true,force:true});
   }
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)) await main().catch(()=>{console.error('隔离帧诊断失败：'+stage);process.exitCode=1;});
+if(process.argv[1]===fileURLToPath(import.meta.url)) await main().catch(error=>{
+  console.error('隔离帧诊断失败：'+stage+(error instanceof Diagnostic?' / '+error.message:''));process.exitCode=1;
+});

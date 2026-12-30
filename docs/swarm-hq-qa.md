@@ -69,7 +69,9 @@ node crates/tango-swarm/tests/hq-profile-ego.mjs
 
 第二条另建临时 Runtime 和专属 TaskSpace，依次采集空白页、32 人桌面、移动、真实 32 条消息突发，核对审计后输出 `/tmp/hq-profile-*/profile.json`。比较 `summary` 各组的 RAF 时间戳间隔 `raf`、回调到达间隔 `callbacks`、同步 `scene.render` 耗时 `render`（含阻塞，不是 GPU 计时）和绘制结束间隔 `gaps`。直方图分界为 20/35/50/90/110 ms，等于界值进右桶。`slow` 将 ≥50 ms 间隔拆成绘制和绘制外时间，关联长任务（null 表示不支持）及 `changes` 中的缩放、尺寸和渲染目标创建；嵌套耗时不能相加。空白页也有约 100 ms 间隔且 HQ 慢帧主要耗在绘制外，才支持调度假设，不能仅凭 p95 定因。
 
-诊断采集轮回到 `/hq/demo` 后只返回采样和 `targetId`，不关闭页面。外层核验本次实例、突发审计及四组采样并保存文件后，才另起 `ego-browser nodejs` 轮，用本次随机名 `useTaskSpace`。读取页面地址前后均要求 `task.tabs()` 仅有 agent 的 `p1` 且目标 ID 与采集轮一致，地址须精确等于本次 origin 加 `/hq/demo`，才调用 `finish({keep:[]})`。失败只报阶段，不重试、不补关页面；结束轮失败时已保存的文件不代表整次成功。
+诊断与正式验收使用相同的默认 bootstrap、环境白名单、无页面预检及双流单标记解析。每组单独一轮（各限 180 秒），仅空白组创建随机 TaskSpace，后续只按本次名恢复。读取地址前后均要求 `task.tabs()` 唯一 agent `p1` 且目标 ID 不变。仅首次新建时，若初始地址精确为 `chrome://new-tab-page/`，只执行一次 `page.goto('about:blank')` 并复核归属和地址，不读取新标签内容或注入脚本。初始地址除该值和 `about:blank` 外均拒绝。确认精确 `about:blank` 后才模拟设备，探测前再次核验；桌面从该空白页导航；后续依次核对本次 origin 的 `/hq/demo`、移动工位 `/hq/demo/agent/2` 和本次项目路径。原始采样独占写入隔离 Runtime 临时目录，轮间回包只传组别和目标 ID，不再把四组长数组塞进一条日志。突发后返回演示页，外层核验实例、32 条审计和采样，保存后才另起结束轮复核精确 `/hq/demo` 并 `finish({keep:[]})`。
+
+排错只记录固定组别和白名单子阶段。例如“空白页 / 创建空间”在探针之前，“桌面 / 场景就绪”在引擎加载之后；“调用退出”“调用中断或超时”和“回包解析”分别检查 CLI、轮次时限和双流唯一完整标记。不要转发原始输出。失败不重试、不补关页面；结束轮失败时已保存的文件不代表整次成功。若报“空白页 / 初始化”且未创建空间，先检查生成代码：ego 0.6.5.39 的 nodejs 环境会在 `await (async function …)` 处失败，即使原生 Node 模拟通过。每轮先绑定 `run`（profile）、`checkTab` 和 `probe`，再 `await run(...)`，文件模块用 `io` 避免与 `fs` 同名。生成代码回归覆盖采集和结束轮，不替代隔离机实测。
 
 尺寸连续变化时直接画，稳定后才分配静态目标；大房间冻结材质就绪状态，仍逐帧绘制动态物体。`counts.captures/restores/effects` 分别统计整个引擎的 `bindFramebuffer/drawArraysType/enableEffect` 调用，不代表缓存命中或实际材质切换。用 `traces` 对照起止 scale、重建时间与突发 `latencyMs`；正式 FPS 仍用原验收脚本。
 
