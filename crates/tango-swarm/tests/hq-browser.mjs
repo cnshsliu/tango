@@ -16,6 +16,7 @@ try {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 900 },
     reducedMotion: 'reduce',
+    hasTouch: true,
   });
   page.setDefaultTimeout(12000);
   const errors = [];
@@ -45,7 +46,7 @@ try {
       'action.list': { actions: [{ swarmId: swarm.swarmId, actor: 'm-test', actionKind: 'tool.read', state: 'done', result: 'PRIVATE' }] },
       'swarm.get': {
         swarm,
-        members: [{ memberId: 'm-test', name: 'Rin', role: 'Tester', lastHeartbeatMs: Date.now() }],
+        members: [{ memberId: 'm-test', name: 'Rin', role: 'Tester', status: 'busy', lastHeartbeatMs: Date.now() }],
         tasks: [
           {
             taskId: 't-test',
@@ -70,7 +71,16 @@ try {
     await r.fulfill({ json: { ok: true, result: data[method] } });
   });
   await page.goto(host + '/hq/demo');
-  await page.waitForFunction(() => document.querySelector('#aim').textContent.includes('Kai'));
+  await page.waitForFunction(() => document.querySelector('#aim').textContent.includes('白板'));
+  await page.mouse.move(720, 450);
+  await page.waitForSelector('#hover:not([hidden])');
+  assert.match(await page.innerText('#hover'), /白板/);
+  await page.mouse.down();
+  await page.mouse.move(750, 450);
+  await page.mouse.move(720, 450);
+  await page.mouse.up();
+  assert.equal(await page.locator('dialog[open]').count(), 0, 'drag back is not a click');
+  await page.mouse.move(0,0);
   assert.equal(await page.locator('#floor [data-seat]').count(), 3, 'one teleport marker per member');
   await shot('office');
   await page.locator('[data-seat="1"]').click();
@@ -118,6 +128,7 @@ try {
       ];
     });
     assert.deepEqual(counts, [[n, n], [n, n], [n, n]], 'distinct people, seats and monitors');
+    await page.locator('#world').focus();
     await page.keyboard.press('Tab');
     assert.equal(await page.locator('#results [data-dest]').count(), n);
     await page.keyboard.press('Escape');
@@ -222,9 +233,33 @@ try {
   await checkMap();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
   await shot('mobile-32');
-  await page.click('[data-seat="32"]');
+  const origin = await cameraPosition();
+  await page.tap('[data-seat="32"]');
   await page.waitForURL('**/demo/agent/32');
   assert.ok(await page.locator('#floor-grid').isHidden());
+  await page.waitForFunction(() => document.querySelector('#aim').textContent.includes('32'));
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'world');
+  await page.touchscreen.tap(195,422);
+  await page.waitForSelector('#record[open]');
+  assert.match(await page.innerText('#title'), /32/);
+  await page.tap('#record [data-dismiss]');
+  await page.tap('#return-view');
+  assert.deepEqual(await cameraPosition(),origin);
+  console.log('32 人 390×844 FPS', await page.evaluate(async () => {
+    const { Engine } = await import('/hq-engine.js');
+    const scene = Engine.LastCreatedScene;
+    return new Promise(resolve => {
+      let frames = 0;
+      const start = performance.now();
+      const observer = scene.onAfterRenderObservable.add(() => {
+        frames++;
+        const elapsed = performance.now() - start;
+        if (elapsed < 3000) return;
+        scene.onAfterRenderObservable.remove(observer);
+        resolve(frames * 1000 / elapsed);
+      });
+    });
+  }));
   assert.deepEqual(errors, []);
   console.log('HQ browser checks passed');
 } finally {

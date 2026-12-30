@@ -1,5 +1,5 @@
 import * as B from '/hq-engine.js';
-import { buildRoom, deskSignal, renderScale } from '/hq-scene.js';
+import { buildRoom, deskSignal, renderScale, officeLayout, canStand, memberTarget } from '/hq-scene.js';
 import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
 import { openOwner } from '/owner.js';
 import { openConsole, canRetry, openActivity } from '/hq-console.js';
@@ -84,6 +84,7 @@ function route() {
   };
 }
 function unlock() {
+  drag = null;
   keys.clear();
   if (document.pointerLockElement === canvas) document.exitPointerLock();
 }
@@ -91,8 +92,47 @@ function dismiss() {
   unlock();
   for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
 }
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+let origin, turn;
+function rememberView() {
+  unlock();
+  clearHover();
+  if (compactMap.matches) expandMap(false);
+  canvas.focus({ preventScroll: true });
+  origin ??= { path: current(), pos: camera.position.clone(), rot: camera.rotation.clone(), overhead };
+  $('return-view').hidden = false;
+  overhead = null;
+  $('view').textContent = '俯视 V';
+}
+function forgetView() {
+  origin = turn = null;
+  $('return-view').hidden = true;
+}
+function restoreView() {
+  if (!origin) return;
+  unlock();
+  const { pos, rot, path } = origin;
+  overhead = origin.overhead;
+  $('view').textContent = overhead ? '第一人称 V' : '俯视 V';
+  camera.position.copyFrom(pos);
+  camera.rotation.copyFrom(rot);
+  if (current() !== path) history.replaceState(null, '', path);
+  lastPath = path;
+  forgetView();
+  canvas.focus();
+}
+$('return-view').onclick = restoreView;
+function focusStation(x, z, y, action) {
+  rememberView();
+  // Look across the open aisle rather than landing inside the front row.
+  const side = z < 0 || x < 0;
+  place(side ? 0 : x, side ? z - 1.65 : z - 2.1, vec(x, y, z));
+  action();
+}
 function go(path) {
   dismiss();
+  const focus = room?.id && path.startsWith(base(room.id) + '/');
+  if (focus) rememberView();
   if (current() === path) history.replaceState(null, '', path);
   else {
     if (camera)
@@ -106,7 +146,7 @@ function go(path) {
       );
     history.pushState(null, '', path);
   }
-  navigate();
+  navigate(Boolean(focus));
 }
 const demoSize = $('demo-size');
 demoSize.onchange = () => {
@@ -120,7 +160,9 @@ demoSize.onchange = () => {
   for (const key of ['results', 'title', 'details', 'links']) $(key).replaceChildren();
   navigate();
 };
-function navigate() {
+function navigate(focus = false) {
+  if (focus !== true) forgetView();
+  clearHover();
   $('manage').disabled = true;
   demoSize.hidden = route().id !== DEMO;
   dismiss();
@@ -129,7 +171,7 @@ function navigate() {
   $('view').textContent = '俯视 V';
   $('aim').textContent = '';
   target = null;
-  const ms = matchMedia('(prefers-reduced-motion: reduce)').matches
+  const ms = reduced.matches
     ? 0
     : { smooth: 300, cinematic: 1100 }[$('transition').value] || 0;
   if (ms) $('shade').animate([{ opacity: 0.85 }, { opacity: 0 }], ms);
@@ -430,9 +472,10 @@ function display(name, anchor, draw, action, flip = false) {
   const plane = B.MeshBuilder.CreatePlane(name, { width: w, height: h }, scene);
   plane.position.set(x, y, z);
   if (flip) plane.rotation.y = Math.PI;
+  const pixels = name.startsWith('电脑 · ') && (compactMap.matches || roster.length >= 16) ? 512 : 1024;
   const tex = new B.DynamicTexture(
     name,
-    { width: 1024, height: Math.round((1024 * h) / w) },
+    { width: pixels, height: Math.round((pixels * h) / w) },
     scene,
     true,
   );
@@ -443,8 +486,14 @@ function display(name, anchor, draw, action, flip = false) {
   material.backFaceCulling = false;
   plane.material = material;
   plane.metadata = { action, label: name };
+  const sign = room.signs.get(name);
+  if (sign) {
+    sign.metadata = plane.metadata;
+    sign.isPickable = true;
+  }
   const ctx = tex.getContext(),
-    height = tex.getSize().height;
+    height = tex.getSize().height * 1024 / tex.getSize().width;
+  ctx.scale(tex.getSize().width / 1024, tex.getSize().width / 1024);
   let previous;
   room.update.push(() => {
     const [tag, title, lines] = draw(),
@@ -485,6 +534,8 @@ function display(name, anchor, draw, action, flip = false) {
   });
 }
 function build(r, layout) {
+  forgetView();
+  clearHover();
   scene?.dispose();
   target = null;
   overhead = null;
@@ -495,23 +546,10 @@ function build(r, layout) {
   camera.minZ = 0.04;
   camera.fov = 1.04;
   camera.inputs.clear();
-  const count = roster.length,
-    columns = count <= 2 ? 2 : 4,
-    rows = Math.ceil(count / columns);
-  // Two banks around a clear 1.8 m sightline. Leave a full cross-aisle at
-  // both ends, including behind the last row of chairs at the Owner tables.
-  const width = columns === 4 ? 18 : 13,
-    depth = Math.max(11, rows * 3.6 + 7.4);
-  room = { id: r.id, kind: r.kind, width, depth, layout, update: [], obstacles: [] };
-  const desks = roster.map((m, i) => ({
-    index: i,
-    identity: m.memberId,
-    x: ((i % columns) - (columns - 1) / 2) * 3.5 + (i % columns < columns / 2 ? -0.65 : 0.65),
-    z: (rows - 1) * 1.8 - Math.floor(i / columns) * 3.6,
-    signal: () => roster[i]?.signal || 'away',
-  }));
+  room = { id: r.id, kind: r.kind, layout, update: [],
+    ...officeLayout(roster, i => roster[i]?.signal || 'away') };
+  const { desks, depth } = room;
   const board = { x: 0, y: 1.94, z: depth / 2 - 0.24, w: 5.2, h: 2.5 };
-  room.desks = desks;
   room.board = board;
   // Separate furniture, never synthetic roster entries or demo RPC targets.
   const stations = r.id && r.id !== DEMO ? [
@@ -520,10 +558,16 @@ function build(r, layout) {
     { x: -3.8, z: depth / 2 - 2, label: '审批桌', approval: true },
   ] : [];
   const auditBoard = { x: 4.45, y: board.y, z: board.z, w: 3.2, h: 2 };
-  room.tick = buildRoom(B, scene, { ...room, desks, stations,
+  room.tick = buildRoom(B, scene, { ...room, desks, stations, compact: compactMap.matches,
     boards: stations.length ? [board, auditBoard] : [board], doors: [{ x: 0, z: -depth / 2 }] });
+  room.signs = new Map(scene.meshes.filter(m => m.metadata?.destination).map(m => [m.metadata.destination, m]));
+  // The HQ pointer handlers already pick once per changed view, not per raw mouse event.
+  scene.skipPointerMovePicking = true;
   for (const { x, z, label, meeting, approval } of stations) {
-    const action = approval ? approvalDesk : () => collaborate({ meeting });
+    const action = () => focusStation(x, z, 1.28, approval ? approvalDesk : () => collaborate({ meeting }));
+    if (approval) room.approval = action;
+    else if (meeting) room.meeting = action;
+    else room.owner = action;
     display(label, { x, z, y: 1.28, w: 1.55, h: 0.88 },
       () => ['OWNER', label, [approval ? '详情 / 批准 / 拒绝' : meeting ? '会议 / 广播 / 决策' : '暂停 / 接管 / 交还']], action);
     const hit = B.MeshBuilder.CreateBox('station', { width: 2.3, height: 0.8, depth: 1 }, scene);
@@ -532,10 +576,11 @@ function build(r, layout) {
     hit.metadata = { label, action };
   }
   if (stations.length) {
+    room.audit = () => focusStation(auditBoard.x, auditBoard.z, auditBoard.y, activityBoard);
     display('活动大屏', auditBoard, () => {
       const lines = events.slice(-4).reverse().map(e => `#${e.seq} ${auditSummary(e)}`);
       return ['AUDIT', '活动大屏 · 点击查看历史', lines.length ? lines : ['暂无项目活动']];
-    }, activityBoard);
+    }, room.audit);
   }
   floorPlan();
   desks.forEach(({ x, z }, i) => {
@@ -554,10 +599,16 @@ function build(r, layout) {
       },
       () => go(base(room.id) + '/screen/' + encodeURIComponent(mid)),
     );
-    const hit = B.MeshBuilder.CreateBox('seat', { width: 0.77, height: 1.48, depth: 0.7 }, scene);
-    hit.position.set(x - 0.57, 0.78, z - 0.69);
-    hit.visibility = 0;
-    hit.metadata = { label: '成员 · ' + roster[i].name, action: () => openRecord({ mid }) };
+    const hit = memberTarget(B, scene, x, z);
+    room.update.push(() => {
+      hit.isPickable = roster[i].signal !== 'away';
+      lastPick = '';
+    });
+    hit.metadata = { label: '成员 · ' + roster[i].name, action: () => {
+      rememberView();
+      place(x + 0.6, z - 1.78, vec(x - 0.57, 1.15, z - 0.64));
+      openRecord({ mid });
+    } };
   });
   display(
     r.id ? '项目白板' : r.kind === 'ceo' ? '项目控制台' : '项目传送台',
@@ -603,23 +654,27 @@ function floorPlan() {
   if (!room.id) return;
   const board = button('任务白板', () => go(base(room.id) + '/board'));
   board.id = 'floor-board';
-  const door = button('入口', () => go(base(room.id)));
+  const door = button('入口', () => {
+    if (compactMap.matches) expandMap(false);
+    canvas.focus();
+    go(base(room.id));
+  });
   door.id = 'floor-door';
   // Keep the end buttons in the margins as the demo gains desk rows.
   if (room.id === DEMO) {
     board.style.top = '20px';
     door.style.top = 'calc(100% - 20px)';
   } else {
-    const desk = button('审批桌', approvalDesk);
+    const desk = button('审批桌', room.approval);
     desk.id = 'floor-approval';
-    Object.assign(desk.style, { left: '14%', top: '10%', width: '27%' });
-    const activity = button('活动大屏', activityBoard);
-    Object.assign(activity.style, { left: '85%', top: '10%', width: '29%' });
+    Object.assign(desk.style, { left: '15%', top: '24px', width: '28%' });
+    const activity = button('活动大屏', room.audit);
+    Object.assign(activity.style, { left: '85%', top: '24px', width: '29%' });
     grid.append(desk, activity);
     for (const meeting of [false, true]) {
-      const station = button(meeting ? '会议桌' : '人工工位', () => collaborate({ meeting }));
+      const station = button(meeting ? '会议桌' : '人工工位', meeting ? room.meeting : room.owner);
       station.style.left = meeting ? '83%' : '17%';
-      station.style.top = '93%';
+      station.style.top = 'calc(100% - 24px)';
       station.style.width = '31%';
       grid.append(station);
     }
@@ -628,7 +683,7 @@ function floorPlan() {
   marker.id = 'locator';
   grid.append(board, door, marker);
   const rows = new Set(room.desks.map((d) => d.z)).size;
-  grid.style.height = `${Math.max(152, rows * 42 + 76)}px`;
+  grid.style.height = `${Math.max(152, rows * 46 + 100)}px`;
   room.desks.forEach(({ x, z }, i) => {
     const id = roster[i].memberId;
     const seat = button('', () => {
@@ -637,7 +692,7 @@ function floorPlan() {
     });
     seat.dataset.seat = id;
     seat.style.left = `${(0.5 + x / room.width) * 100}%`;
-    seat.style.top = `${(0.5 - z / room.depth) * 100}%`;
+    seat.style.top = `${0.5 * parseFloat(grid.style.height) - z * 46 / 3.6}px`;
     seat.style.width = `${Math.min(31, 310 / room.width)}%`;
     grid.append(seat);
     room.update.push(() => {
@@ -657,13 +712,7 @@ function floorPlan() {
     marker.style.transform = `translate(-50%,-50%) rotate(${yaw}rad)`;
   };
 }
-function safe(x, z) {
-  return (
-    Math.abs(x) < room.width / 2 - 0.4 &&
-    Math.abs(z) < room.depth / 2 - 0.4 &&
-    !room.obstacles.some((o) => x > o.x1 - 0.16 && x < o.x2 + 0.16 && z > o.z1 - 0.16 && z < o.z2 + 0.16)
-  );
-}
+function safe(x, z) { return canStand(room, x, z); }
 function place(x, z, look) {
   if (!safe(x, z)) {
     outer: for (let radius = 0.25; radius < room.depth; radius += 0.25)
@@ -677,8 +726,18 @@ function place(x, z, look) {
         }
       }
   }
+  // Never interpolate through furniture. Ease only the shortest turn at the safe endpoint.
+  const from = camera.rotation.clone();
   camera.position.set(x, 1.66, z);
   camera.setTarget(look);
+  turn = null;
+  if (origin && !reduced.matches && $('transition').value !== 'instant') {
+    const to = camera.rotation.clone();
+    const delta = to.y - from.y;
+    from.y = to.y - Math.atan2(Math.sin(delta), Math.cos(delta));
+    turn = { from, to, start: performance.now() };
+    camera.rotation.copyFrom(from);
+  }
 }
 function arrive(r, positionOnly = false) {
   const task = r.type === 'task' ? bundles.get(r.id)?.tasks.find((t) => t.taskId === r.ref) : null;
@@ -824,6 +883,8 @@ async function refresh() {
 function toggleView() {
   if (!camera) return;
   unlock();
+  if (turn) camera.rotation.copyFrom(turn.to);
+  turn = null;
   if (overhead) {
     camera.position.copyFrom(overhead.pos);
     camera.rotation.copyFrom(overhead.rot);
@@ -837,6 +898,7 @@ function toggleView() {
 }
 function look(dx, dy) {
   if (!camera || overhead) return;
+  turn = null;
   camera.rotation.y += dx * 0.0025;
   camera.rotation.x = Math.max(-1.4, Math.min(1.4, camera.rotation.x + dy * 0.0025));
 }
@@ -847,21 +909,36 @@ function walk() {
     $('walk').textContent = '拖动环顾';
   });
 }
-let dragDistance = 0,
-  previousTouch;
-canvas.onpointerdown = (e) => {
-  dragDistance = 0;
-  previousTouch = [e.clientX, e.clientY];
+let drag, hover, lastPick = '';
+function clearHover() {
+  hover = null;
+  lastPick = '';
+  $('hover').hidden = true;
+  canvas.style.cursor = '';
+}
+function pick(x, y) {
+  if (!scene || turn || lastPath !== current()) return null;
+  return scene.pick(x, y)?.pickedMesh || null;
+}
+canvas.onpointerleave = clearHover;
+canvas.onpointerdown = e => {
+  clearHover();
+  if (!e.isPrimary || e.button !== 0) { drag = null; return; }
+  if (document.pointerLockElement === canvas) return;
+  canvas.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, hit: pick(e.clientX, e.clientY) };
 };
-canvas.onpointermove = (e) => {
+canvas.onpointercancel = () => { drag = null; };
+canvas.onpointermove = e => {
   if (document.pointerLockElement === canvas) look(e.movementX, e.movementY);
-  else if (e.buttons === 1 && previousTouch) {
-    const dx = e.clientX - previousTouch[0],
-      dy = e.clientY - previousTouch[1];
-    previousTouch = [e.clientX, e.clientY];
-    dragDistance += Math.hypot(dx, dy);
+  else if (drag?.id === e.pointerId) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.hypot(dx, dy) < 7) return;
+    drag.moved = true;
+    drag.x = e.clientX;
+    drag.y = e.clientY;
     look(dx, dy);
-  }
+  } else if (e.pointerType === 'mouse' && !e.buttons) hover = [e.clientX, e.clientY];
 };
 for (const pad of document.querySelectorAll('[data-key]')) {
   pad.onpointerdown = (e) => {
@@ -870,19 +947,18 @@ for (const pad of document.querySelectorAll('[data-key]')) {
   };
   pad.onlostpointercapture = () => keys.delete(pad.dataset.key);
 }
-canvas.onclick = (e) => {
-  if (!scene || dragDistance > 5) return;
-  const rect = canvas.getBoundingClientRect();
-  const hit =
-    document.pointerLockElement === canvas
-      ? target
-      : scene.pick(
-          e.clientX - rect.left, e.clientY - rect.top,
-        )?.pickedMesh;
-  if (hit?.metadata?.action) hit.metadata.action();
-  else walk();
+canvas.onpointerup = e => {
+  if (e.button !== 0) return;
+  if (document.pointerLockElement === canvas) return interact();
+  const down = drag;
+  drag = null;
+  if (down?.id !== e.pointerId || down.moved || Math.hypot(e.clientX-down.x, e.clientY-down.y) >= 7) return;
+  if (down.hit && down.hit === pick(e.clientX, e.clientY)) down.hit.metadata.action();
 };
-$('aim').onclick = () => target?.metadata.action();
+function interact() {
+  pick(canvas.clientWidth / 2, canvas.clientHeight / 2)?.metadata?.action();
+}
+$('aim').onclick = interact;
 $('walk').onclick = walk;
 $('home').onclick = () => go('/hq');
 $('view').onclick = toggleView;
@@ -896,7 +972,11 @@ document.onpointerlockchange = () => {
   $('walk').textContent = document.pointerLockElement ? '漫游中' : '进入漫游';
   keys.clear();
 };
-window.onblur = () => keys.clear();
+window.onblur = () => {
+  drag = null;
+  keys.clear();
+  clearHover();
+};
 window.onkeyup = (e) => keys.delete(e.code);
 window.onkeydown = (e) => {
   if (e.defaultPrevented || e.isComposing) return;
@@ -905,15 +985,20 @@ window.onkeydown = (e) => {
     history.go(e.key === 'ArrowLeft' ? -1 : 1);
     return;
   }
+  if (document.querySelector('dialog[open]')) return;
   if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
     e.preventDefault();
     showDirectory();
     return;
   }
-  if (document.querySelector('dialog[open]') || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
-  if (e.code === 'Tab') {
+  if (e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+  if (e.target.matches?.('input, textarea, select, [contenteditable]') && e.code !== 'Escape') return;
+  if (e.code === 'Tab' && (e.target === canvas || document.pointerLockElement === canvas)) {
     e.preventDefault();
-    showDirectory(true);
+    if (e.shiftKey) {
+      unlock();
+      $('map').focus();
+    } else showDirectory(true);
     return;
   }
   if (e.code === 'KeyM') {
@@ -926,9 +1011,14 @@ window.onkeydown = (e) => {
   if (e.code === 'KeyV') toggleView();
   if (e.code === 'Escape') {
     unlock();
-    if (overhead) toggleView();
+    if (compactMap.matches && !$('floor-grid').hidden) {
+      expandMap(false);
+      $('floor-toggle').focus();
+    } else if (overhead) toggleView();
+    else restoreView();
+    return;
   }
-  if (e.code === 'KeyF' || e.code === 'KeyE') target?.metadata.action();
+  if (e.code === 'KeyF' || e.code === 'KeyE') return interact();
   keys.add(e.code);
 };
 let sampleStart = 0, frames = 0, nextSignal = 0;
@@ -953,7 +1043,12 @@ function frame() {
   }
   const dt = Math.min(0.06, engine.getDeltaTime() / 1000),
     p = camera.position;
-  if (!overhead && !document.querySelector('dialog[open]')) {
+  if (turn) {
+    const t = reduced.matches ? 1 : Math.min(1, (now - turn.start) / 300);
+    B.Vector3.LerpToRef(turn.from, turn.to, 1 - (1 - t) ** 3, camera.rotation);
+    if (t === 1) turn = null;
+  }
+  if (!turn && !overhead && !document.querySelector('dialog[open]')) {
     const f = Number(keys.has('KeyW')) - Number(keys.has('KeyS')),
       s = Number(keys.has('KeyD')) - Number(keys.has('KeyA'));
     const step =
@@ -966,19 +1061,37 @@ function frame() {
     if (safe(p.x, z)) p.z = z;
   }
   room.locate?.();
-  room.tick(performance.now() / 1000);
+  room.tick(reduced.matches ? 0 : now / 1000);
   scene.render();
-  // Babylon converts CSS pixels to the scaled render target internally.
-  const hit = scene.pick(canvas.clientWidth / 2, canvas.clientHeight / 2)?.pickedMesh;
+  // Static hit volumes: re-pick only when the view, signal or pointer changes.
+  const key = [p.x, p.y, p.z, camera.rotation.x, camera.rotation.y, hover, !!turn, lastPath].join('/');
+  if (lastPick === key) return;
+  lastPick = key;
+  if (hover) {
+    const label = pick(...hover)?.metadata?.label;
+    const hint = $('hover');
+    hint.hidden = !label;
+    canvas.style.cursor = label ? 'pointer' : '';
+    if (label) {
+      hint.textContent = '点击查看 · ' + label;
+      hint.style.left = `${Math.max(4, Math.min(hover[0]+14, innerWidth-hint.offsetWidth-8))}px`;
+      hint.style.top = `${Math.min(hover[1]+18, innerHeight-50)}px`;
+    }
+  }
+  const hit = pick(canvas.clientWidth / 2, canvas.clientHeight / 2);
   if (hit !== target) {
     target = hit;
-    $('aim').textContent = hit?.metadata?.label ? 'E  ·  ' + hit.metadata.label : '';
+    $('aim').textContent = hit?.metadata?.label
+      ? (matchMedia('(pointer: coarse)').matches ? '轻触 · ' : 'E · ') + hit.metadata.label : '';
   }
 }
 try {
   engine = new B.Engine(canvas, true);
   engine.runRenderLoop(frame);
-  window.onresize = () => engine.resize();
+  window.onresize = () => {
+    clearHover();
+    engine.resize();
+  };
   refresh();
   setInterval(() => {
     if (!document.hidden) refresh();

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { team } from '../src/hq-data.js';
-import { buildRoom, deskSignal, renderScale } from '../src/hq-scene.js';
+import { buildRoom, deskSignal, renderScale, officeLayout, canStand, memberTarget } from '../src/hq-scene.js';
 import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 
@@ -35,6 +35,60 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
   signal = 'away'; tick(3);
   assert.equal(person.isEnabled(), false);
   assert.equal(scene.meshes.length, count);
+  scene.dispose();
+  for (const n of [1,3,6,8,12,16,32]) {
+    const roster = Array.from({length:n}, (_,i)=>({memberId:String(i),signal:'typing'}));
+    const layout = officeLayout(roster, i => roster[i].signal);
+    const next = new B.Scene(engine);
+    const approval = { x: -3.8, z: layout.depth / 2 - 2, label: '审批桌', approval: true };
+    const animate = buildRoom(B, next, { ...layout, stations: [approval] });
+    const sign = next.meshes.find(m => m.material?.name === 'hq_sign_审批桌');
+    assert.equal(sign.metadata.destination, '审批桌');
+    assert.equal(canStand(layout, approval.x, approval.z), false);
+    assert.ok(canStand(layout, 0, approval.z - 1.65));
+    if (n === 32) {
+      const vertices = next.meshes.filter(m => m.name.startsWith('hq_p')).reduce((n,m) => n + m.getTotalVertices(), 0);
+      console.log('32 人角色顶点数:', vertices);
+      assert.ok(vertices > 0 && vertices < 180000);
+    }
+    assert.equal(next.transformNodes.filter(node=>node.name.startsWith('hq_person_')).length,n);
+    const camera = new B.FreeCamera('touch', B.Vector3.Zero(), next);
+    camera.fov = 1.04;
+    engine.getRenderWidth = () => 390;
+    engine.getRenderHeight = () => 844;
+    for (const {x,z} of layout.desks) {
+      assert.equal(canStand(layout,x,z),false);
+      assert.ok(canStand(layout,x+0.6,z-1.78),`blocked desk ${n}: ${x},${z}`);
+      camera.position.set(x+0.6,1.66,z-1.78);
+      const monitor = B.MeshBuilder.CreatePlane('monitor',{width:1.55,height:0.91},next);
+      monitor.position.set(x,1.34,z);
+      const seat = memberTarget(B,next,x,z);
+      for (const [mesh, aim] of [[monitor,new B.Vector3(x,1.3,z)], [seat,new B.Vector3(x-0.57,1.15,z-0.64)]]) {
+        mesh.computeWorldMatrix(true);
+        camera.setTarget(aim);
+        camera.getViewMatrix(true);
+        assert.equal(next.pick(195,422)?.pickedMesh?.uniqueId, mesh.uniqueId, `${n}: ${mesh.name} at ${x},${z}`);
+      }
+    }
+    if (n === 32) {
+      const start = performance.now();
+      for(let i=0;i<120;i++) animate(i/60);
+      console.log('32 人动画逻辑 120 帧 (无 GPU) ms:', performance.now()-start);
+    }
+    next.dispose();
+    assert.deepEqual([next.meshes.length,next.transformNodes.length,engine.scenes.length],[0,0,0]);
+  }
+});
+
+test('500 scoped events reach all 32 seats',()=>{
+  const members = Array.from({length:32},(_,i)=>({memberId:`m${i}`,status:'busy',lastHeartbeatMs:now}));
+  const tasks = members.map(({memberId},i)=>({taskId:`t${i}`,status:'in_progress',assigneeMemberId:memberId}));
+  const events = Array.from({length:500},(_,i)=>({seq:i+1,occurredAtMs:now-500+i,kind:'task.progress',
+    payload:{swarmId:'s',memberId:`m${i%32}`,taskId:`t${i%32}`,message:`进度 ${i}`}}));
+  const start = performance.now();
+  const roster = team({swarm:{swarmId:'s',state:'running'},members,tasks},events,now);
+  console.log('500 事件归并 ms:',performance.now()-start);
+  assert.equal(roster.filter(m=>deskSignal(m,now)==='typing').length,32);
 });
 
 const now = 1800000000000;

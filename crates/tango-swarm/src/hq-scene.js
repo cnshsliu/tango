@@ -33,6 +33,35 @@ export function renderScale(scale, fps) {
   return fps < 28 ? Math.min(1.75, scale + 0.25) : fps > 52 ? Math.max(1, scale - 0.25) : scale;
 }
 
+export function officeLayout(roster, signal) {
+  const columns = roster.length <= 2 ? 2 : 4;
+  const rows = Math.ceil(roster.length / columns);
+  return {
+    width: columns === 4 ? 18 : 13,
+    depth: Math.max(11, rows * 3.6 + 7.4),
+    obstacles: [],
+    desks: roster.map((m, i) => ({
+      index: i,
+      identity: m.memberId,
+      x: ((i % columns) - (columns - 1) / 2) * 3.5 + (i % columns < columns / 2 ? -0.65 : 0.65),
+      z: (rows - 1) * 1.8 - Math.floor(i / columns) * 3.6,
+      signal: () => signal(i),
+    })),
+  };
+}
+
+export function memberTarget(B, scene, x, z) {
+  const hit = B.MeshBuilder.CreateBox('seat', { width: 0.53, height: 1.36, depth: 0.47 }, scene);
+  hit.position.set(x - 0.57, 0.7, z - 0.64);
+  hit.visibility = 0;
+  return hit;
+}
+
+export function canStand(room, x, z) {
+  return Math.abs(x) < room.width / 2 - 0.4 && Math.abs(z) < room.depth / 2 - 0.4 &&
+    !room.obstacles.some(o => x > o.x1 - 0.16 && x < o.x2 + 0.16 && z > o.z1 - 0.16 && z < o.z2 + 0.16);
+}
+
 export function buildRoom(B, scene, options = {}) {
   if (!B || !scene) throw new Error('buildRoom: BABYLON namespace and scene are required');
 
@@ -871,7 +900,8 @@ export function buildRoom(B, scene, options = {}) {
     });
     const face = stdMat('sign_' + label, { color: '#000000', emissiveTex: tex, unlit: true });
     addBox(M.brass, 2.2, 0.44, 0.07, x, y, z);
-    addPlane(face, 2.16, 0.405, x, y, z - 0.038);
+    // A unique material keeps this sign a separate mesh after batching.
+    addPlane(face, 2.16, 0.405, x, y, z - 0.038).metadata = { destination: label };
     for (const side of [-1, 1]) {
       const drop = H - y - 0.22;
       addBox(M.metalBlack, 0.018, drop, 0.018, x + side * 0.92, H - drop / 2, z);
@@ -1300,7 +1330,9 @@ export function buildRoom(B, scene, options = {}) {
     return own(m);
   }
   function pSphere(parent, mat, dia, x, y, z, sx, sy, sz, rx, ry, rz, seg) {
-    const m = B.MeshBuilder.CreateSphere('hq_p', { diameter: dia, segments: seg || 8 }, scene);
+    // Tiny curved details dominate triangle count on crowded floors.
+    const segments = desks.length >= 16 || opt.compact ? Math.min(seg || 8, 6) : seg || 8;
+    const m = B.MeshBuilder.CreateSphere('hq_p', { diameter: dia, segments }, scene);
     m.parent = parent;
     m.material = mat;
     m.position.set(x || 0, y || 0, z || 0);
@@ -2350,7 +2382,7 @@ export function buildRoom(B, scene, options = {}) {
       merged.isPickable = false;
       merged.receiveShadows = false;
       merged.checkCollisions = collideMats.has(mat);
-      try { merged.metadata = { hq: true }; } catch (e) { /* ignore */ }
+      merged.metadata = { ...merged.metadata, hq: true };
       try { if (typeof merged.freezeWorldMatrix === 'function') merged.freezeWorldMatrix(); } catch (e) { /* ignore */ }
     } else {
       for (const m of list) {

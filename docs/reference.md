@@ -2363,6 +2363,10 @@ HQ 使用已有 `/api/rpc` 鉴权、来源和 CSRF 检查。控制台确认时�
 The engine license is served at `/hq-license.txt`; maintainers can rebuild the pinned, compressed
 engine with `sh crates/tango-swarm/vendor/build-hq-engine.sh`. Cargo builds use the checked-in bundle.
 The clickable floor plan tracks the camera and uses the same safe landing points as the directory.
+Focus moves directly to a clear position, easing only the camera angle. Compact layouts and offices
+with 16+ members use 512-pixel computer textures and lower-detail curved character geometry.
+`node --test crates/tango-swarm/tests/hq-art.test.mjs` checks seven layouts, 390×844 center-ray picks,
+scene disposal and a 500-event burst without a GPU. Its animation timings are not rendered FPS.
 For the optional browser smoke test, run `node /path/to/crates/tango-swarm/tests/hq-browser.mjs <port> [screenshot-directory]`
 from a directory with Playwright installed (`CHROME_CHANNEL=chrome` for installed Chrome). It uses
 an isolated browser context and mock RPCs, including a simulated disconnect and recovery.

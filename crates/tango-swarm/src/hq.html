@@ -336,12 +336,12 @@
       }
       #floor-board {
         left: 50%;
-        top: 10%;
-        width: 44%;
+        top: 24px;
+        width: 39%;
       }
       #floor-door {
         left: 50%;
-        top: 93%;
+        top: calc(100% - 24px);
         width: 30%;
       }
       header:has(#demo-size:not([hidden])) ~ #floor {
@@ -620,6 +620,38 @@
           bottom: 68px;
         }
       }
+      #hover {
+        position: fixed;
+        pointer-events: none;
+        background: var(--glass);
+        color: var(--mint);
+        padding: 7px 12px;
+        border-radius: 9px;
+      }
+      #hover, #aim {
+        max-width: min(80vw, 320px);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #floor { max-height: calc(100dvh - 190px); overflow: auto; }
+      #world:focus-visible, button:focus-visible, select:focus-visible {
+        outline: 2px solid var(--mint);
+        outline-offset: -3px;
+      }
+      #return-view {
+        position: fixed;
+        left: 16px;
+        bottom: 94px;
+        background: var(--glass);
+        color: var(--mint);
+      }
+      @media (pointer: coarse), (max-width: 800px) {
+        #return-view { bottom: 192px; }
+        #floor { width: min(94vw, 340px); max-height: 52dvh; z-index: 2; }
+        #floor-grid button, #floor-toggle, #aim, #return-view { min-height: 40px; }
+        #aim { max-width: 45vw; }
+      }
       @media (prefers-reduced-motion: reduce) {
         * {
           transition: none !important;
@@ -630,7 +662,9 @@
     <link rel="stylesheet" href="/owner.css">
   </head>
   <body>
-    <canvas id="world" tabindex="0" aria-label="3D 办公室，单击进入漫游，按 M 传送"></canvas>
+    <canvas id="world" tabindex="-1" aria-label="3D 办公室，拖动环顾，按 M 传送，E 查看，Tab 列出成员，Shift Tab 返回控件"></canvas>
+    <button id="return-view" hidden>↩ 返回原视角</button>
+    <div id="hover" hidden></div>
     <div id="shade"></div>
     <header>
       <b id="brand"><span>◈</span>Tango HQ</b><span id="place">连接办公室…</span
@@ -670,7 +704,7 @@
       ><button id="view">俯视 V</button><button id="staff">成员 Tab</button
       ><span><kbd>Esc</kbd> 返回</span>
     </footer>
-    <dialog id="directory">
+    <dialog id="directory" aria-label="快速传送">
       <div class="bar">
         <b>快速传送</b
         ><select id="transition" aria-label="过渡效果">
@@ -687,7 +721,7 @@
       <div id="results"></div>
       <small>☆ 收藏 · Alt ← / → 返回或前进 · Home 大厅</small>
     </dialog>
-    <dialog id="record">
+    <dialog id="record" aria-labelledby="title">
       <div class="bar"><b id="title"></b><button data-dismiss>关闭 Esc</button></div>
       <div id="details"></div>
       <div id="links" class="bar"></div>
