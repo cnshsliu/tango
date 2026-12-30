@@ -25,6 +25,23 @@
 
 隔离回归：`node --test crates/tango-swarm/tests/hq-art.test.mjs` 使用离线 Babylon 几何验证空手、切换、复位、遮挡、距离与锁定，不连接 Runtime。浏览器验收需另核对移动轻摆、焦点和 Owner 回执。
 
+### 奖惩专项：分层复现（非整链通过报告）
+
+先执行下节的隔离环境设置（到 `mkdir -p "$TANGO_HOME"`），在无真实密钥、无现有服务的独立测试机从仓库根执行：
+
+```sh
+node --test crates/tango-swarm/tests/*.test.mjs
+cargo test --offline --locked -p tango-swarm --test dashboard hq_runtime
+cargo test --offline --locked -p tango-swarm --test model_proxy_runtime hq_feedback_is_task_mail_with_real_receipts
+node crates/tango-swarm/tests/hq-feedback-ego.mjs
+```
+
+- Engine 用临时数据库，检查另一项目、同项目其他成员、伪造发送者/会话、自定义文案和缺任务均拒绝；有效警告合并且任务不变，重启重试合并键不重复入队，发件人、收件人、任务和数量可读回。沿用管理与协作回归。
+- 模型代理测试自行启动临时 Runtime、临时成员会话及回环 SSE 替身，只注册测试值。检查首轮模型请求两种文案各一次、下一工具轮不重注入、两条投递/已读按消息关联模型动作，显式警告回复反向关联，未请求暂停。不是外部模型或真实员工行为证明。
+- ego 脚本要求 Node 22、ego-browser、WebGL 和允许本地监听。仅在随机回环端口提供白名单静态资源，使用随机命名服务和独立任务空间；**不连接 Dashboard**。内存副本替换 fetch、瞄准工位角色并以 50 ms 步进真实 HQ 帧，按键走浏览器。演示先断言零调用，再用合成在线项目验证 Esc、俯视、接触前断线、接触才发及丢响应刷新不重发。正常完成关闭本次任务空间。`target/hq-shots-*/01-empty.png` 至 `08-restored.png` 逐张核对双臂、右手递瓶、交接、饮用、换棒、压缩、回弹和恢复。控制台记录 Web Audio 调度：交接后约 350 ms 开盖，命中帧起 0/83/166/180 ms 三击和回弹，B 静音不再调度。不等于听感、真实帧率或手动瞄准验收。
+
+本次隔离工作树：Node 32/32（含 1、3 人房间传送点实际射线），ego 脚本语法通过。Cargo 离线索引缺 `serde`，Rust 未编译运行；脚本绑定 `127.0.0.1:0` 报 EPERM，未进入 ego、无截图及浏览器音效证据。下文历史记录不代表上述新增用例通过。
+
 ## 隔离复现
 
 仓库根执行，使用已缓存的 Cargo 依赖及 Node 22。不要指向已有 Runtime。`hq_runtime` 仅生成临时项目，不启动监听、模型或子进程；`approval.request`、`member.add`、`task.fail` 等仅作 Engine 造数，不代表 HTTP 对外开放。

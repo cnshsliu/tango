@@ -178,6 +178,17 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
         assert.equal(next.pick(195,422)?.pickedMesh?.uniqueId, mesh.uniqueId, `${n}: ${mesh.name} at ${x},${z}`);
       }
     }
+    // Match the ego fixture: use the actual desk arrival height and a ray at
+    // head level, including the avatar, chair and monitor in the hit test.
+    if (n === 1 || n === 3) {
+      const {x,z} = layout.desks[0];
+      camera.position.set(x+.6,1.66,z-1.78);
+      camera.setTarget(new B.Vector3(x-.57,1.21,z-.64));
+      camera.getViewMatrix(true);
+      animate(1);
+      for (const mesh of next.meshes) mesh.computeWorldMatrix(true);
+      assert.deepEqual(aimedMember(next,camera,'s'), {swarmId:'s',memberId:'0'});
+    }
     if (n === 32) {
       const start = performance.now();
       for(let i=0;i<120;i++) animate(i/60);

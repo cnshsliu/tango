@@ -41,6 +41,82 @@ fn start(t: &TestRoot) -> EngineHandle {
 }
 
 #[test]
+fn feedback_is_owner_scoped_and_replay_safe_across_restart() {
+    let t = TestRoot::new("hq-feedback");
+    let engine = start(&t);
+    let rpc = |method: &str, args| engine.dashboard_call(method, args).unwrap();
+    let create = || {
+        rpc(
+            "swarm.create",
+            json!({"goal":"QA","autonomy":"guarded","budgetCny":10,
+                "mode":"research","tasks":[{"title":"check"}]}),
+        )
+    };
+    let project = create();
+    let id = &project["swarmId"];
+    let task = &project["tasks"][0]["taskId"];
+    let add = |name| {
+        rpc(
+            "member.add",
+            json!({"swarmId":id,"name":name,"role":"implementer"}),
+        )["memberId"]
+            .clone()
+    };
+    let members = [add("A"), add("B")];
+    let detail = || rpc("task.get", json!({"taskId":task}));
+    let before = detail();
+    let member = &before["task"]["assigneeMemberId"];
+    let peer = members.iter().find(|m| *m != member).unwrap();
+    for m in &members {
+        rpc("member.heartbeat", json!({"memberId":m}));
+    }
+    let mut args = json!({"swarmId":id,"recipientMemberId":member,"taskId":task,
+        "kind":"warning","idempotencyKey":"first"});
+    for (field, value) in [
+        ("swarmId", create()["swarmId"].clone()),
+        ("recipientMemberId", peer.clone()),
+        ("memberSessionToken", json!("synthetic")),
+        ("senderMemberId", member.clone()),
+        ("text", json!("override")),
+        ("taskId", Value::Null),
+    ] {
+        let mut bad = args.clone();
+        bad[field] = value;
+        assert!(
+            engine.dashboard_call("message.direct", bad).is_err(),
+            "{field}"
+        );
+    }
+    let first = rpc("message.direct", args.clone());
+    args["idempotencyKey"] = json!("merged");
+    let second = rpc("message.direct", args.clone());
+    assert_eq!(first["messageId"], second["messageId"]);
+    assert_eq!(second["count"], 2);
+    assert_eq!(before["task"], detail()["task"]);
+    engine.shutdown().unwrap();
+    let restarted = start(&t);
+    let replay = restarted.dashboard_call("message.direct", args).unwrap();
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["messageId"], first["messageId"]);
+    let list = restarted
+        .dashboard_call("message.list", json!({"swarmId":id}))
+        .unwrap();
+    let rows = list["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(
+        row["senderMemberId"],
+        format!("owner:{}", id.as_str().unwrap())
+    );
+    assert_eq!(&row["recipientMemberId"], member);
+    assert_eq!(&row["taskId"], task);
+    assert_eq!(row["payload"]["count"], 2);
+    assert_eq!(row["intent"], "notification");
+    assert_eq!(row["receipt"], "queued");
+    restarted.shutdown().unwrap();
+}
+
+#[test]
 fn owner_messages_hold_handback_and_retry() {
     let t = TestRoot::new("hq-owner");
     let engine = start(&t);
