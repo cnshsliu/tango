@@ -2341,9 +2341,14 @@ recent scoped events. Computers show up to eight attributed summaries, not raw t
 Heartbeats expire after 30 seconds; recent task execution evidence can indicate activity for up
 to 120 seconds in reports. The office uses a stricter signal: a fresh heartbeat, running project,
 `busy` member, `in_progress` task and attributed execution event for that task within eight seconds.
-Idle and demo seats never type. Offline workers are not animated. The scene batches rigid geometry
-by material and joint, and adjusts render resolution every three seconds (hardware scale 1–1.75,
-reduce resolution below 28 fps, recover above 52 fps). Only the current room is rendered. Favorites,
+Idle and demo seats never type. Offline workers are not animated. In rooms with 16 or more desks,
+the HUD skips backdrop blur and distant idle workers use one frozen, vertex-colored mesh each
+(beyond 7 scene units, returning to full detail within 6). Close views and live typing use the
+original articulated models. The extra idle meshes increase total mesh count but replace many
+enabled parts at distance. Render resolution adapts from the first frame of each room in 750 ms
+windows (hardware scale 1–1.75): below 28 fps increase scale by 0.25, below 20 by 0.5; recover
+by 0.25 after four consecutive windows above 52 fps. Gaps of at least one second reset sampling.
+Only the current room is rendered. Favorites,
 recent destinations and transition preferences are local to the browser. See the handbook for controls.
 ### HQ 功能矩阵（`swarm_tui.rs` / `swarm_tui/owner.rs` 与 Runtime RPC）
 

@@ -560,6 +560,12 @@
       #record::backdrop {
         backdrop-filter: blur(2px);
       }
+      /* Avoid extra compositing passes over a moving, crowded floor. */
+      body.crowded :is(header, footer, #aim, #notice, #error, dialog, #floor, #dock button),
+      body.crowded #record::backdrop,
+      body.crowded dialog::backdrop {
+        backdrop-filter: none;
+      }
       @media (pointer: coarse) {
         #touch {
           display: grid;

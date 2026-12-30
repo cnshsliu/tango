@@ -1,5 +1,5 @@
 import * as B from '/hq-engine.js';
-import { buildRoom, deskSignal, renderScale, officeLayout, canStand, memberTarget } from '/hq-scene.js';
+import { buildRoom, deskSignal, qualitySampler, officeLayout, canStand, memberTarget } from '/hq-scene.js';
 import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
 import { openOwner } from '/owner.js';
 import { openConsole, canRetry, openActivity } from '/hq-console.js';
@@ -546,9 +546,10 @@ function build(r, layout) {
   camera.minZ = 0.04;
   camera.fov = 1.04;
   camera.inputs.clear();
-  room = { id: r.id, kind: r.kind, layout, update: [],
+  room = { id: r.id, kind: r.kind, layout, update: [], sample: qualitySampler(),
     ...officeLayout(roster, i => roster[i]?.signal || 'away') };
   const { desks, depth } = room;
+  document.body.classList.toggle('crowded', desks.length >= 16);
   const board = { x: 0, y: 1.94, z: depth / 2 - 0.24, w: 5.2, h: 2.5 };
   room.board = board;
   // Separate furniture, never synthetic roster entries or demo RPC targets.
@@ -1021,7 +1022,7 @@ window.onkeydown = (e) => {
   if (e.code === 'KeyF' || e.code === 'KeyE') return interact();
   keys.add(e.code);
 };
-let sampleStart = 0, frames = 0, nextSignal = 0;
+let nextSignal = 0;
 function frame() {
   if (!scene || document.hidden) return;
   const now = performance.now();
@@ -1033,14 +1034,9 @@ function frame() {
       if ($('record').open) renderRecord();
     }
   }
-  frames++;
-  if (now - sampleStart >= 3000) {
-    const scale = engine.getHardwareScalingLevel();
-    const next = renderScale(scale, frames * 1000 / (now - sampleStart));
-    if (sampleStart && now - sampleStart < 4000 && next !== scale) engine.setHardwareScalingLevel(next);
-    sampleStart = now;
-    frames = 0;
-  }
+  const scale = engine.getHardwareScalingLevel();
+  const next = room.sample(now, scale);
+  if (next !== scale) engine.setHardwareScalingLevel(next);
   const dt = Math.min(0.06, engine.getDeltaTime() / 1000),
     p = camera.position;
   if (turn) {

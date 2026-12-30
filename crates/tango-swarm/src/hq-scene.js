@@ -30,7 +30,31 @@ export function deskSignal(member, now) {
 
 // Hardware scaling is inverse resolution. Avoid oscillation on mid-range GPUs.
 export function renderScale(scale, fps) {
-  return fps < 28 ? Math.min(1.75, scale + 0.25) : fps > 52 ? Math.max(1, scale - 0.25) : scale;
+  return fps < 28 ? Math.min(1.75, scale + (fps < 20 ? 0.5 : 0.25)) : fps > 52 ? Math.max(1, scale - 0.25) : scale;
+}
+
+// Count intervals, not callbacks. Start at the first frame of this room, not
+// navigation time. Require four consecutive fast windows before stepping up.
+export function qualitySampler() {
+  let start, previous, intervals = 0, fast = 0;
+  return (now, scale) => {
+    if (previous === undefined || now - previous >= 1000) {
+      start = previous = now;
+      intervals = fast = 0;
+      return scale;
+    }
+    previous = now;
+    intervals++;
+    const elapsed = now - start;
+    if (elapsed < 750) return scale;
+    const fps = intervals * 1000 / elapsed;
+    start = now;
+    intervals = 0;
+    fast = fps > 52 ? fast + 1 : 0;
+    if (fast && fast < 4) return scale;
+    fast = 0;
+    return renderScale(scale, fps);
+  };
 }
 
 export function officeLayout(roster, signal) {
@@ -1365,6 +1389,40 @@ export function buildRoom(B, scene, options = {}) {
     return len;
   }
 
+  // Bake the complete seated pose once, before animation. MergeMeshes bakes
+  // world coordinates in input order; keep the original rig for close views
+  // and live typing. Only the distant idle pose shares a matte shader.
+  let distantMaterial;
+  function idleBatch(root) {
+    if (desks.length < 16) return null;
+    const parts = root.getChildMeshes();
+    const colors = new Float32Array(parts.reduce((sum, m) => sum + m.getTotalVertices(), 0) * 4);
+    let offset = 0;
+    for (const part of parts) {
+      part.computeWorldMatrix(true);
+      const { r, g, b } = part.material.diffuseColor;
+      for (let i = part.getTotalVertices(); i > 0; i--) {
+        colors[offset++] = r;
+        colors[offset++] = g;
+        colors[offset++] = b;
+        colors[offset++] = 1;
+      }
+    }
+    const mesh = B.Mesh.MergeMeshes(parts, false, true);
+    if (!mesh) return null;
+    own(mesh).name = 'hq_idle';
+    mesh.setVerticesData('color', colors);
+    if (!distantMaterial) {
+      distantMaterial = stdMat('idle', { noSpec: true });
+      distantMaterial.maxSimultaneousLights = 4;
+    }
+    mesh.material = distantMaterial;
+    mesh.setParent(root);
+    mesh.freezeWorldMatrix();
+    mesh.setEnabled(false);
+    return { mesh, parts, active: false };
+  }
+
   function makePerson(desk, index, dx, dz) {
     // A seat shuffle must not give someone a new silhouette.
     let identity = 4111;
@@ -1573,7 +1631,7 @@ export function buildRoom(B, scene, options = {}) {
       { width: 0.46, height: 0.024, depth: 0.094 }, scene));
     beacon.position.set(dx, 1.832, dz + 0.05);
     const person = {
-      root, body, head, beacon,
+      root, body, head, beacon, batch: idleBatch(root),
       armL: armNodes[0].armNode, armR: armNodes[1].armNode,
       elbowL: armNodes[0].elbowNode, elbowR: armNodes[1].elbowNode,
       handL: armNodes[0].hand, handR: armNodes[1].hand,
@@ -2423,6 +2481,18 @@ export function buildRoom(B, scene, options = {}) {
     for (const p of persons) {
       const target = p.state === 'typing' ? 1 : 0;
       if (p.state === 'away') continue;
+      const batch = p.batch;
+      if (batch) {
+        const eye = scene.activeCamera?.position;
+        // Hysteresis prevents repeated rig switches at walking distance.
+        const far = !target && !!eye && B.Vector3.DistanceSquared(eye, p.root.position) > (batch.active ? 36 : 49);
+        if (far !== batch.active) {
+          batch.active = far;
+          batch.mesh.setEnabled(far);
+          for (const part of batch.parts) part.setEnabled(!far);
+        }
+        if (far) continue;
+      }
       if (target) p.beacon.scaling.x = 0.88 + 0.12 * Math.sin(t * 3 + p.phase);
       p.blend += (target - p.blend) * k;
       const w = clamp(p.blend, 0, 1);
