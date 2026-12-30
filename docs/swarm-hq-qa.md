@@ -48,12 +48,12 @@ cargo build --offline --locked --target-dir target -p tango-swarm --bin tango-sw
 node crates/tango-swarm/tests/hq-ego.mjs
 ```
 
-脚本在 `/tmp/hq-ego-*` 下独立创建 HOME、项目、配置和 Runtime，子进程只接收白名单环境。回环动态端口先由 OS 分配；释放后若被抢占则失败，不接管。先核对新子进程 PID、lsof 监听者、临时根内的 `runtime.json` 与 socket，再验证未授权 401、Bearer `runtime.status` 的 PID/runtimeId、空项目集。仅用本次生成的 `auth.token`，由 HQ 自己读取 sessionStorage 并发原认证请求，不访问 Dashboard 页面、不改白名单、不直接访问数据库。随机命名 ego 服务，只创建一个 TaskSpace、使用其 p1；成功后另起一轮 finish。若监听、身份、ego 或触控条件失败，停止并记录失败阶段，勿回退到默认服务或个人页面。正常退出或断言失败时终止自己的 serve 子进程并删除临时 Runtime、项目和配置；失败时保留该隔离空间供诊断，测试机销毁时一并丢弃临时 HOME。
+脚本在 `/tmp/hq-ego-*` 下独立创建 HOME、项目、配置和 Runtime，子进程只接收白名单环境。回环动态端口先由 OS 分配；释放后若被抢占则失败，不接管。先核对新子进程 PID、lsof 监听者、临时根内的 `runtime.json` 与 socket，再验证未授权 401、Bearer `runtime.status` 的 PID/runtimeId、空项目集。仅用本次生成的 `auth.token`，由 HQ 自己读取 sessionStorage 并发原认证请求，不访问 Dashboard 页面、不改白名单、不直接访问数据库。随机命名 ego 服务，只创建一个 TaskSpace、使用其 p1；续轮操作前核对上一轮的页面来源，单轮超时 180 秒，成功后另起一轮 finish。若监听、身份、ego 或触控条件失败，停止并记录失败阶段，勿回退到默认服务或个人页面。正常退出或断言失败时终止自己的 serve 子进程并删除临时 Runtime、项目和配置；失败时保留该隔离空间供诊断，测试机销毁时一并丢弃临时 HOME。
 
 ### 证据判读
 
 - 以终端打印的 `evidence` 目录为准。`report.json` 逐阶段写入，须退出码 0 且 `complete: true`；残缺报告只作排错。`created.png` 只证明运行态。每次状态检查另经本实例认证 IPC 只读 `worker.list`（不在 HTTP 白名单），要求非空且所有 processId 为空，同时 `activeProcesses=0`。无执行器、模型、密钥配置；不把运行态、成员或消息回执当成 Worker 执行。
-- `/hq` 大厅 → 总裁室 → 新建调研项目，预览、明确 guarded/¥10、二次确认，390×844 触摸暂停、恢复、预算 ¥15；办公室会议桌向两位成员发送 Owner 会议并看回执，审批桌分别批准/拒绝无执行内容的 `qa` 申请，取消后活动大屏查看原始事件。独立认证 RPC 回读状态、审批 ID/理由/决定人和严格项目审计，检查单次写入。申请造数和独立压力项目走真实 HTTP，不替代被测 UI。检查 `pause-confirm-mobile.png`、`owner.png`、`audit.png` 的中文、金额与按钮可见性。
+- `/hq` 大厅 → 总裁室 → 新建调研项目，预览、明确 guarded/¥10、二次确认，390×844 触摸暂停、恢复、预算 ¥15；办公室会议桌向两位成员发送 Owner 会议并看回执，审批桌分别批准/拒绝无执行内容的 `qa` 申请，取消后活动大屏查看原始事件。独立认证 RPC 回读状态、审批 ID/理由/决定人和严格项目审计，检查单次写入。报告 `transitions` 记录暂停来源（必须为 `dashboard` HTTP 传输，不是跳转页面）、预算前后值、会议收件人和两条审批决定。申请造数和独立压力项目走真实 HTTP，不替代被测 UI。检查 `pause-confirm-mobile.png`、`owner.png`、`audit.png` 的中文、金额与按钮可见性。
 - 真实 `/hq/demo` 七档 1/3/6/8/12/16/32，检查人物、工位、屏幕数量及位置，反复 1↔32 检查旧场景 disposed、单场景和网格/材质/纹理/缓存计数；不等于 GPU 显存已回收。用真实页面 Resource Timing 中已知非零的 `/api/rpc` 作阳性对照，演示页检查整页已完成请求为零，覆盖至少两轮 3 秒刷新。`mobile-32.png` 对应 390×844、CDP 真实 touch 序列、可信 touch 指针、按住前进后验证相机移动、触摸地图传送；非实体手机实测。
-- `demo-32.png`、`mobile-32.png` 对应 32 人演示渲染；另建 32 名未启动成员的压力项目，`burst.png` 对应活动大屏打开时并发 32 条真实 Owner 消息，记录至所有消息 ID 出现在原始事件的 `latencyMs` 并核对审计条数。三组均用 Babylon 渲染后回调采样 ≥6.5 秒，报告帧间隔数、耗时、平均 FPS、p95/最大帧间隔和起止缩放。请附测试机 GPU、系统和 ego 版本；不以逻辑测试或刷新率代替实测。
+- `demo-32.png`、`mobile-32.png` 对应 32 人演示渲染；另建 32 名未启动成员的压力项目，`burst.png` 对应活动大屏打开时并发 32 条真实 Owner 消息，记录至所有消息 ID 出现在原始事件的 `latencyMs` 并按 `phases.burst.messages` 中的 32 个不同 ID 逐条核对项目、Owner 和目标成员。三组均用 Babylon 渲染后回调采样 ≥6.5 秒（突发组至少覆盖最后一条消息可见后的下一帧），报告帧间隔数、耗时、平均 FPS、p95/最大帧间隔和起止缩放。请附测试机 GPU、系统和 ego 版本；不以逻辑测试或刷新率代替实测。
 - 仅对比图的 before 使用另一随机回环端口只读提供 `git show 94321f10` 的演示静态资源；after 使用当前 Runtime 的 `/hq/demo`。三人、1440×900、倍率 1、相同相机坐标，人工并排检查 `before/after-aisle.png`、`before/after-desk.png` 的光照、遮挡和可读性。双窗口审批竞争、断线重连、实体机与全部 TUI 细项尚不在这条自动链路内。

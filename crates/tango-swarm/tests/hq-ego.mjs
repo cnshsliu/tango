@@ -29,6 +29,12 @@ export function verifyAudit(events, id, approvals) {
   for (const kind of ['swarm.created','swarm.paused','swarm.resumed','swarm.budget_changed','message.discussion','swarm.cancelled'])
     assert.equal(events.filter(e => e.kind === kind).length, 1, kind);
   assert.equal(events.find(e=>e.kind==='swarm.created').payload.creationSource,'hq');
+  const pause = events.find(e=>e.kind==='swarm.paused').payload;
+  assert.equal(pause.transport,'dashboard');
+  assert.equal(pause.requestedBy,'dashboard-user');
+  assert.equal(pause.reason,'隔离维护');
+  const budget = events.find(e=>e.kind==='swarm.budget_changed').payload;
+  assert.deepEqual([budget.beforeCny,budget.afterCny,budget.changedBy,budget.reason],[10,15,'dashboard-user','隔离复核']);
   const meeting = events.find(e=>e.kind==='message.discussion').payload;
   assert.equal(meeting.owner,'owner:'+id);
   assert.equal(meeting.kind,'meeting');
@@ -36,7 +42,30 @@ export function verifyAudit(events, id, approvals) {
   const decisions = events.filter(e => e.kind === 'approval.decided');
   assert.equal(decisions.length, 2);
   assert.equal(new Set(approvals).size, 2);
-  approvals.forEach((id,i) => assert.equal(decisions.find(e => e.payload.approvalId === id)?.payload.approved, i === 0));
+  approvals.forEach((id,i) => {
+    const decision = decisions.find(e => e.payload.approvalId === id)?.payload;
+    assert.equal(decision?.approved,i===0);
+    assert.equal(decision.decidedBy,'dashboard-user');
+    assert.equal(decision.reason,i===0?'隔离批准':'隔离拒绝');
+  });
+  return {transport:pause.transport,budget:[budget.beforeCny,budget.afterCny],meetingRecipients:meeting.memberIds,
+    decisions:decisions.map(({payload:{approvalId,approved,decidedBy,reason}})=>({approvalId,approved,decidedBy,reason}))};
+}
+export function verifyBurst(events, swarmId, ids, messages) {
+  const sent = events.filter(e=>e.kind==='message.sent');
+  assert.equal(sent.length,32);
+  for(const list of [ids,messages]) {
+    assert.equal(list.length,32);
+    assert.equal(new Set(list).size,32);
+    assert.ok(list.every(id=>typeof id==='string' && id.length));
+  }
+  ids.forEach((id,i)=>{
+    const p = sent.find(e=>e.payload.messageId===messages[i])?.payload;
+    assert.equal(p?.swarmId,swarmId);
+    assert.equal(p.senderMemberId,'owner:'+swarmId);
+    assert.equal(p.kind,'chat');
+    assert.equal(p.recipientMemberId,id);
+  });
 }
 export function frameStats(times) {
   const frames = times.length - 1, ms = times.at(-1) - times[0];
@@ -155,7 +184,8 @@ async function main() {
       const args = {name,phase,host,baseline,output,project,root,...extra};
       const script = phase === 'finish' ? `const task=await useTaskSpace('${name}'); await task.finish({keep:[]});` :
         `const result=await (${exercise})(${JSON.stringify(args)}); console.log('HQ_RESULT:'+JSON.stringify(result));`;
-      round = spawn(ego,['--ego-server-name='+name,'nodejs'],{env,cwd:home,stdio:['pipe','pipe','inherit']});
+      const egoEnv = {...env,PATH:env.PATH+':'+process.execPath.slice(0,process.execPath.lastIndexOf('/'))};
+      round = spawn(ego,['--ego-server-name='+name,'nodejs'],{env:egoEnv,cwd:home,timeout:180000,stdio:['pipe','pipe','inherit']});
       let text = '';
       round.stdout.setEncoding('utf8').on('data',s => text+=s);
       const done = once(round,'close');
@@ -202,7 +232,7 @@ async function main() {
     }
     const {live} = await run('cancel'); await state('cancelled',15);
     const {events} = await rpc('audit.query',{swarmId,strictScope:true,limit:500});
-    verifyAudit(events,swarmId,approvals);
+    report.transitions = verifyAudit(events,swarmId,approvals);
     report.audit = events.map(({seq,kind})=>({seq,kind}));
     const demo = await run('demo'); verifyTrace(live,demo.calls,demo.ms);
     await run('mobile');
@@ -210,12 +240,12 @@ async function main() {
     const load = await rpc('swarm.create',{goal:'隔离压力采样',maxMembers:32,budgetCny:1,autonomy:'guarded',autoPlan:false});
     const ids = [];
     for (let i=0;i<32;i++) ids.push((await rpc('member.add',{swarmId:load.swarmId,name:'QA'+i,role:'tester'})).memberId);
-    await run('burst',{swarmId:load.swarmId,ids});
+    const burst = await run('burst',{swarmId:load.swarmId,ids});
     const loadRows = await workers(identity,token,load.swarmId);
     verifyWorkers(loadRows,(await status()).activeProcesses);
     assert.equal(loadRows.length,32);
     const audit = await rpc('audit.query',{swarmId:load.swarmId,strictScope:true,limit:500});
-    assert.equal(audit.events.filter(e=>e.kind==='message.sent').length,32);
+    verifyBurst(audit.events,load.swarmId,ids,burst.messages);
     await run('before'); await run('after');
     await run('finish'); report.complete = true; save();
   } finally {

@@ -1,6 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyInstance, verifyWorkers, frameStats, verifyTrace, verifyAudit } from './hq-ego.mjs';
+import { verifyInstance, verifyWorkers, frameStats, verifyTrace, verifyAudit, verifyBurst } from './hq-ego.mjs';
+
+test('burst must reach 32 distinct intended recipients with the same IDs in UI and audit',()=>{
+  const ids = Array.from({length:32},(_,i)=>'m'+i);
+  const messages = ids.map(id=>'msg-'+id);
+  const events = ids.map((recipientMemberId,i)=>({kind:'message.sent',payload:{swarmId:'s',senderMemberId:'owner:s',
+    kind:'chat',recipientMemberId,messageId:messages[i]}}));
+  const check = () => verifyBurst(events,'s',ids,messages);
+  check();
+  events[0].payload.messageId = messages[1];
+  assert.throws(check);
+  events[0].payload.messageId = messages[0];
+  events[0].payload.senderMemberId = 'm1';
+  assert.throws(check);
+  events[0].payload.senderMemberId = 'owner:s';
+  ids.reverse();
+  assert.throws(check);
+});
+
+test('ego round must not drive a page outside the expected isolated origin', async()=>{
+  const {exercise}=await import('./hq-ego-page.mjs');
+  const host='http://127.0.0.1:49155';
+  let driven=false;
+  globalThis.useTaskSpace=async()=>({page:()=>({openedBy:'agent',evaluate:async()=>host+'0',cdp:async()=>{driven=true;}})});
+  try {
+    await assert.rejects(exercise({phase:'pause',host}),/unexpected ego page/);
+    assert.equal(driven,false);
+  } finally {delete globalThis.useTaskSpace;}
+});
 
 test('reject stale metadata, different listener, and mismatched authenticated peer', () => {
   const meta = {pid:42, runtimeId:'fresh', endpoint:'/tmp/test/run/r.sock', authTokenFile:'auth.token'};
@@ -22,9 +50,17 @@ test('audit requires exactly one scoped transition and both distinct decisions',
     'message.discussion','approval.decided','approval.decided','swarm.cancelled']
     .map((kind,i) => ({kind,payload:{swarmId:'qa',approvalId:String(i),approved:i===5}}));
   events[0].payload.creationSource = 'hq';
+  Object.assign(events[1].payload,{transport:'dashboard',requestedBy:'dashboard-user',reason:'隔离维护'});
+  Object.assign(events[3].payload,{beforeCny:10,afterCny:15,changedBy:'dashboard-user',reason:'隔离复核'});
+  for(const i of [5,6]) Object.assign(events[i].payload,{decidedBy:'dashboard-user',reason:i===5?'隔离批准':'隔离拒绝'});
   Object.assign(events[4].payload,{owner:'owner:qa',kind:'meeting',memberIds:['a','b']});
   const check = rows => verifyAudit(rows,'qa',['5','6']);
   check(events);
+  for(const [index,patch] of [[1,{transport:'ipc'}],[3,{afterCny:16}],[5,{reason:'隔离拒绝'}],[6,{decidedBy:'other'}]]) {
+    const copy=structuredClone(events);
+    Object.assign(copy[index].payload,patch);
+    assert.throws(()=>check(copy));
+  }
   assert.throws(() => check(events.slice(1)));
   assert.throws(() => check(events.map(e=>({...e,payload:{...e.payload,creationSource:'api'}}))));
   assert.throws(() => check(events.map(e=>({...e,payload:{...e.payload,owner:'other'}}))));

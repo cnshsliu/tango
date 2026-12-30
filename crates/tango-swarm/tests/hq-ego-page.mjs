@@ -5,6 +5,10 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
   const task = phase === 'create' ? await createTaskSpace(name) : await useTaskSpace(name);
   const page = task.page('p1');
   assert.notEqual(page.openedBy,'unknown');
+  if(phase!=='create') {
+    const expected=phase==='after'?baseline:host;
+    assert.equal(await page.evaluate(()=>location.origin),expected,'unexpected ego page');
+  }
   const mobile = phase === 'mobile' || phase === 'pause';
   const width = mobile ? 390 : 1440, height = mobile ? 844 : 900;
   await page.cdp('Emulation.setDeviceMetricsOverride',{width,height,mobile,deviceScaleFactor:1});
@@ -86,7 +90,7 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
       };
       try {
         await until(()=>times.length>=2);
-        let latencyMs;
+        let latencyMs, messages;
         if(burst) {
           const start=performance.now();
           const token=sessionStorage.getItem('tango.swarm.token');
@@ -104,9 +108,11 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
             return responses.every(id=>raw.includes(id));
           });
           latencyMs=performance.now()-start;
+          messages=responses;
         }
-        await until(()=>times.at(-1)-times[0]>=6500);
-        return {times,scaleStart:scale,scaleEnd:e.getHardwareScalingLevel(),latencyMs,meshes:s.meshes.length};
+        const last=times.length;
+        await until(()=>times.length>last && times.at(-1)-times[0]>=6500);
+        return {times,scaleStart:scale,scaleEnd:e.getHardwareScalingLevel(),latencyMs,messages,meshes:s.meshes.length};
       } finally {s.onAfterRenderObservable.remove(observer);}
     },burst || null);
   }
