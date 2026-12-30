@@ -1,6 +1,7 @@
 import * as B from '/hq-engine.js';
 import { buildRoom } from '/hq-scene.js';
 import { team, destinations } from '/hq-data.js';
+import { openOwner } from '/owner.js';
 
 const $ = (id) => document.getElementById(id),
   canvas = $('world');
@@ -318,6 +319,14 @@ $('query').onkeydown = (e) => {
     $('results').querySelector('.selected')?.scrollIntoView({ block: 'nearest' });
   }
 };
+function collaborate(options) {
+  const id = route().id;
+  if (!id || id === DEMO || room.id !== id) return;
+  const bundle = bundles.get(id);
+  if (!bundle?.owner || $('live').dataset.state !== 'live') return alert('Runtime 不可用，请刷新后重试');
+  unlock();
+  openOwner(rpc, refresh, bundle, options);
+}
 function openRecord(item) {
   dismiss();
   record = item;
@@ -337,6 +346,14 @@ function renderRecord() {
     $('links').append(
       button('查看工位', () => go(base(room.id) + '/agent/' + encodeURIComponent(m.memberId))),
     );
+  if (room.id !== DEMO && bundle?.owner) {
+    const taskId = m?.task?.taskId || record.tid;
+    if (m) $('links').append(button('私聊 / 补充 / 纠偏', () => collaborate({ memberId: m.memberId, taskId })));
+    $('links').append(
+      button('人工工位 · 接管 / 交还', () => collaborate({ taskId })),
+      button('会议桌 · 讨论 / 决策', () => collaborate({ meeting: true, taskId })),
+    );
+  }
   if (record.tid && tasks[0]?.assigneeMemberId)
     $('links').append(
       button('传送到电脑', () =>
@@ -430,7 +447,21 @@ function build(r, layout) {
   const board = { x: 0, y: 1.94, z: depth / 2 - 0.24, w: 5.2, h: 2.5 };
   room.desks = desks;
   room.board = board;
-  room.tick = buildRoom(B, scene, { ...room, desks, boards: [board], doors: [{ x: 0, z: -depth / 2 }] });
+  // Separate furniture, never synthetic roster entries or demo RPC targets.
+  const stations = r.id && r.id !== DEMO ? [
+    { x: -2.65, z: -depth / 2 + 2.25, label: '人工工位', meeting: false },
+    { x: 2.65, z: -depth / 2 + 2.25, label: '会议桌', meeting: true },
+  ] : [];
+  room.tick = buildRoom(B, scene, { ...room, desks, stations, boards: [board], doors: [{ x: 0, z: -depth / 2 }] });
+  for (const { x, z, label, meeting } of stations) {
+    const action = () => collaborate({ meeting });
+    display(label, { x, z, y: 1.28, w: 1.55, h: 0.88 },
+      () => ['OWNER', label, [meeting ? '会议 / 广播 / 决策' : '暂停 / 接管 / 交还']], action);
+    const hit = B.MeshBuilder.CreateBox('station', { width: 2.3, height: 0.8, depth: 1 }, scene);
+    hit.position.set(x, 0.4, z);
+    hit.visibility = 0;
+    hit.metadata = { label, action };
+  }
   floorPlan();
   const box = (x, y, z, w, h, d) => {
     const b = B.MeshBuilder.CreateBox('bezel', { width: w, height: h, depth: d }, scene);
@@ -513,6 +544,14 @@ function floorPlan() {
   if (room.id === DEMO) {
     board.style.top = '20px';
     door.style.top = 'calc(100% - 20px)';
+  } else {
+    for (const meeting of [false, true]) {
+      const station = button(meeting ? '会议桌' : '人工工位', () => collaborate({ meeting }));
+      station.style.left = meeting ? '83%' : '17%';
+      station.style.top = '93%';
+      station.style.width = '31%';
+      grid.append(station);
+    }
   }
   const marker = document.createElement('span');
   marker.id = 'locator';

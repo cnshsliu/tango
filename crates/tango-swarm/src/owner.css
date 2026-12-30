@@ -1,0 +1,25 @@
+dialog.owner-tools {
+  width: min(94vw, 620px);
+  max-height: 86dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+  line-height: 1.45;
+}
+.owner-tools :is(p, pre) { white-space: pre-wrap; }
+.owner-tools :is(textarea, select) {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin: 10px 0;
+  padding: 10px;
+  border: 1px solid #728795;
+  border-radius: 8px;
+  background: #14242c;
+  color: white;
+  font-size: 16px;
+}
+.owner-tools button, .owner-tools label { display: inline-flex; align-items: center; min-height: 42px; margin: 3px; white-space: normal; }
+.owner-tools input[type=checkbox] { width: 20px; height: 20px; margin: 4px; flex-shrink: 0; }
+.owner-tools [role=alert] { color: #ffba90; }

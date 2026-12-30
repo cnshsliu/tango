@@ -1002,6 +1002,23 @@ the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, 
 Approvals). Choose **Tango HQ** for the lobby or **Teleport to office** for the selected Swarm.
 The Teams, Tasks and Activity tables can jump straight to a project, member, monitor or task.
 
+In **Teams**, choose **私聊** next to a member. In a live HQ office, click the person or
+monitor for the same menu. Chat goes to that member; select an assigned task for **Supplement**
+or **Steer** (interrupt and continue). The Dashboard toolbar, office entrance and expandable
+floor map also offer **人工工位** and **会议桌**. These controls are absent in the demo.
+
+- At the meeting table select 2–8 participants or explicitly broadcast to everyone. Record a
+  decision against the latest post to sync the original audience. Check each Runtime receipt:
+  accepted is not read, and only a matching explicit reply appears as an answer. On a stale
+  goal or version, reopen the panel and check the latest thread before sending again.
+- At the human desk choose the task, pause, then reload. Wait for writer exit and successful
+  takeover before opening the package workspace. Commit on the assigned branch or save
+  `report.md` for review. Close all writers and explicitly confirm before handing back.
+  Partial work or a plan requests continuation; abandon leaves the task paused. Closing the
+  panel alone does not release ownership. Use **Approvals** separately for approval decisions.
+- In the Swarm TUI press `h`, then try `chat 1 What is blocked?` or `show 1`. Enter previews
+  writes; verify the target before F2. Type `refresh` for updated receipts and task numbers.
+
 In HQ, click **进入漫游** to capture the mouse, or drag to look around. Walk with `WASD`, hold
 `Shift` to move faster, and press `E`/`F` or click a monitor, board or door. `Esc` dismisses a
 panel or releases the mouse. `V` toggles a raised viewpoint. Touch devices have directional

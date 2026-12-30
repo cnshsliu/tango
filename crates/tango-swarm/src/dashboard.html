@@ -64,6 +64,7 @@
   .graph-arrow { display: flex; align-items: center; color: var(--muted); }
   .graph-node span { font-size: 11px; }
 </style>
+<link rel="stylesheet" href="/owner.css">
 </head>
 <body>
 <header>
@@ -80,6 +81,8 @@
   <button data-teleport="/hq">Tango HQ</button>
   <button id="office" class="good">Teleport to office</button>
   <button id="locate">Search HQ · ⌘/Ctrl K</button>
+  <button id="owner-desk" disabled>人工工位 · Human desk</button>
+  <button id="owner-meeting" disabled>会议桌 · Discussions</button>
   <button id="pause-btn">Pause</button>
   <button id="resume-btn">Resume</button>
   <span class="spacer" style="flex:1"></span>
@@ -125,7 +128,8 @@
   </div>
 </dialog>
 
-<script>
+<script type="module">
+import {openOwner, ownerRows, handbackArgs} from '/owner.js';
 const state = { runtime: null, swarms: [], swarmId: null, view: 'overview', swarm: null, coordinator: null,
   deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, templates: [], events: [], messages: [], handoffs: [], lastSeq: 0, loading: false };
 
@@ -199,7 +203,7 @@ async function refresh(quiet = false) {
         rpc('dispute.list', { swarmId: sid }),
         rpc('resource.status', {}),
         rpc('audit.query', { swarmId: sid, afterSeq: Math.max(0, runtime.lastEventSeq - 500), limit: 500 }),
-        rpc('message.list', { swarmId: sid }).catch(() => ({ messages: [] })),
+        rpc('message.list', { swarmId: sid }).catch(e => ({ messages: [], error: e.message })),
         rpc('handoff.list', { swarmId: sid }).catch(() => ({ handoffs: [] }))
       ]);
       if (state.swarmId !== sid) return;
@@ -208,6 +212,7 @@ async function refresh(quiet = false) {
       state.approvals = approvals.approvals || [];
       state.proposals = proposals.proposals || []; state.disputes = disputes.disputes || [];
       state.resources = resources; state.events = events.events || [];
+      state.mailError = messages.error;
       state.messages = messages.messages || []; state.handoffs = handoffs.handoffs || [];
       state.lastSeq = state.events.length ? state.events[state.events.length - 1].seq : 0;
     } else {
@@ -263,6 +268,12 @@ function renderChrome() {
 
 function render() {
   const root = document.getElementById('content');
+  const bundle = state.swarm;
+  for (const id of ['owner-desk', 'owner-meeting']) {
+    const btn = document.getElementById(id);
+    btn.disabled = !bundle?.owner;
+    btn.onclick = () => launchOwner(bundle, {meeting:id === 'owner-meeting'});
+  }
   switch (state.view) {
     case 'overview': root.innerHTML = viewOverview(); break;
     case 'teams': root.innerHTML = viewTeams(); break;
@@ -331,7 +342,7 @@ function viewTeams() {
   <table id="team-hierarchy"><thead><tr><th>Swarm / team</th><th>State</th><th>Autonomy</th><th>Template</th><th>Context</th></tr></thead><tbody>${hierarchy || '<tr><td colspan="5" class="muted">No swarms</td></tr>'}</tbody></table>
   <div class="section-title">Current team roles ${roleSummary}</div>
   <table id="member-table"><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Allowed dirs</th><th>Allowed tools</th><th>Budget</th><th>Last heartbeat</th><th>Record</th></tr></thead><tbody>
-    ${members.map(m => `<tr><td><strong>${esc(m.name)}</strong><div class="mono muted">${esc(m.memberId)}</div></td>
+    ${members.map(m => `<tr><td><strong>${esc(m.name)}</strong><div class="mono muted">${esc(m.memberId)}</div><button data-owner-chat="${esc(m.memberId)}">私聊 · Chat / Supplement / Steer</button></td>
       <td>${esc(m.role)}</td><td>${esc(m.kind)}</td><td>${badge(m.status)}</td><td>${esc(m.model || '—')}</td>
       <td class="mono">${esc((m.capabilities || []).join(', ') || '—')}</td>
       <td class="mono">${esc((m.allowedDirs || []).join(', ') || '—')}</td>
@@ -407,11 +418,9 @@ function activityRows() {
 function discussions() {
   const s = state.swarm?.swarm;
   if (!s || s.swarmId !== state.swarmId) return '';
-  const owner = state.swarm.owner.memberId;
-  const posts = new Map(), replies = new Map();
-  for (const m of state.messages) {
-    if (m.intent === 'reply' && m.recipientMemberId === owner) replies.set(m.correlationId, m);
-    if (m.senderMemberId !== owner || !m.payload.threadId) continue;
+  const posts = new Map();
+  for (const m of ownerRows(state.swarm, state.messages).reverse()) {
+    if (!m.payload.threadId) continue;
     const id = m.payload.threadId;
     if (!posts.has(id)) posts.set(id, new Map());
     const versions = posts.get(id), v = m.payload.version;
@@ -420,7 +429,8 @@ function discussions() {
   }
   const names = new Map(state.swarm.members.map(m => [m.memberId, m.name]));
   return `<div class="section-title">Owner discussions · goal v${s.goalVersion}</div>
-    <button data-post="broadcast">Broadcast to project</button> <button data-post="meeting">Ask members</button>
+    ${state.mailError ? `<p role="alert">Receipts unavailable: ${esc(state.mailError)}</p>` : ''}
+    <button data-post="meeting">Ask members / Broadcast to project</button>
     ${[...posts].reverse().map(([id, versions]) => {
       const latest = Math.max(...versions.keys());
       const p = versions.get(1)[0].payload;
@@ -429,8 +439,7 @@ function discussions() {
           const rows = versions.get(v), m = rows[0];
           return `<p><strong>Owner · ${esc(m.payload.kind)} v${v}</strong> · ${time(m.createdAtMs)}<br>${esc(m.payload.text)}</p>
             ${rows.map(row => {
-              const answer = replies.get(row.messageId);
-              return `<div>${esc(names.get(row.recipientMemberId) || row.recipientMemberId)} ${badge(row.receipt)} ${answer && answer.senderMemberId === row.recipientMemberId ? esc(answer.payload.text) : ''}</div>`;
+              return `<div>${esc(names.get(row.recipientMemberId) || row.recipientMemberId)} ${badge(row.receipt)} ${esc(row.answer)}</div>`;
             }).join('')}`;
         }).join('')}
         ${p.goalVersion === s.goalVersion && latest < 16 ? `<button data-post="decision" data-thread="${esc(id)}" data-version="${latest}">Record & sync decision</button>` : ''}</section>`;
@@ -439,33 +448,8 @@ function discussions() {
 function bindDiscussion() {
   const bundle = state.swarm;
   document.querySelectorAll('[data-post]').forEach(btn => btn.onclick = () => {
-    const {swarmId, goalVersion} = bundle.swarm;
-    const kind = btn.dataset.post, dialog = document.getElementById('detail-dialog');
-    const body = document.getElementById('detail-body');
-    document.getElementById('detail-title').textContent = `Owner ${kind} · goal v${goalVersion}`;
-    body.innerHTML = `${kind === 'decision' ? 'Sync with the original audience. This does not grant approval.' :
-      `<label>Topic <select><option value="">Project</option>${bundle.tasks.map(t => `<option value="${esc(t.taskId)}">${esc(t.title)}</option>`).join('')}</select></label>`}
-      ${kind === 'meeting' ? `<p>Select 2–8 participants</p>${bundle.members.filter(m => m.status !== 'stopped').map(m => `<label><input type="checkbox" value="${esc(m.memberId)}">${esc(m.name)} · ${esc(m.role)}</label>`).join(' ')}` : ''}
-      <p>Delivered on each recipient’s next eligible model turn. Do not include secrets.</p>
-      <textarea maxlength="2048" rows="5" style="width:100%"></textarea><button>Send ${kind}</button>`;
-    const send = body.querySelector('button');
-    let last, key;
-    send.onclick = async () => {
-      const args = {swarmId, goalVersion, kind, text: body.querySelector('textarea').value.trim()};
-      const task = body.querySelector('select')?.value;
-      if (task) args.taskId = task;
-      if (kind === 'meeting') args.memberIds = [...body.querySelectorAll('input:checked')].map(e => e.value);
-      if (kind === 'decision') Object.assign(args, {threadId: btn.dataset.thread, expectedVersion: Number(btn.dataset.version)});
-      const request = JSON.stringify(args);
-      if (last !== request) { key = crypto.randomUUID(); last = request; }
-      send.disabled = true;
-      try {
-        await rpc('message.discuss', {...args, idempotencyKey: key});
-        if (send.isConnected) dialog.close();
-        refresh();
-      } catch (e) { window.alert(e.message); send.disabled = false; }
-    };
-    dialog.showModal();
+    const thread = btn.dataset.thread ? {threadId:btn.dataset.thread, version:Number(btn.dataset.version)} : undefined;
+    launchOwner(bundle, {meeting:true, thread});
   });
 }
 function viewActivity() {
@@ -628,7 +612,7 @@ function bindHumanHandoff(body, task, pack) {
     if (active) {
       const editorClosed = panel.querySelector('input').checked;
       if (!editorClosed) return window.alert('Confirm all writers have stopped first.');
-      Object.assign(args, { editorClosed, version: pack.version, outcome: btn.dataset.outcome, note: panel.querySelector('textarea').value });
+      Object.assign(args, handbackArgs(pack, btn.dataset.outcome, panel.querySelector('textarea').value, editorClosed));
     }
     btn.disabled = true;
     try {
@@ -686,7 +670,13 @@ function bindMemberDetailActions() {
   });
 }
 
+function launchOwner(bundle, options) {
+  if (!bundle?.owner || bundle.swarm.swarmId !== state.swarmId) return alert('Project changed. Refresh first.');
+  openOwner(rpc, refresh, bundle, options);
+}
 function bindActions() {
+  const bundle = state.swarm;
+  document.querySelectorAll('[data-owner-chat]').forEach(btn => btn.onclick = () => launchOwner(bundle, {memberId:btn.dataset.ownerChat}));
   bindDiscussion();
   document.querySelectorAll('[data-task-detail]').forEach(btn => btn.onclick = () => openRecord('task', btn.dataset.taskDetail));
   document.querySelectorAll('[data-member-detail]').forEach(btn => btn.onclick = () => openRecord('member', btn.dataset.memberDetail));
@@ -708,10 +698,12 @@ function bindActions() {
     document.querySelectorAll('#activity-list .event').forEach(row => row.style.display = row.textContent.toLowerCase().includes(needle) ? '' : 'none');
   };
   document.querySelectorAll('[data-approve]').forEach(btn => btn.onclick = async () => {
+    if (!confirm(`Approve ${btn.dataset.approve}?`)) return;
     await rpc('approval.decide', { approvalId: btn.dataset.approve, approved: true, decidedBy: 'dashboard-user', reason: 'approved in dashboard' });
     refresh();
   });
   document.querySelectorAll('[data-deny]').forEach(btn => btn.onclick = async () => {
+    if (!confirm(`Deny ${btn.dataset.deny}?`)) return;
     await rpc('approval.decide', { approvalId: btn.dataset.deny, approved: false, decidedBy: 'dashboard-user', reason: 'denied in dashboard' });
     refresh();
   });
