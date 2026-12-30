@@ -159,8 +159,16 @@ fn direct_rounds(tag: &str, finishes: &'static [&'static str]) -> (Vec<String>, 
         "swarmId":fx.swarm_id,"recipientMemberId":fx.member_id,"taskId":fx.task_id,
         "kind":kind,"text":format!("private-{kind}"),"idempotencyKey":kind
     })).unwrap()["messageId"].as_str().unwrap().to_owned();
-    let id = send("supplement");
-    send("chat");
+    let id = if tag == "meeting-tools" {
+        let peer = fx.client.request("member.add",json!({"swarmId":fx.swarm_id,"role":"implementer","name":"peer"})).unwrap();
+        fx.client.request("message.discuss", json!({"swarmId":fx.swarm_id,"kind":"meeting",
+            "goalVersion":1,"text":"meeting-topic","memberIds":[fx.member_id,peer["memberId"]],"idempotencyKey":"topic"})).unwrap();
+        fx.client.request("message.list",json!({"swarmId":fx.swarm_id,"recipientMemberId":fx.member_id})).unwrap()
+            ["messages"].as_array().unwrap().iter().find(|m| m["payload"]["kind"]=="meeting").unwrap()["messageId"].as_str().unwrap().to_owned()
+    } else {
+        send("chat");
+        send("supplement")
+    };
     let call = json!({"id":"call1","type":"function","function":{"name":"read","arguments":"{}"}});
     let mut history = vec![json!({"role":"user","content":"start"})];
     let mut requests = Vec::new();
@@ -194,6 +202,17 @@ fn direct_rounds(tag: &str, finishes: &'static [&'static str]) -> (Vec<String>, 
     srv.wait().unwrap();
     std::env::remove_var(&var);
     (requests, rows, events)
+}
+
+#[test]
+fn meeting_gets_one_real_reply_and_no_peer_receipt() {
+    let (requests, rows, _) = direct_rounds("meeting-tools", &["tool_calls", "stop"]);
+    assert!(requests[0].contains("meeting-topic"));
+    assert!(!requests[1].contains("meeting-topic"));
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|m| m["receipt"]=="replied").count(),1);
+    assert_eq!(rows.iter().filter(|m| m["receipt"]=="queued").count(),1);
+    assert_eq!(rows.iter().filter(|m| m["intent"]=="reply" && m["payload"]["text"]=="answer").count(),1);
 }
 
 #[test]

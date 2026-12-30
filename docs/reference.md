@@ -1686,7 +1686,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`,
-`deliverable.add`, `acceptance.evaluate`, `message.direct|send|deliver|ack|expire`, `proposal.create|decide`,
+`deliverable.add`, `acceptance.evaluate`, `message.direct|discuss|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
@@ -2064,6 +2064,21 @@ no assignment, session, lease or concurrency slot. The local operator alone can 
 are 4096 and 128 UTF-8 bytes. Identical retries return the same `messageId` with `duplicate:true`;
 conflicting reuse fails. `chat` is informational; `supplement` requires `taskId`. Any specified
 work must be assigned to that member in this Swarm (assigned, in progress or paused).
+
+**Owner discussions.** Local owner `message.discuss {swarmId,goalVersion,kind,text,idempotencyKey,...}`
+returns `{threadId,version,recipientCount,duplicate}`. Use the current `swarm.get` goalVersion.
+`broadcast` snapshots all non-stopped members (1–32); `meeting` requires `memberIds` (2–8 distinct
+non-stopped members). Both accept an optional same-project `taskId` as topic, not assignment.
+`decision` requires `threadId,expectedVersion` instead and appends to that original audience,
+goal and task. No approval, task change or acceptance is implied. The first post is v1; max v16.
+Each post stores one owner message per recipient, atomically with `message.discussion` and send
+events. Group `message.list` owner rows by `payload.threadId` and `payload.version`; use their
+individual receipts and correlated replies below. A goal change expires pending discussion mail.
+Each recipient's next eligible proxy request (even on another task in this project) can carry
+the post once through a recognized finish. No wakeup, peer forwarding or extra model round.
+Limits: 2048 UTF-8 bytes text, 128 bytes key, eight posts per project per rolling minute;
+identical requests with a different key in that window are rejected. Retry with the original
+key and fields; conflicting reuse fails.
 
 **Owner task control.** `message.direct` with `kind:"steer"` requires `taskId` and requests
 cooperative interruption with automatic continuation. `task.pause {swarmId,taskId}` instead

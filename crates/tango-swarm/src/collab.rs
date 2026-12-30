@@ -14,6 +14,7 @@ use crate::store::{Store, StoreError};
 use crate::util::uuid_v4;
 
 pub(crate) mod direct;
+mod discussion;
 mod human;
 mod interrupt;
 
@@ -210,6 +211,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "deliverable.add"
             | "acceptance.evaluate"
             | "message.direct"
+            | "message.discuss"
             | "message.send"
             | "message.deliver"
             | "message.ack"
@@ -698,6 +700,7 @@ pub fn handle(
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms, false),
         "message.direct" => direct::queue(tx, params, now_ms),
+        "message.discuss" => discussion::post(tx, params, now_ms),
         "message.send" => send_message(tx, params, now_ms),
         "message.deliver" => deliver_message(tx, params, now_ms),
         "message.ack" => ack_message(tx, params, now_ms),
@@ -7531,6 +7534,12 @@ fn set_goal(
         params![goal, new_version, acceptance_json, now_ms, swarm_id],
     )
     .map_err(tx_err)?;
+    // Do not deliver old discussion prompts or credit late completions to a new goal.
+    tx.execute(
+        "UPDATE messages SET status='expired' WHERE swarm_id=?1 AND sender_member_id=?2
+         AND status IN ('queued','delivered') AND json_extract(payload_json,'$.threadId') IS NOT NULL",
+        params![swarm_id, direct::owner(swarm_id)],
+    ).map_err(tx_err)?;
     // Old acceptance evidence remains in the event log; the current version starts unverified.
     tx.execute(
         "DELETE FROM acceptance_states WHERE swarm_id=?1",

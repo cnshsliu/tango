@@ -900,6 +900,13 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
   Check `message.list` → `receipt`: queued → delivered → read → replied. Read means the model
   returned a finish signal, not that it followed the instruction. Only an explicit, non-truncated
   answer counts as a reply; look for its `correlationId` matching the original `messageId`.
+- **Ask the team and record a decision:** In Dashboard → Activity, choose **Broadcast to project**
+  or **Ask members** (select 2–8). Optionally choose a topic task. Send only information suitable
+  for every selected worker and its model. Replies are asynchronous, visible to the owner, not
+  forwarded to peers. An idle member can stay queued; read is not agreement. Choose **Record & sync
+  decision** to send your own conclusion to the original audience and keep previous versions and
+  per-member receipts. This neither approves work nor changes the goal. After a goal change start
+  a new discussion.
 - **Correct one running task:** As the local owner, call `message.direct` with
   `{"swarmId":"s","recipientMemberId":"m","taskId":"t","kind":"steer","text":"Keep the draft but handle empty input first","idempotencyKey":"fix-1"}`.
   Use the current assignee and reuse the key only for identical retries. The worker stops at

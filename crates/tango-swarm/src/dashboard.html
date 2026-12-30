@@ -216,6 +216,10 @@ async function refresh(quiet = false) {
     }
     renderChrome();
     if (!quiet) render();
+    else if (state.view === 'activity') {
+      document.getElementById('discussion-list').innerHTML = discussions();
+      bindDiscussion();
+    }
     updateSocket();
   } catch (err) {
     document.getElementById('runtime-state').textContent = 'error';
@@ -400,9 +404,73 @@ function activityRows() {
     return `<div class="event" data-kind="${esc(e.kind)}"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)} ${jump}</span><span class="payload">${esc(JSON.stringify(p))}</span></div>`;
   }).join('') || '<div class="empty">No events yet</div>';
 }
+function discussions() {
+  const s = state.swarm?.swarm;
+  if (!s || s.swarmId !== state.swarmId) return '';
+  const owner = state.swarm.owner.memberId;
+  const posts = new Map(), replies = new Map();
+  for (const m of state.messages) {
+    if (m.intent === 'reply' && m.recipientMemberId === owner) replies.set(m.correlationId, m);
+    if (m.senderMemberId !== owner || !m.payload.threadId) continue;
+    const id = m.payload.threadId;
+    if (!posts.has(id)) posts.set(id, new Map());
+    const versions = posts.get(id), v = m.payload.version;
+    if (!versions.has(v)) versions.set(v, []);
+    versions.get(v).push(m);
+  }
+  const names = new Map(state.swarm.members.map(m => [m.memberId, m.name]));
+  return `<div class="section-title">Owner discussions · goal v${s.goalVersion}</div>
+    <button data-post="broadcast">Broadcast to project</button> <button data-post="meeting">Ask members</button>
+    ${[...posts].reverse().map(([id, versions]) => {
+      const latest = Math.max(...versions.keys());
+      const p = versions.get(1)[0].payload;
+      return `<section><h3>${esc(p.kind)} · goal v${p.goalVersion} · ${esc(p.taskId || 'project')}</h3>
+        ${[...versions.keys()].sort((a,b) => a-b).map(v => {
+          const rows = versions.get(v), m = rows[0];
+          return `<p><strong>Owner · ${esc(m.payload.kind)} v${v}</strong> · ${time(m.createdAtMs)}<br>${esc(m.payload.text)}</p>
+            ${rows.map(row => {
+              const answer = replies.get(row.messageId);
+              return `<div>${esc(names.get(row.recipientMemberId) || row.recipientMemberId)} ${badge(row.receipt)} ${answer && answer.senderMemberId === row.recipientMemberId ? esc(answer.payload.text) : ''}</div>`;
+            }).join('')}`;
+        }).join('')}
+        ${p.goalVersion === s.goalVersion && latest < 16 ? `<button data-post="decision" data-thread="${esc(id)}" data-version="${latest}">Record & sync decision</button>` : ''}</section>`;
+    }).join('')}`;
+}
+function bindDiscussion() {
+  const bundle = state.swarm;
+  document.querySelectorAll('[data-post]').forEach(btn => btn.onclick = () => {
+    const {swarmId, goalVersion} = bundle.swarm;
+    const kind = btn.dataset.post, dialog = document.getElementById('detail-dialog');
+    const body = document.getElementById('detail-body');
+    document.getElementById('detail-title').textContent = `Owner ${kind} · goal v${goalVersion}`;
+    body.innerHTML = `${kind === 'decision' ? 'Sync with the original audience. This does not grant approval.' :
+      `<label>Topic <select><option value="">Project</option>${bundle.tasks.map(t => `<option value="${esc(t.taskId)}">${esc(t.title)}</option>`).join('')}</select></label>`}
+      ${kind === 'meeting' ? `<p>Select 2–8 participants</p>${bundle.members.filter(m => m.status !== 'stopped').map(m => `<label><input type="checkbox" value="${esc(m.memberId)}">${esc(m.name)} · ${esc(m.role)}</label>`).join(' ')}` : ''}
+      <p>Delivered on each recipient’s next eligible model turn. Do not include secrets.</p>
+      <textarea maxlength="2048" rows="5" style="width:100%"></textarea><button>Send ${kind}</button>`;
+    const send = body.querySelector('button');
+    let last, key;
+    send.onclick = async () => {
+      const args = {swarmId, goalVersion, kind, text: body.querySelector('textarea').value.trim()};
+      const task = body.querySelector('select')?.value;
+      if (task) args.taskId = task;
+      if (kind === 'meeting') args.memberIds = [...body.querySelectorAll('input:checked')].map(e => e.value);
+      if (kind === 'decision') Object.assign(args, {threadId: btn.dataset.thread, expectedVersion: Number(btn.dataset.version)});
+      const request = JSON.stringify(args);
+      if (last !== request) { key = crypto.randomUUID(); last = request; }
+      send.disabled = true;
+      try {
+        await rpc('message.discuss', {...args, idempotencyKey: key});
+        if (send.isConnected) dialog.close();
+        refresh();
+      } catch (e) { window.alert(e.message); send.disabled = false; }
+    };
+    dialog.showModal();
+  });
+}
 function viewActivity() {
   const decisions = state.events.filter(e => /(approval|proposal|dispute|decision|handoff)/.test(e.kind));
-  return `<div class="section-title">Realtime events</div><input id="event-filter" placeholder="filter events by kind or payload">
+  return `<div id="discussion-list">${discussions()}</div><div class="section-title">Realtime events</div><input id="event-filter" placeholder="filter events by kind or payload">
   <div id="activity-list">${activityRows()}</div>
   <div class="section-title">Messages & communication (${state.messages.length})</div>
   <table id="message-table"><thead><tr><th>Message</th><th>Intent</th><th>From → To</th><th>Task / Correlation</th><th>Status</th><th>Payload</th></tr></thead><tbody>
@@ -619,6 +687,7 @@ function bindMemberDetailActions() {
 }
 
 function bindActions() {
+  bindDiscussion();
   document.querySelectorAll('[data-task-detail]').forEach(btn => btn.onclick = () => openRecord('task', btn.dataset.taskDetail));
   document.querySelectorAll('[data-member-detail]').forEach(btn => btn.onclick = () => openRecord('member', btn.dataset.memberDetail));
   const budgetBtn = document.getElementById('budget-adjust-btn');
