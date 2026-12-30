@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createArgs, projectAction, submit } from '../src/hq-console.js';
+import { createArgs, projectAction, approvalAction, submit } from '../src/hq-console.js';
 
 test('approvals are locked to a pending item in the selected project', async () => {
   const target = { swarmId: 's1', state: 'running' };
-  const action = { target, method: 'approval.decide', params: { approvalId: 'a1', approved: true } };
-  const item = { approvalId: 'a1', swarmId: 's2', status: 'pending' };
+  const item = { approvalId: 'a1', swarmId: 's1', status: 'pending' };
+  const action = approvalAction(target, item, true, '已核实');
+  item.swarmId = 's2';
   let writes = 0;
   const rpc = async method => {
     if (method === 'swarm.get') return { swarm: target };

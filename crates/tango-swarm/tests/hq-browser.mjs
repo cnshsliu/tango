@@ -42,6 +42,7 @@ try {
       'swarm.define': { definition: { goal: '新项目', acceptance: [{ text: '完成' }] }, warnings: [], suggestedBudgetCny: 10 },
       'swarm.list': { swarms: [swarm] },
       'approval.list': { approvals: [] },
+      'action.list': { actions: [{ swarmId: swarm.swarmId, actor: 'm-test', actionKind: 'tool.read', state: 'done', result: 'PRIVATE' }] },
       'swarm.get': {
         swarm,
         members: [{ memberId: 'm-test', name: 'Rin', role: 'Tester', lastHeartbeatMs: Date.now() }],
@@ -167,7 +168,10 @@ try {
   assert.equal(calls, 0, 'demo must not contact Runtime');
   await page.goto(host + '/hq/swarm/sw-test/screen/m-test');
   await page.waitForSelector('#record[open]');
+  await page.waitForFunction(() => document.querySelector('#details').textContent.includes('tool.read'));
   assert.match(await page.innerText('#details'), /Running QA/);
+  assert.doesNotMatch(await page.innerText('#details'), /PRIVATE/);
+  assert.equal(await page.locator('#floor-approval').count(), 1);
   assert.ok(await size.isHidden());
   assert.equal(await page.locator('#floor [data-seat]').count(), 1);
   offline = true;

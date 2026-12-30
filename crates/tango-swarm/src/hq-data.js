@@ -127,7 +127,7 @@ function fmtClock(ms) {
   return `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}Z`;
 }
 
-function cleanText(value, max = 80) {
+export function cleanText(value, max = 80) {
   if (typeof value !== 'string' && typeof value !== 'number') return '';
   let text = String(value)
     .replace(/[\u0000-\u001f\u007f]+/g, ' ')
@@ -138,7 +138,7 @@ function cleanText(value, max = 80) {
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [已隐藏]')
     .replace(/\b(?:sk|pk|rk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{6,}\b/g, '[已隐藏]')
     .replace(
-      /\b(token|secret|password|passwd|api[_-]?key|authorization)\s*[:=]\s*[^\s,;]+/gi,
+      /([\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization|cookie|credential))["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
       '$1=[已隐藏]',
     )
     .replace(
@@ -151,6 +151,37 @@ function cleanText(value, max = 80) {
   return text;
 }
 
+export function safeJson(value) {
+  return JSON.stringify(value, (key, v) => {
+    if (/token|secret|passw|api[_-]?key|authorization|cookie|credential|privateKey|sessionId|headers|environment|^env$/i.test(key)) return '[已隐藏]';
+    return typeof v === 'string' ? cleanText(v, Infinity) : v;
+  }, 2);
+}
+
+export function taskReport({ task, dependencies, attempts, deliverables }, tasks, events) {
+  const deps = dependencies.map(id => {
+    const dep = tasks.find(t => t.taskId === id);
+    return dep ? `${cleanText(dep.title)}（${taskStatusLabel(dep.status)}）` : id;
+  });
+  const updates = events.filter(({ kind, payload: p }) => p?.swarmId === task.swarmId && p.taskId === task.taskId &&
+    ['task.progress', 'task.blocked', 'task.failed'].includes(kind)).slice(-8).map(({ kind, payload: p }) =>
+      `${kind === 'task.failed' ? '失败' : kind === 'task.blocked' ? '受阻' : '进度'}：${cleanText(p.reason || p.message || p.stage, 240)}`);
+  return [`依赖：${deps.join('、') || '无'}`, ...updates,
+    `执行记录 · ${attempts.length} 次`, ...attempts.map(a =>
+      `#${a.attempt} ${cleanText(a.memberId)} ${cleanText(a.model)} ${cleanText(a.result) || '执行中'} ${cleanText(a.evidence?.reason || a.reason, 300)}`),
+    `交付物 · ${deliverables.length} 项`, ...deliverables.map(d =>
+      `${cleanText(d.kind)} ${cleanText(d.deliverableId)} · ${cleanText(d.summary, 300)}`)].join('\n');
+}
+
+export function computerReport(swarmId, m, actions) {
+  const rows = actions.filter(a => a.swarmId === swarmId && a.actor === m.memberId).slice(-20).reverse();
+  return [`模型 ${cleanText(m.model) || '未指定'} · 累计费用 ${money(m.spentCny) || '—'}`,
+    `执行：${cleanText(m.task?.title) || '当前没有分配任务'}`, ...m.lines,
+    `允许工具：${asArray(m.allowedTools).map(t => cleanText(t)).join('、') || '未列出'}`,
+    '近期工具与动作（最多 20 条）', ...rows.map(a => `${cleanText(a.actionKind)} · ${cleanText(a.state)} · ${cleanText(a.taskId)}`),
+    rows.length ? '' : '暂无动作记录'].join('\n');
+}
+
 function money(value) {
   const amount = num(value);
   return amount === null ? '' : `¥${amount.toFixed(2)}`;
@@ -160,7 +191,7 @@ function stateLabel(state) {
   return SWARM_STATE_LABELS[state] || state || '未知';
 }
 
-function taskStatusLabel(status) {
+export function taskStatusLabel(status) {
   return TASK_STATUS_LABELS[status] || status || '未知';
 }
 

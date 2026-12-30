@@ -2341,8 +2341,9 @@ recent destinations and transition preferences are local to the browser. See the
 | TUI / 其他入口 | HQ 场景入口 | RPC 与范围 |
 |---|---|---|
 | `1` Swarms，`j/k`，`r`，`p` | 总裁室大屏、`C` / 管理、选择项目、刷新、暂停含原因或恢复 | `swarm.list/get/pause/resume` |
-| `2` Tasks | 项目白板、成员电脑、任务传送 | `swarm.get` 的任务与分配 |
-| `3` Approvals，`a/d`、`y` | 项目审批中心，核对 ID、理由并确认 | `approval.list/decide`，仅本项目待审批项 |
+| `2` Tasks | 项目白板 → 查看任务：依赖、近期进度、历次执行与失败原因、交付物摘要；暂停且次数耗尽时可填理由并二次确认增加一次机会（可能自动恢复调度） | `swarm.get`、`task.get`、`audit.query`、`task.retry`；提交前复核任务 ID、状态、尝试次数和上限 |
+| 成员活动 | 点击电脑查看执行、模型、累计费用、允许工具与最近 20 条动作；只展示本项目该成员的动作摘要，不展开参数、结果、凭据或私聊正文 | `swarm.get`、`audit.query`、`action.list`；授权工具不表示已调用，未上报的调用不推断 |
+| `3` Approvals，`a/d`、`y` | 白板旁审批桌、小地图或待审批提醒 → 核对申请详情，填理由并二次确认批准或拒绝 | `approval.list/decide`，仅本项目待审批项；刷新不替换确认目标，提交前重读并比对原申请 |
 | `4` Activity，`v` | 近期审计，展开事件详情 | `runtime.status`、`audit.query`，最近 500 个全局序号内的项目事件；非 TUI 流订阅 |
 | `h` 人工工位，F2 | 人工工位、会议桌、成员私聊 | `message.list/direct/discuss`，`task.get/pause/resume/humanTakeover/handback` |
 | CLI 创建向导 | 新建项目 → 只读预览 → 显式权限和硬预算 → 二次确认 | `swarm.define` → `swarm.create`，启动项目调度，不等同于 CLI 工作进程启动 |
