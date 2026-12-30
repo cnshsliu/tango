@@ -94,11 +94,45 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
       camera.position.z = person.position.z - 6.3;
       animate(1.5);
       assert.equal(visible()[0],batch);
+      camera.setTarget(new B.Vector3(person.position.x, 1, person.position.z));
+      next.updateTransformMatrix(true);
+      const candidates = () => next.getActiveMeshCandidates().data;
+      const first = candidates();
+      console.log('32 人静止视角候选网格:', first.length, '/', next.meshes.length);
+      assert.ok(first.length < 400);
+      assert.equal(first === candidates(), true);
+      assert.ok(!first.some(m => detailed.includes(m)));
+      const floor = next.meshes.find(m => m.material?.name === 'hq_floor');
+      assert.ok(floor.material.disableLighting && floor.material.isFrozen);
+      const sky = next.getMeshByName('hq_sky');
+      assert.ok(sky.material.uniqueId > floor.material.uniqueId, 'opaque room before full-screen sky');
+      assert.ok([sky,batch,...detailed].every(m=>m.material.isFrozen), 'immutable shaders, animated transforms');
+      const baked = floor.getVerticesData('color');
+      assert.ok(baked.length === floor.getTotalVertices()*4 && new Set(baked).size > 10);
+      assert.ok(next.lights.length >= 4);
+      const { opaqueRoomMeshes } = await import('../src/hq-scene.js');
+      const opaque = opaqueRoomMeshes(next);
+      assert.ok(opaque.has(floor) && opaque.has(sky) && opaque.has(batch));
+      assert.ok(!opaque.has(next.getMeshByName('hq_signal_0')) && detailed.every(m=>!opaque.has(m)));
+      assert.ok(![...opaque].some(m=>m.material.alpha < 1));
+      const saved = first.filter(m=>opaque.has(m));
+      const savedVertices = saved.reduce((n,m)=>n+m.getTotalVertices(),0);
+      console.log('32 人静态层命中时免提交候选网格 / 顶点:', saved.length, savedVertices);
+      assert.ok(savedVertices > 100000);
+      const smallProps = next.meshes.filter(m=>m.name.startsWith('hq_static_') && /^hq_(plasticDark|leaf|glowBulb)/.test(m.material.name));
+      const propVertices = smallProps.reduce((sum,m)=>sum+m.getTotalVertices(),0);
+      console.log('32 人小道具顶点:', propVertices);
+      assert.ok(propVertices < 75000 && propVertices > 30000);
       camera.position.z -= 6.7;
+      next.updateTransformMatrix(true);
+      assert.notEqual(first === candidates(), true);
       const yaw = head.rotation.y;
       animate(2);
       assert.equal(head.rotation.y,yaw);
+      const idle = candidates();
       roster[0].signal = 'typing'; animate(3);
+      assert.ok(candidates() !== idle && detailed.every(m => candidates().includes(m)));
+      assert.ok(!candidates().includes(batch));
       assert.equal(next.getMeshByName('hq_signal_0').material.name,'hq_live');
       assert.ok(next.getTransformNodeByName('hq_elbow_0').rotation.x < 0);
       roster[0].signal = 'away'; animate(4);
@@ -107,6 +141,19 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
       assert.deepEqual(visible().map(m=>m.uniqueId),detailed.map(m=>m.uniqueId));
       assert.notEqual(head.rotation.y,yaw);
       for (const m of roster) m.signal = 'typing';
+      // Activity board: the entire team is behind the visitor. Do not send
+      // hundreds of moving parts through Babylon's per-mesh readiness path.
+      camera.position.set(4.45, 1.66, layout.depth/2-2.34);
+      camera.setTarget(new B.Vector3(4.45, 1.94, layout.depth/2-0.24));
+      animate(5.5);
+      next.updateTransformMatrix(true);
+      const behind = candidates().filter(m => m.name.startsWith('hq_p') || m.name.startsWith('hq_signal_'));
+      console.log('活动大屏背后角色和信号候选:', behind.length);
+      assert.equal(behind.length, 0);
+      camera.position.set(person.position.x, 1.66, person.position.z-1);
+      camera.setTarget(new B.Vector3(person.position.x, 1, person.position.z));
+      next.updateTransformMatrix(true);
+      assert.ok(detailed.every(m => candidates().includes(m)));
       const start = performance.now();
       for(let i=0;i<120;i++) animate(6+i/60);
       console.log('32 人动画逻辑 120 帧 (无 GPU) ms:', performance.now()-start);
@@ -114,6 +161,92 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
     next.dispose();
     assert.deepEqual([next.meshes.length,next.transformNodes.length,engine.scenes.length],[0,0,0]);
   }
+});
+
+test('stationary opaque pass reuses color AND depth, leaves glass, screens and animation live', async () => {
+  const { cacheOpaqueRoom } = await import('../src/hq-scene.js');
+  const hook = () => ({ add(fn) { this.run = fn; }, remove() {} });
+  const draws = [], bound = [], targets = [];
+  let width = 1280, ready = false;
+  const engine = { webGLVersion:2, getCaps:()=>({depthTextureExtension:true}),
+    getRenderWidth:()=>width, getRenderHeight:()=>720, onContextRestoredObservable:hook(),
+    createRenderTargetTexture(size) {
+      const target = {...size, texture:'color', createDepthStencilTexture(){this.depthStencilTexture='depth';},
+        dispose(){this.disposed=true;}};
+      targets.push(target); return target;
+    },
+    createEffect({fragmentSource}) {
+      assert.match(fragmentSource,/gl_FragDepth/);
+      return { isReady:()=>true, _bindTexture:(_,value)=>bound.push(value), dispose(){} };
+    },
+    bindFramebuffer(){draws.push('capture');}, unBindFramebuffer(){draws.push('release');}, clear(){},
+    setState(){}, setDepthWrite(){}, enableEffect(){}, bindBuffers(){}, drawArraysType(){draws.push('restore');} };
+  const wall = {isReady:()=>ready}, glass = {}, screen = {}, head = {};
+  let view = {data:[wall,glass,screen,head],length:4};
+  const scene = {getEngine:()=>engine, meshes:view.data, getActiveMeshCandidates:()=>view,
+    onBeforeDrawPhaseObservable:hook(), onBeforeRenderingGroupObservable:hook(), onAfterRenderingGroupObservable:hook(), onDisposeObservable:hook(),
+    setRenderingAutoClearDepthStencil(id,clear){assert.deepEqual([id,clear],[1,false]);}, resetCachedMaterial(){} };
+  cacheOpaqueRoom(scene, new Set([wall]));
+  function frame() {
+    const {data,length} = scene.getActiveMeshCandidates();
+    assert.equal(length,data.length);
+    scene.onBeforeDrawPhaseObservable.run();
+    if (data.includes(wall)) {
+      scene.onBeforeRenderingGroupObservable.run?.({renderingGroupId:0});
+      scene.onAfterRenderingGroupObservable.run({renderingGroupId:0});
+    }
+    scene.onAfterRenderingGroupObservable.run({renderingGroupId:1});
+    return data;
+  }
+  assert.equal(frame(),view.data);
+  assert.deepEqual(draws,[]);
+  assert.equal(targets.length,0,'no allocation on a moving view');
+  ready=true;
+  frame();
+  assert.deepEqual(frame(),[glass,screen,head]);
+  assert.deepEqual(draws,['capture','release','restore','restore']);
+  assert.deepEqual(bound,['color','depth','color','depth']);
+  view={...view}; // existing candidate provider replaces on camera or pose changes
+  assert.equal(frame(),view.data);
+  width/=2;
+  assert.equal(frame(),view.data);
+  width-=8;
+  assert.equal(frame(),view.data);
+  assert.equal(targets.length,1,'no intermediate render targets while resizing');
+  frame();
+  assert.equal(targets.length,2);
+  assert.ok(targets[0].disposed);
+  assert.equal(targets.at(-1).width,width);
+  engine.onContextRestoredObservable.run();
+  assert.equal(frame(),view.data);
+  view = {data:[head],length:1};
+  const before = draws.length;
+  frame(); frame();
+  assert.equal(draws.length,before,'no framebuffer binding without a visible opaque group');
+  scene.onDisposeObservable.run();
+  assert.ok(targets.at(-1).disposed);
+});
+
+test('monitor upload coalesces invisible changes and refreshes on first visible draw', async () => {
+  const { monitorUpload } = await import('../src/hq-scene.js');
+  let flush;
+  const painted = [];
+  const update = monitorUpload({onBeforeRenderObservable:{add(fn){flush=fn;}}}, value=>painted.push(value));
+  update(['initial']); flush(); flush();
+  update(['initial']); flush();
+  update(['old']); update(['latest']);
+  assert.deepEqual(painted,[['initial']]);
+  flush();
+  assert.deepEqual(painted,[['initial'],['latest']]);
+});
+
+test('32 long monitor lines fit by logarithmic measurement without splitting code points', async () => {
+  const { fitMonitorLine } = await import('../src/hq-scene.js');
+  let measurements = 0;
+  const measure = s => { measurements++; return Array.from(s).length * 32; };
+  for (let i=0; i<32; i++) assert.equal(fitMonitorLine('📌'.repeat(110),measure),'📌'.repeat(28)+'…');
+  assert.ok(measurements <= 32*8);
+  assert.equal(fitMonitorLine('短消息',measure),'短消息');
 });
 
 test('500 scoped events reach all 32 seats',()=>{

@@ -74,6 +74,131 @@ export function officeLayout(roster, signal) {
   };
 }
 
+// Only the opaque, immobile geometry goes into group 0. Keep depth for the
+// ordinary Babylon pass (screens, people, signals and all transparent surfaces).
+// Never cache a composited frame. The candidate provider below already keys
+// its result by view-projection, mesh count, signal and rig switches.
+export function opaqueRoomMeshes(scene) {
+  return new Set(scene.meshes.filter(m =>
+    (m.name.startsWith('hq_static_') || ['hq_sky', 'hq_sun', 'hq_idle'].includes(m.name)) &&
+    !m.material.needAlphaBlendingForMesh(m)));
+}
+
+export function cacheOpaqueRoom(scene, opaque = opaqueRoomMeshes(scene)) {
+  const engine = scene.getEngine();
+  if (engine.webGLVersion !== 2 || !engine.getCaps().depthTextureExtension) return;
+  const effect = engine.createEffect({
+    vertexSource: `void main() {
+      vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+      gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    }`,
+    fragmentSource: `uniform highp sampler2D roomColor;
+      uniform highp sampler2D roomDepth;
+      void main() {
+        ivec2 pixel = ivec2(gl_FragCoord.xy);
+        gl_FragColor = texelFetch(roomColor, pixel, 0);
+        gl_FragDepth = texelFetch(roomDepth, pixel, 0).r;
+      }`,
+  }, [], [], ['roomColor', 'roomDepth']);
+  const allocate = () => {
+    const target = engine.createRenderTargetTexture({width:engine.getRenderWidth(), height:engine.getRenderHeight()},
+      {generateMipMaps:false, generateDepthBuffer:false});
+    target.createDepthStencilTexture(0, false);
+    return target;
+  };
+  let target, cached, live, capture, reuse, previous, width, height;
+  const restored = engine.onContextRestoredObservable.add(() => { cached = null; });
+  scene.onDisposeObservable.add(() => {
+    engine.onContextRestoredObservable.remove(restored);
+    target?.dispose();
+    effect.dispose();
+    previous = cached = live = capture = null;
+    opaque.clear();
+  });
+  for (const mesh of scene.meshes) mesh.renderingGroupId = opaque.has(mesh) ? 0 : 1;
+  scene.setRenderingAutoClearDepthStencil(1, false);
+  const candidates = scene.getActiveMeshCandidates;
+  scene.getActiveMeshCandidates = () => {
+    const all = candidates();
+    // A scale change can preserve aspect ratio (and thus the candidate key).
+    // Draw directly until both dimensions settle; allocate only on capture.
+    const w = engine.getRenderWidth(), h = engine.getRenderHeight();
+    if (width !== w || height !== h) {
+      width = w; height = h;
+      previous = cached = live = null;
+      target?.dispose();
+      target = null;
+    }
+    capture = null;
+    reuse = cached === all && effect.isReady();
+    if (reuse) return live;
+    // While walking, draw normally. Capture only after two identical views
+    // and never retain the partial pass during asynchronous shader compilation.
+    if (previous === all && effect.isReady() && all.data.every(m => !opaque.has(m) || m.isReady(true)))
+      capture = all;
+    previous = all;
+    return all;
+  };
+  function restore() {
+    engine.enableEffect(effect);
+    engine.setState(false);
+    engine.setDepthWrite(true);
+    engine.bindBuffers({}, null, effect);
+    effect._bindTexture('roomColor', target.texture);
+    effect._bindTexture('roomDepth', target.depthStencilTexture);
+    engine.drawArraysType(0, 0, 3);
+    scene.resetCachedMaterial();
+  }
+  scene.onBeforeDrawPhaseObservable.add(() => {
+    if (reuse) restore();
+  });
+  scene.onBeforeRenderingGroupObservable.add(({renderingGroupId}) => {
+    if (renderingGroupId !== 0 || !capture) return;
+    target ??= allocate();
+    engine.bindFramebuffer(target);
+    engine.clear(scene.clearColor, true, true);
+  });
+  scene.onAfterRenderingGroupObservable.add(({renderingGroupId}) => {
+    if (renderingGroupId !== 0 || !capture) return;
+    engine.unBindFramebuffer(target);
+    cached = capture;
+    const data = cached.data.filter(m => !opaque.has(m));
+    live = {data, length:data.length};
+    capture = null;
+    restore();
+  });
+}
+
+export function fitMonitorLine(text, measure) {
+  if (measure(text) <= 930) return text;
+  const chars = Array.from(text);
+  let lo = 0, hi = chars.length;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (measure(chars.slice(0, mid).join('') + '…') <= 930) lo = mid;
+    else hi = mid;
+  }
+  return chars.slice(0, lo).join('') + '…';
+}
+
+// DynamicTexture must have its first upload before Babylon can draw it.
+// Subsequent updates to off-camera screens need only the latest snapshot.
+export function monitorUpload(plane, paint) {
+  let previous, pending;
+  plane.onBeforeRenderObservable.add(() => {
+    if (!pending) return;
+    paint(pending);
+    pending = null;
+  });
+  return value => {
+    const signature = JSON.stringify(value);
+    if (signature === previous) return;
+    if (previous === undefined) paint(value);
+    else pending = value;
+    previous = signature;
+  };
+}
+
 export function memberTarget(B, scene, x, z) {
   const hit = B.MeshBuilder.CreateBox('seat', { width: 0.53, height: 1.36, depth: 0.47 }, scene);
   hit.position.set(x - 0.57, 0.7, z - 0.64);
@@ -807,7 +932,10 @@ export function buildRoom(B, scene, options = {}) {
     return addStatic(m, mat);
   }
   function addSphere(mat, dia, x, y, z, sx, sy, sz, rx, ry, rz, seg) {
-    const m = B.MeshBuilder.CreateSphere('hq_s', { diameter: dia, segments: seg || 8 }, scene);
+    // A Babylon sphere with segments=4 still has 12 slices around its equator.
+    const small = dia <= 0.12 || mat === M.leafDark || mat === M.leafMid || mat === M.leafOlive;
+    const segments = desks.length >= 16 && small ? Math.min(4, seg || 8) : seg || 8;
+    const m = B.MeshBuilder.CreateSphere('hq_s', { diameter: dia, segments }, scene);
     m.position.set(x, y, z);
     m.scaling.set(sx === undefined ? 1 : sx, sy === undefined ? 1 : sy, sz === undefined ? 1 : sz);
     m.rotation.set(rx || 0, ry || 0, rz || 0);
@@ -828,7 +956,8 @@ export function buildRoom(B, scene, options = {}) {
     return addStatic(m, mat);
   }
   function addGround(mat, w, d, x, y, z, ry) {
-    const m = B.MeshBuilder.CreateGround('hq_g', { width: w, height: d, subdivisions: 1 }, scene);
+    const subdivisions = desks.length >= 16 && mat === M.floor ? Math.ceil(Math.max(w, d)) : 1;
+    const m = B.MeshBuilder.CreateGround('hq_g', { width: w, height: d, subdivisions }, scene);
     m.position.set(x, y, z);
     if (ry) m.rotation.y = ry;
     return addStatic(m, mat);
@@ -1084,7 +1213,7 @@ export function buildRoom(B, scene, options = {}) {
   // Exterior: sky dome, sunset sun, city skyline
   // ---------------------------------------------------------------------------
 
-  function buildCity() {
+  function buildSky() {
     const skyTex = makeSkyTexture();
     const skyMat = new B.StandardMaterial('hq_sky', scene);
     skyMat.maxSimultaneousLights = 1;
@@ -1102,7 +1231,9 @@ export function buildRoom(B, scene, options = {}) {
     sky.position.set(0, 10, 0);
     try { sky.infiniteDistance = true; } catch (e) { /* ignore */ }
     own(sky);
+  }
 
+  function buildCity() {
     // distant ground far below
     const groundMat = new B.StandardMaterial('hq_cityground', scene);
     groundMat.maxSimultaneousLights = 1;
@@ -2418,6 +2549,54 @@ export function buildRoom(B, scene, options = {}) {
   // Merge static geometry per material (one draw call per material)
   // ---------------------------------------------------------------------------
 
+  // Cache diffuse irradiance on the fixed room shell and matte furnishings.
+  // Use independent materials: e.g. plasticDark is also worn by moving people.
+  // Keep view-dependent polished metals, glass, people and signs on their own shaders.
+  const baked = new Set([M.floor, M.wallFront, M.wallBack, M.ceiling, M.baffle,
+    M.woodDark, M.woodWarm, M.plasticDark, M.chairMesh, M.leafDark, M.leafMid, M.leafOlive]);
+  function bakeLight(mesh, source) {
+    if (desks.length < 16 || !baked.has(source)) return;
+    if ([M.wallFront, M.wallBack, M.ceiling].includes(source)) mesh.increaseVertices(12);
+    const positions = mesh.getVerticesData('position'), normals = mesh.getVerticesData('normal');
+    const colors = new Float32Array(mesh.getTotalVertices() * 4);
+    const point = B.Vector3.Zero(), normal = B.Vector3.Zero(), direction = B.Vector3.Zero();
+    const tint = source.diffuseColor;
+    for (let i = 0, j = 0; i < positions.length; i += 3, j += 4) {
+      point.set(positions[i], positions[i+1], positions[i+2]);
+      normal.set(normals[i], normals[i+1], normals[i+2]).normalize();
+      let r = 0, g = 0, b = 0;
+      for (const light of scene.lights) {
+        let weight = light.intensity;
+        if (light instanceof B.PointLight) {
+          light.position.subtractToRef(point, direction);
+          weight *= Math.max(0, 1 - direction.length() / light.range);
+        } else direction.copyFrom(light.direction);
+        const dot = B.Vector3.Dot(normal, direction.normalize());
+        if (light instanceof B.HemisphericLight) {
+          const sky = 0.5 + dot * 0.5, ground = (1 - sky) * weight;
+          r += ground * light.groundColor.r;
+          g += ground * light.groundColor.g;
+          b += ground * light.groundColor.b;
+          weight *= sky;
+        } else weight *= Math.max(0, light instanceof B.DirectionalLight ? -dot : dot);
+        r += weight * light.diffuse.r;
+        g += weight * light.diffuse.g;
+        b += weight * light.diffuse.b;
+      }
+      colors[j] = Math.min(1, r * tint.r);
+      colors[j+1] = Math.min(1, g * tint.g);
+      colors[j+2] = Math.min(1, b * tint.b);
+      colors[j+3] = 1;
+    }
+    mesh.setVerticesData('color', colors);
+    // StandardMaterial multiplies the diffuse texture and vertex colors by emissive white.
+    const mat = new B.StandardMaterial(source.name, scene);
+    mat.diffuseTexture = source.diffuseTexture;
+    mat.emissiveColor = B.Color3.White();
+    mat.disableLighting = true;
+    mesh.material = mat;
+    mat.freeze();
+  }
   const collideMats = new Set([M.floor, M.wallFront, M.wallBack, M.glass, M.ceiling]);
   let mergeSeq = 0;
   for (const entry of groups) {
@@ -2437,6 +2616,7 @@ export function buildRoom(B, scene, options = {}) {
     if (merged) {
       merged.name = 'hq_static_' + (mergeSeq++);
       merged.material = mat;
+      bakeLight(merged, mat);
       merged.isPickable = false;
       merged.receiveShadows = false;
       merged.checkCollisions = collideMats.has(mat);
@@ -2452,14 +2632,59 @@ export function buildRoom(B, scene, options = {}) {
     }
   }
 
+  // Babylon sorts opaque meshes by material ID. Create the sky after the
+  // room so depth testing can reject sky fragments behind the walls.
+  buildSky();
+
   // ---------------------------------------------------------------------------
   // Animation state + tick
   // ---------------------------------------------------------------------------
 
+  // Babylon normally checks readiness even for every disabled rig part. Cache
+  // candidates, not frames: animated meshes still undergo normal per-frame
+  // clipping and world transforms. Picking uses the separate full mesh list.
+  let candidates;
+  if (desks.length >= 16) {
+    // Lights and material parameters are final. Beacons swap entire materials;
+    // freezing shader readiness does not freeze animated world matrices.
+    for (const mat of allMats) mat.freeze();
+    // A seated rig stays within 1.55 units of this point even at full
+    // extension (including its desk light). Reject whole seats, never cull
+    // by a moving limb's previous-frame bounds. Picking remains independent.
+    const seats = new Map();
+    for (const {root, beacon, batch} of persons) {
+      const center = root.position.clone();
+      center.y = 1;
+      seats.set(beacon, center);
+      for (const part of batch?.parts || root.getChildMeshes()) seats.set(part, center);
+    }
+    let view, count;
+    scene.getActiveMeshCandidates = () => {
+      const matrix = scene.getTransformMatrix();
+      if (!candidates || count !== scene.meshes.length || !view.equals(matrix)) {
+        const planes = scene.frustumPlanes;
+        const visible = new Map();
+        const data = scene.meshes.filter(m => {
+          if (!m.isEnabled() || m.visibility <= 0) return false;
+          if (!planes) return true;
+          const center = seats.get(m);
+          if (!center) return !m.isWorldMatrixFrozen || m.isInFrustum(planes);
+          if (!visible.has(center)) visible.set(center, planes.every(p => p.dotCoordinate(center) >= -1.55));
+          return visible.get(center);
+        });
+        candidates = { data, length: data.length };
+        count = scene.meshes.length;
+        view = matrix.clone();
+      }
+      return candidates;
+    };
+    scene.onDisposeObservable.add(() => { candidates = null; });
+  }
   function readState() {
     for (const p of persons) {
       const st = p.signal?.() || 'away';
       if (st === p.state) continue;
+      candidates = null;
       p.state = st;
       p.root.setEnabled(st !== 'away');
       p.beacon.material = signalMats[st];
@@ -2487,6 +2712,7 @@ export function buildRoom(B, scene, options = {}) {
         // Hysteresis prevents repeated rig switches at walking distance.
         const far = !target && !!eye && B.Vector3.DistanceSquared(eye, p.root.position) > (batch.active ? 36 : 49);
         if (far !== batch.active) {
+          candidates = null;
           batch.active = far;
           batch.mesh.setEnabled(far);
           for (const part of batch.parts) part.setEnabled(!far);

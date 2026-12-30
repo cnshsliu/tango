@@ -199,7 +199,9 @@
       .hq-panel input::placeholder { color: #cedbdb; }
       .hq-panel > button, .hq-activity > button:first-child { float: right; }
       dialog.hq-activity { width: min(94vw, 940px); padding: clamp(12px, 3vw, 22px); }
-      .hq-activity section { max-height: 47dvh; overflow: auto; }
+      .hq-activity section { max-height: 47dvh; overflow: auto; contain: layout paint; }
+      /* Keep the complete audit text searchable, but defer offscreen JSON layout. */
+      .hq-activity pre { content-visibility: auto; contain-intrinsic-block-size: auto 22em; }
       .hq-activity small { color: #b6d6d8; }
       .hq-activity :is(pre, p) { margin: 6px 0 16px; }
       .hq-activity select { max-width: 100%; }
