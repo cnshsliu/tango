@@ -226,9 +226,10 @@ fn direct_rounds(tag: &str, finishes: &'static [&'static str]) -> (Vec<String>, 
 
 #[test]
 fn hq_feedback_is_task_mail_with_real_receipts() {
-    let (requests, rows, audit) = direct_rounds("hq-feedback", &["stop"]);
+    let (requests, rows, audit) = direct_rounds("hq-feedback", &["tool_calls", "stop"]);
     for text in ["检查任务目标", "反思偏差", "纠正措施", "饮料", "保持当前方法"] {
-        assert!(requests[0].contains(text));
+        assert_eq!(requests[0].matches(text).count(), 1);
+        assert!(!requests[1].contains(text), "processed notification replayed");
     }
     let rows = rows["messages"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
@@ -236,7 +237,23 @@ fn hq_feedback_is_task_mail_with_real_receipts() {
     assert_eq!(mail("warning")["payload"]["count"], 2);
     assert_eq!(mail("warning")["receipt"], "replied");
     assert_eq!(mail("reward")["receipt"], "read");
+    let reply = rows.iter().find(|m| m["intent"] == "reply").unwrap();
+    assert_eq!(reply["correlationId"], mail("warning")["messageId"]);
+    assert_eq!(reply["senderMemberId"], mail("warning")["recipientMemberId"]);
+    assert_eq!(reply["recipientMemberId"], mail("warning")["senderMemberId"]);
     let events = audit["events"].as_array().unwrap();
+    for row in [mail("reward"), mail("warning")] {
+        for kind in ["message.delivered", "message.read"] {
+            let mut matching = events.iter().filter(|e| {
+                e["kind"] == kind && e["payload"]["messageId"] == row["messageId"]
+            });
+            let event = matching.next().unwrap();
+            assert_eq!(event["payload"]["taskId"], row["taskId"]);
+            assert_eq!(event["payload"]["recipientMemberId"], row["recipientMemberId"]);
+            assert!(event["payload"]["actionId"].is_string());
+            assert!(matching.next().is_none());
+        }
+    }
     assert!(events.iter().any(|e| e["kind"] == "message.merged" && e["payload"]["count"] == 2));
     assert!(!events.iter().any(|e| e["kind"] == "task.pause_requested"));
 }
