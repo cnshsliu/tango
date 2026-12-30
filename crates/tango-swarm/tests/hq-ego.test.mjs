@@ -3,11 +3,41 @@ import assert from 'node:assert/strict';
 import { verifyInstance, verifyWorkers, frameStats, verifyTrace, verifyAudit, verifyBurst } from './hq-ego.mjs';
 
 import { readFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+
+async function mockRound(body) {
+  const {runRound}=await import('./hq-ego.mjs');
+  const child=spawn(process.execPath,['-e',`
+    let input='';
+    process.stdin.on('data',s=>input+=s).on('end',()=>{
+      if(input!==${JSON.stringify("console.log('HQ_RESULT:'+JSON.stringify({ready:true}));\n")}) process.exit(9);
+      const {stdout:out,stderr:err}=process;
+      const marker='HQ_RESULT:{"ready":true}';
+      ${body}
+    });`],{env:{}});
+  return runRound(child,{phase:'preflight'});
+}
+
+test('preflight accepts stderr result after notice, even with unterminated stdout',async()=>{
+  assert.deepEqual(await mockRound(`err.write('notice\\n'+marker+'\\n');`),{ready:true});
+  assert.deepEqual(await mockRound(`out.write('private'); err.write('notice\\n'+marker+'\\n');`),{ready:true});
+});
+
+test('reject duplicate markers across streams and nonzero exit without raw output',async()=>{
+  await assert.rejects(mockRound(`out.write(marker); err.write('private\\n'+marker);`),{message:'ego invalid result'});
+  await assert.rejects(mockRound(`err.write('private\\n'+marker); process.exitCode=5;`),{message:'ego exit 5'});
+});
+
+test('reassemble fragmented marker only within its own stream',async()=>{
+  assert.deepEqual(await mockRound(`out.write(marker.slice(0,5));
+    setTimeout(()=>{err.write('notice'); out.write(marker.slice(5));},20);`),{ready:true});
+  await assert.rejects(mockRound(`out.write(marker.slice(0,5)); err.write(marker.slice(5));`),{message:'ego invalid result'});
+});
 
 test('use the running default bootstrap, never a random ego server',()=>{
   const source=readFileSync(new URL('./hq-ego.mjs',import.meta.url),'utf8');
   assert.equal(source.includes('--ego-server-name'),false);
-  assert.match(source,/spawn\(ego,\['nodejs'\]/);
+  assert.match(source,/spawn\(ego,\['nodejs'\].*stdio:\['pipe','pipe','pipe'\]/);
 });
 
 test('burst must reach 32 distinct intended recipients with the same IDs in UI and audit',()=>{

@@ -153,9 +153,9 @@ export function egoScript(args) {
 }
 
 class SafeFailure extends Error {}
-export function egoResult(code,text) {
+export function egoResult(code,stdout,stderr='') {
   if(code!==0) throw new SafeFailure(code===null?'ego interrupted/timeout':'ego exit '+code);
-  const lines=text.split('\n').filter(s=>s.startsWith('HQ_RESULT:'));
+  const lines=[stdout,stderr].flatMap(text=>text.split('\n')).filter(s=>s.startsWith('HQ_RESULT:'));
   let result;
   try { if(lines.length===1) result=JSON.parse(lines[0].slice(10)); } catch {}
   if(!result || typeof result!=='object') throw new SafeFailure('ego invalid result');
@@ -169,6 +169,16 @@ export function egoResult(code,text) {
   return result;
 }
 
+export async function runRound(round,args) {
+  let stdout='', stderr='';
+  round.stdout.setEncoding('utf8').on('data',s => stdout+=s);
+  round.stderr.setEncoding('utf8').on('data',s => stderr+=s);
+  const done = once(round,'close');
+  round.stdin.on('error',()=>{}).end(egoScript(args)+'\n');
+  const [code] = await done;
+  return egoResult(code,stdout,stderr);
+}
+
 let stage='preflight';
 async function main() {
   assert.equal(process.argv.length,2,'no attach options');
@@ -177,13 +187,8 @@ async function main() {
     .filter(k=>process.env[k]).map(k=>[k,process.env[k]]));
   let round;
   async function invoke(args) {
-    round = spawn(ego,['nodejs'],{env:egoEnv,timeout:args.phase==='preflight'?15000:180000,stdio:['pipe','pipe','ignore']});
-    let text = '';
-    round.stdout.setEncoding('utf8').on('data',s => text+=s);
-    const done = once(round,'close');
-    round.stdin.on('error',()=>{}).end(egoScript(args)+'\n');
-    const [code] = await done;
-    return egoResult(code,text);
+    round = spawn(ego,['nodejs'],{env:egoEnv,timeout:args.phase==='preflight'?15000:180000,stdio:['pipe','pipe','pipe']});
+    return runRound(round,args);
   }
   assert.deepEqual(await invoke({phase:'preflight'}),{ready:true});
   console.log('ego preflight OK');
