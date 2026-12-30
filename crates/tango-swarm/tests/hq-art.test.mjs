@@ -71,8 +71,44 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
       }
     }
     if (n === 32) {
+      const person = next.getTransformNodeByName('hq_person_0');
+      const head = next.getTransformNodeByName('hq_head_0');
+      const visible = () => person.getChildMeshes().filter(m => m.isEnabled());
+      camera.position.set(person.position.x, 1.66, person.position.z - 1);
+      animate(0);
+      const detailed = visible();
+      assert.ok(detailed.length > 10);
+      const vertexCount = detailed.reduce((sum,m)=>sum+m.getTotalVertices(),0);
+      for (const m of roster) m.signal = 'idle';
+      camera.position.z -= 12;
+      animate(1);
+      console.log('32 人远景启用网格 / 总网格:', next.meshes.filter(m=>m.isEnabled()).length, next.meshes.length);
+      assert.ok(next.meshes.filter(m=>m.isEnabled()).length < 400);
+      assert.equal(visible().length,1);
+      const batch = visible()[0];
+      assert.equal(batch.getTotalVertices(),vertexCount);
+      assert.ok(new Set(batch.getVerticesData('color')).size > 8);
+      assert.ok(batch.isWorldMatrixFrozen && !batch.isPickable);
+      const center = batch.getBoundingInfo().boundingBox.centerWorld;
+      assert.ok(Math.abs(center.x-person.position.x)<0.3 && Math.abs(center.z-person.position.z)<0.5);
+      camera.position.z = person.position.z - 6.3;
+      animate(1.5);
+      assert.equal(visible()[0],batch);
+      camera.position.z -= 6.7;
+      const yaw = head.rotation.y;
+      animate(2);
+      assert.equal(head.rotation.y,yaw);
+      roster[0].signal = 'typing'; animate(3);
+      assert.equal(next.getMeshByName('hq_signal_0').material.name,'hq_live');
+      assert.ok(next.getTransformNodeByName('hq_elbow_0').rotation.x < 0);
+      roster[0].signal = 'away'; animate(4);
+      assert.equal(visible().length,0);
+      roster[0].signal = 'idle'; camera.position.z += 12; animate(5);
+      assert.deepEqual(visible().map(m=>m.uniqueId),detailed.map(m=>m.uniqueId));
+      assert.notEqual(head.rotation.y,yaw);
+      for (const m of roster) m.signal = 'typing';
       const start = performance.now();
-      for(let i=0;i<120;i++) animate(i/60);
+      for(let i=0;i<120;i++) animate(6+i/60);
       console.log('32 人动画逻辑 120 帧 (无 GPU) ms:', performance.now()-start);
     }
     next.dispose();
@@ -113,6 +149,30 @@ test('motion needs current execution evidence, not just a seat, assignment or he
   assert.equal(signal({heartbeat:now-31000}), 'away');
   assert.equal(signal({status:'stopped'}), 'away');
   assert.equal(deskSignal(undefined, now), 'away');
+});
+test('quality responds to sustained slow frames from first render, ignores suspension and recovers slowly', async () => {
+  const { qualitySampler } = await import('../src/hq-scene.js');
+  const sample = qualitySampler();
+  let scale = 1, now = 17000;
+  const frames = (n,ms) => { while(n--) scale = sample(now += ms,scale); };
+  frames(1,0);
+  frames(13,62);
+  assert.equal(scale,1.5);
+  frames(20,42);
+  assert.equal(scale,1.75);
+  frames(1,8000);
+  frames(120,16);
+  assert.equal(scale,1.75);
+  frames(80,16);
+  assert.equal(scale,1.5);
+  frames(1,6000);
+  assert.equal(scale,1.5);
+});
+test('crowded rooms avoid re-blurring WebGL behind the HUD and modal backdrop', () => {
+  const html = readFileSync(new URL('../src/hq.html',import.meta.url),'utf8');
+  const js = readFileSync(new URL('../src/hq.js',import.meta.url),'utf8');
+  assert.match(js,/classList.toggle\('crowded', desks.length >= 16\)/);
+  assert.match(html,/body\.crowded dialog::backdrop\s*\{\s*backdrop-filter: none/);
 });
 test('quality has a dead band and bounded recovery', () => {
   assert.equal(renderScale(1, 21), 1.25);
