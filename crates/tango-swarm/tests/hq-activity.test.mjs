@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { auditPage, openActivity } from '../src/hq-console.js';
 import { auditSummary } from '../src/hq-data.js';
 
+test('feedback audit links counts, consumption and explicit answers without private text', () => {
+  const summary = (kind, extra) => auditSummary({kind, payload:{messageId:'msg-1', text:'private', ...extra}});
+  assert.match(summary('message.merged',{kind:'warning',count:3}), /警告.*3.*msg-1/);
+  assert.match(summary('message.sent',{kind:'reward'}), /奖励.*入队.*msg-1/);
+  assert.match(summary('message.read'), /已消费.*msg-1/);
+  assert.match(summary('message.sent',{intent:'reply',correlationId:'orig'}), /回复.*orig/);
+  assert.doesNotMatch(summary('message.delivered'), /已消费|private/);
+});
+
 test('32-member board ignores stale replies, retries, masks raw data and stops when closed', async t => {
   const node = () => ({ children: [], setAttribute() {}, showModal() { this.open = true; },
     append(...items) { this.children.push(...items); }, replaceChildren() { this.children = []; },

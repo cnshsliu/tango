@@ -15,6 +15,17 @@ export function directArgs(bundle, recipientMemberId, kind, taskId, text) {
   return args;
 }
 
+export function gestureArgs(bundle, lock, current) {
+  const { swarmId, memberId, taskId, kind, idempotencyKey } = lock;
+  if (!current || !taskId || !memberId || !idempotencyKey || !['reward','warning'].includes(kind) ||
+      scope(bundle) !== swarmId || current.swarmId !== swarmId || current.memberId !== memberId ||
+      current.taskId !== taskId || !bundle.tasks.some(t => t.taskId === taskId &&
+        t.assigneeMemberId === memberId && ['assigned','in_progress'].includes(t.status))) {
+    throw Error('成员或任务已变更');
+  }
+  return { swarmId, recipientMemberId: memberId, taskId, kind, idempotencyKey };
+}
+
 export function postArgs(bundle, kind, text, { threadId, version, memberIds, taskId }) {
   const args = { swarmId: scope(bundle), goalVersion: bundle.swarm.goalVersion, kind, text: text.trim() };
   if (kind === 'decision') return { ...args, threadId, expectedVersion: version };
@@ -148,7 +159,10 @@ export function openOwner(rpc, refresh, bundle, { memberId, taskId, meeting = fa
       content.append(el('h4', `回执 · Receipts (${rows.length})`));
       for (const m of rows) {
         const p = m.payload;
-        const prefix = meeting ? `${p.threadId} v${p.version} · ` : '';
+        const feedback = p.kind === 'reward' ? '奖励' : p.kind === 'warning' ? '警告' : '';
+        const state = { queued:'已入队', delivered:'已投递，未确认消费', read:'已消费', replied:'已回复', expired:'已过期', rejected:'被拒绝' };
+        const prefix = meeting ? `${p.threadId} v${p.version} · ` : feedback ?
+          `${new Date(m.createdAtMs).toLocaleString()} · ${feedback} ×${p.count} · ${state[m.receipt] || m.status} · ${m.messageId}\n` : '';
         content.append(el('p', `${prefix}${p.kind} → ${names.get(m.recipientMemberId) || m.recipientMemberId} · ${m.receipt} · ${m.taskId || 'project'}\n${p.text}${m.answer ? `\n↳ ${m.answer}` : ''}`));
         if (meeting && latest.get(p.threadId) === p.version && p.goalVersion === bundle.swarm.goalVersion && p.version < 16) {
           latest.delete(p.threadId);

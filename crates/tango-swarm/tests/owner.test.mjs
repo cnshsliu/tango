@@ -1,9 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ownerRows, directArgs, postArgs, handbackArgs } from '../src/owner.js';
+import { gestureArgs, ownerRows, directArgs, postArgs, handbackArgs } from '../src/owner.js';
 
 const bundle = { swarm: { swarmId: 's', goalVersion: 3 }, owner: { memberId: 'owner:s' },
   tasks: [{ taskId: 't', assigneeMemberId: 'm', status: 'in_progress' }] };
+
+test('HQ impact must still match the active task, recipient and project', () => {
+  const lock = { swarmId:'s', memberId:'m', taskId:'t', kind:'warning', idempotencyKey:'one' };
+  assert.deepEqual(gestureArgs(bundle, lock, lock), { swarmId:'s', recipientMemberId:'m', taskId:'t', kind:'warning', idempotencyKey:'one' });
+  for (const change of [{taskId:'other'}, {memberId:'other'}, {swarmId:'other'}]) {
+    assert.throws(() => gestureArgs(bundle, lock, {...lock, ...change}));
+  }
+  assert.throws(() => gestureArgs(bundle, lock, null));
+  assert.throws(() => gestureArgs(bundle, {...lock,kind:'steer'}, lock));
+  assert.throws(() => gestureArgs({...bundle,tasks:[]}, lock, lock));
+});
 
 test('direct mail pins recipient and assigned task, never demo', () => {
   assert.deepEqual(directArgs(bundle, 'm', 'steer', 't', ' fix '),

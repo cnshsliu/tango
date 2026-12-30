@@ -101,7 +101,7 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
   assert.ok(!reward.isEnabled() && warning.isEnabled());
   assert.deepEqual(step(35), [{...lock, kind:'warning'}]);
   assert.ok(!reward.isEnabled() && !warning.isEnabled());
-  for (const change of [{memberId:'other'}, {swarmId:'other'}]) {
+  for (const change of [{memberId:'other'}, {swarmId:'other'}, {taskId:'other'}]) {
     arms.start('reward', lock);
     assert.deepEqual(step(35, {...lock, ...change}), []);
   }

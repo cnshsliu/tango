@@ -328,7 +328,7 @@ export function auditSummary(event, taskById = new Map()) {
   if (event.kind === 'agent.denied') parts.push(p.message);
   for (const [key, label] of Object.entries({ source: '来源', transport: '通道', requestedBy: '发起人',
     reason: '原因', blockedReason: '阻塞', cascadedFrom: '级联自', pauseId: '暂停 ID',
-    actionId: '动作 ID', approvalId: '审批 ID', leaseId: '租约 ID', correlationId: '关联 ID' })) {
+    messageId: '消息 ID', actionId: '动作 ID', approvalId: '审批 ID', leaseId: '租约 ID', correlationId: '关联 ID' })) {
     if (p[key]) parts.push(`${label}：${cleanText(p[key], 512)}`);
   }
   if (Array.isArray(p.exhaustedTaskIds)) parts.push(`耗尽任务：${p.exhaustedTaskIds.join('、')}`);
@@ -542,7 +542,13 @@ function describeEvent(event, memberId, ctx) {
       return '补充争议证据';
     case 'dispute.negotiated':
       return '争议协商更新';
+    case 'message.read': return 'Owner 消息已消费';
+    case 'message.merged':
     case 'message.sent': {
+      if (payload.kind === 'reward' || payload.kind === 'warning') {
+        return `Owner ${payload.kind === 'reward' ? '奖励' : '警告'} ×${payload.count || 1} · ${kind === 'message.merged' ? '已合并' : '已入队'}`;
+      }
+      if (payload.intent === 'reply' && payload.correlationId) return '成员回复';
       const intent = cleanText(payload.intent, 20);
       return `发送消息${intent ? `（${intent}）` : ''}`;
     }
