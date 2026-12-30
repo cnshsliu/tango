@@ -140,6 +140,85 @@ fn model_params(fx: &Fixture, body: Value) -> Value {
     })
 }
 
+fn direct_rounds(tag: &str, finishes: &'static [&'static str]) -> (Vec<String>, Value, Value) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let var = format!("TANGO_TEST_DIRECT_{port}");
+    std::env::set_var(&var, "test-key");
+    let (_t, srv, fx) = setup(SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    }, tag);
+    register_secret(&fx.client, &fx, port, &var);
+    let send = |kind: &str| fx.client.request("message.direct", json!({
+        "swarmId":fx.swarm_id,"recipientMemberId":fx.member_id,"taskId":fx.task_id,
+        "kind":kind,"text":format!("private-{kind}"),"idempotencyKey":kind
+    })).unwrap()["messageId"].as_str().unwrap().to_owned();
+    let id = send("supplement");
+    send("chat");
+    let call = json!({"id":"call1","type":"function","function":{"name":"read","arguments":"{}"}});
+    let mut history = vec![json!({"role":"user","content":"start"})];
+    let mut requests = Vec::new();
+    for &reason in finishes {
+        let mut delta = json!({"role":"assistant","content":format!("TANGO_REPLY {id} answer")});
+        if reason == "tool_calls" {
+            delta["tool_calls"] = json!([call]);
+        }
+        let frame = json!({"choices":[{"delta":delta,"finish_reason":reason}],
+            "usage":{"prompt_tokens":3,"completion_tokens":2}});
+        let server = listener.try_clone().unwrap();
+        let provider = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let raw = read_request(&mut stream);
+            let sse = format!("data: {frame}\n\ndata: [DONE]\n\n");
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+            raw
+        });
+        let result = fx.client.request("model.request", model_params(&fx, json!({
+            "model":"swarm/runtime","stream":true,"messages":history
+        }))).unwrap();
+        assert_eq!(result["status"], 200);
+        requests.push(provider.join().unwrap());
+        history.push(delta);
+        history.push(json!({"role":"tool","tool_call_id":"call1","content":"ok"}));
+    }
+    let query = |method| fx.client.request(method, json!({"swarmId":fx.swarm_id})).unwrap();
+    let rows = query("message.list");
+    let events = query("audit.query");
+    fx.client.request("runtime.shutdown", json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+    (requests, rows, events)
+}
+
+#[test]
+fn direct_supplement_survives_tool_round_without_duplicate_receipts() {
+    let (requests, rows, audit) = direct_rounds("direct-tools", &["tool_calls", "stop"]);
+    assert!(requests[0].contains("private-chat"));
+    assert!(!requests[1].contains("private-chat"));
+    for request in requests {
+        assert_eq!(request.matches("private-supplement").count(), 1);
+    }
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.iter().filter(|m| m["intent"] == "reply").count(), 1);
+    for kind in ["message.delivered", "message.read"] {
+        assert_eq!(audit["events"].as_array().unwrap().iter().filter(|e| e["kind"] == kind).count(), 2);
+    }
+}
+
+#[test]
+fn direct_length_does_not_record_truncated_reply() {
+    let (_, rows, _) = direct_rounds("direct-length", &["length"]);
+    let rows = rows["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|m| m["receipt"] != "replied"));
+}
+
 #[test]
 fn model_request_authorizes_injects_secret_and_audits_metadata_only() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();

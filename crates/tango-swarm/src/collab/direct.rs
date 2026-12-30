@@ -56,10 +56,18 @@ pub(super) fn queue(tx: &Transaction<'_>, params: &Value, now: i64) -> Result<(V
 pub(crate) fn inject(conn: &Connection, swarm: &str, member: &str, task: &str, key: Option<&str>, body: &mut Value) -> Result<Vec<String>, RpcError> {
     let snapshot: Option<String> = conn.query_row("SELECT result_json FROM action_ledger WHERE idempotency_key=?1 AND swarm_id=?2 AND actor=?3 AND task_id=?4 AND action_kind='model.request' AND state='intended'",params![key,swarm,member,task],|r|r.get(0)).optional().map_err(internal)?;
     let ids = snapshot.map(|s| parse_json(&s)["directIds"].to_string());
-    let rows = list_rows(conn, "SELECT id,payload_json FROM messages WHERE swarm_id=?1 AND recipient_member_id=?2 AND sender_member_id=?3
-        AND (task_id IS NULL OR task_id=?4) AND status IN ('queued','delivered')
-        AND (?5 IS NULL OR id IN (SELECT value FROM json_each(?5)))
-        ORDER BY priority DESC,created_at_ms,rowid LIMIT 8", &[&swarm,&member,&owner(swarm),&task,&ids], |r| {
+    // The worker's local history lacks proxy-injected mail. Fill spare slots with
+    // recent supplements, keeping fresh mail first and approved ID order stable.
+    let rows = list_rows(conn, "SELECT m.id,m.payload_json FROM messages m
+        LEFT JOIN json_each(?5) snapshot ON snapshot.value=m.id
+        WHERE m.swarm_id=?1 AND m.recipient_member_id=?2 AND m.sender_member_id=?3
+        AND (m.task_id IS NULL OR m.task_id=?4)
+        AND (m.status IN ('queued','delivered') OR (m.status='processed' AND m.task_id=?4
+             AND json_extract(m.payload_json,'$.kind')='supplement'))
+        AND (?5 IS NULL OR snapshot.key IS NOT NULL)
+        ORDER BY snapshot.key, m.status='processed', m.priority DESC,
+            CASE WHEN m.status='processed' THEN m.rowid END DESC, m.created_at_ms,m.rowid LIMIT 8",
+        &[&swarm,&member,&owner(swarm),&task,&ids], |r| {
         Ok(json!({"messageId":r.get::<_,String>(0)?,"payload":parse_json(&r.get::<_,String>(1)?)}))
     })?;
     if rows.is_empty() { return Ok(vec![]); }
@@ -89,7 +97,9 @@ fn assistant(sse: &str) -> Option<String> {
         let choice = &frame["choices"][0];
         if choice["index"].as_u64().unwrap_or(0) != 0 { continue; }
         if let Some(delta) = choice["delta"]["content"].as_str() { text.push_str(delta); }
-        if matches!(choice["finish_reason"].as_str(),Some("stop"|"tool_calls"|"length")) {
+        // A truncated generation proves consumption, but not a complete reply.
+        if choice["finish_reason"] == "length" { return Some(String::new()); }
+        if matches!(choice["finish_reason"].as_str(),Some("stop"|"tool_calls")) {
             finished = true;
             break;
         }
@@ -106,14 +116,22 @@ pub(crate) fn consumed(tx: &Transaction<'_>, meta: &crate::engine::ModelJobMeta,
     delivered(tx,&meta.direct_ids,swarm,member,&meta.action_id,events)?;
     let Some(text) = assistant(sse) else { return Ok(()); };
     for id in &meta.direct_ids {
-        if tx.execute("UPDATE messages SET status='processed' WHERE id=?1 AND status='delivered'",[id])? != 1 { continue; }
-        events.push(NewEvent::new("message.read",json!({"swarmId":swarm,"recipientMemberId":member,"messageId":id,"actionId":meta.action_id})));
+        if tx.execute("UPDATE messages SET status='processed' WHERE id=?1 AND status='delivered'",[id])? == 1 {
+            events.push(NewEvent::new("message.read",json!({"swarmId":swarm,"recipientMemberId":member,"messageId":id,"actionId":meta.action_id})));
+        }
         let prefix = format!("TANGO_REPLY {id} ");
         let Some(answer) = text.lines().filter_map(|l|l.strip_prefix(&prefix)).map(str::trim).find(|s|!s.is_empty() && s.len()<=4096) else { continue; };
         let reply = format!("msg-{}",uuid_v4());
         let recipient = owner(swarm);
-        tx.execute("INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,intent,correlation_id,payload_json,created_at_ms)
-            VALUES(?1,?2,?3,?4,?5,'reply',?6,?7,?8)",params![reply,swarm,meta.task_id,member,recipient,id,json!({"text":answer}).to_string(),now])?;
+        // A later tool round may provide the first answer, but never a second.
+        let inserted = tx.execute("INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,intent,correlation_id,payload_json,created_at_ms)
+            SELECT ?1,?2,?3,?4,?5,'reply',?6,?7,?8 FROM messages
+            WHERE id=?6 AND swarm_id=?2 AND recipient_member_id=?4 AND sender_member_id=?5
+              AND (task_id IS NULL OR task_id=?3) AND status='processed'
+              AND NOT EXISTS (SELECT 1 FROM messages WHERE swarm_id=?2 AND sender_member_id=?4
+                  AND recipient_member_id=?5 AND intent='reply' AND correlation_id=?6)",
+            params![reply,swarm,meta.task_id,member,recipient,id,json!({"text":answer}).to_string(),now])?;
+        if inserted == 0 { continue; }
         events.push(NewEvent::new("message.sent",json!({"swarmId":swarm,"taskId":meta.task_id,"senderMemberId":member,"recipientMemberId":recipient,"messageId":reply,"intent":"reply","correlationId":id,"actionId":meta.action_id})));
     }
     Ok(())

@@ -1686,7 +1686,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`,
-`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
+`deliverable.add`, `acceptance.evaluate`, `message.direct|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
@@ -2056,7 +2056,26 @@ sender/recipient membership, delivery is recipient-only and idempotent, acceptan
 `processed` vs `rejected` terminal decisions (with reason), and queued/delivered messages past
 `expiresAtMs` are swept to `expired` by maintenance or revoked via `message.expire` so offline
 mailboxes cannot execute stale work; `message.list` filters by sender/recipient/intent/status/
-correlation/task. Proactive collaboration uses the same durable ledger via
+correlation/task.
+
+**Owner mail.** `swarm.get` exposes `owner` (`owner:<swarmId>`, human) separately from workers:
+no assignment, session, lease or concurrency slot. The local operator alone can call
+`message.direct {swarmId,recipientMemberId,kind,text,idempotencyKey,taskId?}`. Text and key limits
+are 4096 and 128 UTF-8 bytes. Identical retries return the same `messageId` with `duplicate:true`;
+conflicting reuse fails. `chat` is informational; `supplement` requires `taskId`. Any specified
+work must be assigned to that member in this Swarm (assigned, in progress or paused).
+
+The Runtime adds up to eight messages per eligible model proxy request before pricing and approval.
+Pending mail comes first (supplements before chats); remaining slots carry the newest processed
+supplements for this same Swarm, member and task across tool rounds. Approval retries use the
+original selection. This does not edit local worker history or grant permissions.
+`message.list` reports `receipt`: `queued` on storage, `delivered` on HTTP 200 under a valid lease,
+`read` on a recognized assistant SSE finish (`processed`), `replied` only for an explicit standalone
+`TANGO_REPLY <messageId> <answer>` line (answer ≤4096 bytes) on `stop` or `tool_calls`. `length`
+can mark read but cannot create a reply. The first accepted reply links via `correlationId`;
+repeated context does not repeat receipts. Manual delivery and acknowledgement are unavailable.
+
+Proactive collaboration uses the same durable ledger via
 `proposal.create {swarmId,proposerMemberId,kind,taskId?,relatedTaskIds?,payload,priority?,
 idempotencyKey?}` (`share_context`, `report_blocker`, `report_risk` auto-priority 10,
 `propose_task`, `propose_split`, `request_help`, `request_takeover`, `request_release`,
