@@ -11,7 +11,7 @@
 //   import { buildRoom } from '/hq-scene.js';
 //   const tick = buildRoom(BABYLON, scene, {
 //     kind: 'office' | 'lobby' | 'ceo',
-//     desks: [{ x, z, index, active(), online() }],
+//     desks: [{ x, z, index, identity, signal() }],
 //     boards: [{ x, y, z, w, h }],
 //     doors: [{ x, z }],
 //     width, depth,
@@ -22,6 +22,16 @@
 // Everything created here is non-interactive (isPickable = false). The caller
 // owns camera, navigation, monitors, door meshes, board screens and pointer
 // interactions.
+
+export function deskSignal(member, now) {
+  if (!member?.online || member.status === 'stopped' || now - member.lastHeartbeatMs > 30000) return 'away';
+  return member.active && member.motionUntil > now ? 'typing' : 'idle';
+}
+
+// Hardware scaling is inverse resolution. Avoid oscillation on mid-range GPUs.
+export function renderScale(scale, fps) {
+  return fps < 28 ? Math.min(1.75, scale + 0.25) : fps > 52 ? Math.max(1, scale - 0.25) : scale;
+}
 
 export function buildRoom(B, scene, options = {}) {
   if (!B || !scene) throw new Error('buildRoom: BABYLON namespace and scene are required');
@@ -44,7 +54,7 @@ export function buildRoom(B, scene, options = {}) {
   let maxBoardTop = 0;
   for (const b of boards) maxBoardTop = Math.max(maxBoardTop, b.y + b.h / 2);
   const baseH = kind === 'lobby' ? 4.2 : kind === 'ceo' ? 3.7 : 3.45;
-  const H = Math.max(baseH, maxBoardTop + 0.55);
+  const H = Math.max(baseH, maxBoardTop + 0.95);
 
   const TAU = Math.PI * 2;
   const AISLE = 1.35; // no floor decor inside |x| < AISLE
@@ -597,7 +607,7 @@ export function buildRoom(B, scene, options = {}) {
     if (cfg.emissive !== undefined) m.emissiveColor = C(cfg.emissive);
     if (cfg.emissiveTex) {
       m.emissiveTexture = cfg.emissiveTex;
-      m.emissiveColor = new B.Color3(1, 1, 1);
+      m.emissiveColor = new B.Color3(0, 0, 0);
     }
     m.specularColor = cfg.noSpec ? new B.Color3(0, 0, 0) : C(cfg.spec !== undefined ? cfg.spec : [0.07, 0.065, 0.06]);
     m.specularPower = cfg.power !== undefined ? cfg.power : 32;
@@ -708,13 +718,12 @@ export function buildRoom(B, scene, options = {}) {
   // ---------------------------------------------------------------------------
 
   const groups = new Map();
-  const owned = [];
   function own(mesh) {
     if (!mesh) return mesh;
     mesh.isPickable = false;
     mesh.checkCollisions = false;
     try { mesh.metadata = { hq: true }; } catch (e) { /* ignore */ }
-    owned.push(mesh);
+
     return mesh;
   }
   function addStatic(mesh, mat) {
@@ -840,10 +849,63 @@ export function buildRoom(B, scene, options = {}) {
   const FRONT_FACE = HD + 0.02; // interior surface of front wall
   const BACK_FACE = -HD - 0.02; // interior surface of back wall
 
+  // Jade felt, fired clay and brass recur on signs, work mats and headsets.
+  const zones = ['#367b77', '#b96246', '#ba904d'];
+  const felt = zones.map((tint, i) => stdMat('felt' + i, { texture: clothTex, tint, color: tint, noSpec: true }));
+  const signalMats = {
+    away: M.plasticDark,
+    idle: M.glowWarm,
+    typing: stdMat('live', { color: '#000000', emissive: '#7dfad0', unlit: true })
+  };
+  function sign(label, zone, x, z, y) {
+    const tex = makeTex('sign_' + label, 512, 96, (ctx, w, h) => {
+      ctx.fillStyle = '#142f37';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = zones[zone];
+      ctx.fillRect(0, 0, 96, h);
+      ctx.fillStyle = '#fff6db';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 52px system-ui';
+      ctx.fillText(label === '项目白板' ? '↑' : '0' + (zone + 1), 48, 66);
+      ctx.fillText(label, 304, 66);
+    });
+    const face = stdMat('sign_' + label, { color: '#000000', emissiveTex: tex, unlit: true });
+    addBox(M.brass, 2.2, 0.44, 0.07, x, y, z);
+    addPlane(face, 2.16, 0.405, x, y, z - 0.038);
+    for (const side of [-1, 1]) {
+      const drop = H - y - 0.22;
+      addBox(M.metalBlack, 0.018, drop, 0.018, x + side * 0.92, H - drop / 2, z);
+    }
+  }
+
   function buildShell() {
     // floor + slab
     addGround(M.floor, W, D, 0, 0, 0);
     addBox(M.floorSlab, W + 0.6, 0.14, D + 0.6, 0, -0.085, 0);
+
+    // Window light baked into a single translucent floor pass. Soft edges
+    // and mullion gaps follow the actual window bay spacing, even at 32 desks.
+    const bays = Math.max(2, Math.round(D / 2.8));
+    const spill = makeTex('window_spill', 256, 256, (ctx, w, h) => {
+      const g = ctx.createLinearGradient(0, 0, w, 0);
+      g.addColorStop(0, '#ffdc9b70');
+      g.addColorStop(1, '#ffe4ba00');
+      ctx.fillStyle = g;
+      ctx.filter = 'blur(6px)';
+      ctx.transform(1, 0.21, 0, 1, 0, 0);
+      for (const i of [-1, 0]) ctx.fillRect(0, h * i + 12, w, h - 24);
+    }, { alpha: true, wrap: true, vScale: bays });
+    if (spill) addGround(decalMat('spill', spill), 4.8, D - 0.4, -HW + 2.4, 0.007, 0);
+    const title = kind === 'office' ? '项目白板' : kind === 'lobby' ? '项目大厅' : '总裁室';
+    sign(title, 0, 0, HD - 0.32, H - 0.45);
+    if (kind === 'office') {
+      addGround(felt[0], 1.64, D - 3, 0, 0.004, 0);
+      for (const side of [-1, 1]) {
+        addGround(M.brass, 0.024, D - 3.1, side * 0.76, 0.006, 0);
+        for (let z = -HD + 2; z < HD - 1.7; z += 3.6)
+          addGround(M.brass, 0.32, 0.045, side * 0.135, 0.006, z, side * 0.54);
+      }
+    }
 
     // luxury border inlay
     const borderMat = M.woodDark;
@@ -1162,8 +1224,12 @@ export function buildRoom(B, scene, options = {}) {
     addCyl(mugMat, 0.086, 0.076, 0.10, dx + 1.02, topY + 0.055, dz + 0.04, 0, 0, 0, 12);
     addTorus(mugMat, 0.072, 0.018, dx + 1.068, topY + 0.055, dz + 0.04, 0, 0, Math.PI / 2, 10);
 
-    // mini desk plant at right front corner
-    buildMiniPlant(dx + 1.06, topY, dz - 0.29, r, 1.0);
+    // Mini plant opposite the lamp.
+    buildMiniPlant(dx - 1.1, topY, dz - 0.27, r, 0.85);
+    // Felt writing pad and folded brass bookend, clear of the keyboard.
+    addGround(felt[i % 3], 0.56, 0.39, dx + 0.87, topY + 0.001, dz - 0.23);
+    addBox(M.brass, 0.014, 0.21, 0.23, dx - 1.23, topY + 0.105, dz + 0.24);
+    addBlob(dx + 1.02, dz + 0.04, 0.24, 0.21, topY + 0.002);
 
     // task lamp at right rear
     const lx = dx + 1.10, lz = dz + 0.27;
@@ -1268,7 +1334,10 @@ export function buildRoom(B, scene, options = {}) {
   }
 
   function makePerson(desk, index, dx, dz) {
-    const r = makeRng(4111 + index * 7919);
+    // A seat shuffle must not give someone a new silhouette.
+    let identity = 4111;
+    for (const ch of String(desk.identity ?? index)) identity = (Math.imul(identity, 31) + ch.codePointAt(0)) >>> 0;
+    const r = makeRng(identity);
     const px = dx - 0.57, pz = dz - 0.64;
     const root = new B.TransformNode('hq_person_' + index, scene);
     root.position.set(px, 0, pz);
@@ -1381,6 +1450,22 @@ export function buildRoom(B, scene, options = {}) {
       }
     }
 
+    const trim = felt[identity % 3];
+    if (identity % 3 === 0) {
+      pTorus(head, M.plasticDark, 0.277, 0.021, 0, 0.147, -0.02, Math.PI / 2, 0, 0);
+      for (const side of [-1, 1]) {
+        pSphere(head, trim, 0.11, side * 0.129, 0.105, -0.01, 0.54, 1, 0.94);
+        pSphere(head, M.brass, 0.045, side * 0.155, 0.105, -0.01, 0.25, 1, 1);
+      }
+    } else if (identity % 3 === 1) {
+      pSphere(head, trim, 0.29, 0, 0.218, -0.018, 1, 0.6, 1);
+      pTorus(head, trim, 0.274, 0.034, 0, 0.19, -0.018);
+      pSphere(head, M.brass, 0.034, 0, 0.31, -0.018);
+    } else {
+      pTorus(body, trim, 0.19, 0.067, 0, 0.51, 0);
+      pBox(body, trim, 0.083, 0.24, 0.028, -0.095, 0.38, -0.115, 0, 0, -0.16);
+    }
+
     // arms (shoulder -> elbow -> wrist nodes)
     const armNodes = [];
     const armDefs = [
@@ -1434,8 +1519,29 @@ export function buildRoom(B, scene, options = {}) {
       pBox(root, M.plasticDark, 0.17, 0.022, 0.29, s * 0.105, 0.021, 0.36);
     }
 
+    // Batch rigid parts in joint-local space; leave articulated arms alone.
+    for (const joint of [head, body, root]) {
+      const batches = new Map();
+      for (const part of joint.getChildMeshes(true)) {
+        if (!batches.has(part.material)) batches.set(part.material, []);
+        batches.get(part.material).push(part);
+      }
+      for (const parts of batches.values()) {
+        if (parts.length < 2) continue;
+        for (const part of parts) {
+          part.parent = null;
+          part.computeWorldMatrix(true);
+        }
+        const merged = B.Mesh.MergeMeshes(parts, true, true);
+        if (merged) own(merged).parent = joint;
+        else for (const part of parts) part.parent = joint;
+      }
+    }
+    const beacon = own(B.MeshBuilder.CreateBox('hq_signal_' + index,
+      { width: 0.46, height: 0.024, depth: 0.094 }, scene));
+    beacon.position.set(dx, 1.832, dz + 0.05);
     const person = {
-      root, body, head,
+      root, body, head, beacon,
       armL: armNodes[0].armNode, armR: armNodes[1].armNode,
       elbowL: armNodes[0].elbowNode, elbowR: armNodes[1].elbowNode,
       handL: armNodes[0].hand, handR: armNodes[1].hand,
@@ -1443,10 +1549,9 @@ export function buildRoom(B, scene, options = {}) {
       bodyBaseY: 0.56,
       seed: index,
       phase: (index * 1.93) % TAU + r() * 2,
-      state: 'idle',
+      state: null,
       blend: 0,
-      activeFn: desk.active,
-      onlineFn: desk.online
+      signal: desk.signal
     };
     return person;
   }
@@ -2185,11 +2290,18 @@ export function buildRoom(B, scene, options = {}) {
     blocks.push(rect);
     deskRects.push(rect);
     buildDesk(dx, dz, i, dr);
+    addBox(M.metalBlack, 1.61, 0.97, 0.085, dx, 1.34, dz + 0.05);
+    addBox(M.metalBlack, 0.17, 0.35, 0.1, dx, 0.88, dz + 0.09);
+    addBox(M.metalBlack, 0.55, 0.04, 0.29, dx, 0.765, dz);
     buildChair(dx - 0.57, dz - 0.64, i + 1);
     persons.push(makePerson(desk, i, dx, dz));
   }
 
-  for (const { x, z, meeting } of opt.stations || []) {
+  for (const { x, z, meeting, approval, label } of opt.stations || []) {
+    const zone = approval ? 2 : meeting ? 1 : 0;
+    sign(label, zone, x, z + 0.45, 2.56);
+    addGround(felt[zone], 2.92, 2.48, x, 0.009, z - 0.04);
+    addGround(M.brass, 2.8, 0.024, x, 0.01, z - 1.2);
     blocks.push({ x1: x - 1.4, x2: x + 1.4, z1: z - 1.2, z2: z + 1.1 });
     if (meeting) {
       addBox(M.woodWarm, 2.45, 0.08, 1.15, x, 0.72, z);
@@ -2256,26 +2368,17 @@ export function buildRoom(B, scene, options = {}) {
 
   function readState() {
     for (const p of persons) {
-      let online = true;
-      let active = false;
-      try { if (typeof p.onlineFn === 'function') online = !!p.onlineFn(); } catch (e) { online = true; }
-      try { if (typeof p.activeFn === 'function') active = !!p.activeFn(); } catch (e) { active = false; }
-      const st = !online ? 'away' : (active ? 'typing' : 'idle');
-      if (st !== p.state) {
-        p.state = st;
-        try { p.root.setEnabled(st !== 'away'); } catch (e) { /* ignore */ }
-      }
+      const st = p.signal?.() || 'away';
+      if (st === p.state) continue;
+      p.state = st;
+      p.root.setEnabled(st !== 'away');
+      p.beacon.material = signalMats[st];
+      p.beacon.scaling.x = st === 'typing' ? 1 : 0.32;
+      if (st !== 'typing') p.blend = 0;
     }
   }
   readState();
-  // apply visibility for initial state (setEnabled only called on change above,
-  // so force initial sync)
-  for (const p of persons) {
-    try { p.root.setEnabled(p.state !== 'away'); } catch (e) { /* ignore */ }
-  }
-
   let lastT = null;
-  let stateClock = 1;
 
   return function tick(seconds) {
     if (scene && scene.isDisposed) return;
@@ -2283,18 +2386,12 @@ export function buildRoom(B, scene, options = {}) {
     const dt = lastT === null ? 0.016 : clamp(t - lastT, 0, 0.12);
     lastT = t;
 
-    stateClock += dt;
-    if (stateClock >= 0.15) {
-      stateClock = 0;
-      readState();
-    }
+    readState();
     const k = Math.min(1, dt * 7);
     for (const p of persons) {
       const target = p.state === 'typing' ? 1 : 0;
-      if (p.state === 'away') {
-        p.blend += (0 - p.blend) * k;
-        continue;
-      }
+      if (p.state === 'away') continue;
+      if (target) p.beacon.scaling.x = 0.88 + 0.12 * Math.sin(t * 3 + p.phase);
       p.blend += (target - p.blend) * k;
       const w = clamp(p.blend, 0, 1);
       const idle = 1 - w;
