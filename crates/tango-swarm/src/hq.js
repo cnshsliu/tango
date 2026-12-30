@@ -1,8 +1,8 @@
 import * as B from '/hq-engine.js';
 import { buildRoom } from '/hq-scene.js';
-import { team, destinations } from '/hq-data.js';
+import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport } from '/hq-data.js';
 import { openOwner } from '/owner.js';
-import { openConsole } from '/hq-console.js';
+import { openConsole, canRetry } from '/hq-console.js';
 
 const $ = (id) => document.getElementById(id),
   canvas = $('world');
@@ -321,13 +321,14 @@ $('query').onkeydown = (e) => {
     $('results').querySelector('.selected')?.scrollIntoView({ block: 'nearest' });
   }
 };
-function manage() {
+const approvalDesk = () => manage({ approvals: true });
+function manage(station) {
   const path = current(), id = route().id;
   const live = () => current() === path && id !== DEMO && !$('manage').disabled &&
     $('live').dataset.state === 'live' && navigator.onLine;
   if (!live()) return;
   dismiss();
-  openConsole({ rpc, refresh, live, enter: sid => go(base(sid)) }, id);
+  openConsole({ rpc, refresh, live, enter: sid => go(base(sid)) }, id, station);
 }
 function collaborate(options) {
   const id = route().id;
@@ -343,15 +344,56 @@ function openRecord(item) {
   renderRecord();
   $('record').showModal();
 }
-function renderRecord() {
+async function loadReport(item, bundle) {
+  const { swarmId } = bundle.swarm;
+  const valid = () => item === record && $('record').open && room.id === swarmId &&
+    bundles.get(swarmId) === bundle && $('live').dataset.state === 'live';
+  try {
+    if (item.mid) {
+      const { actions } = await rpc('action.list', { swarmId });
+      if (!valid()) return;
+      item.actions = actions.filter(a => a.swarmId === swarmId && a.actor === item.mid)
+        .slice(-20).map(({ swarmId, actor, actionKind, state, taskId }) => ({ swarmId, actor, actionKind, state, taskId }));
+    } else {
+      const detail = await rpc('task.get', { taskId: item.tid });
+      if (!valid()) return;
+      if (detail.task.swarmId !== swarmId || detail.task.taskId !== item.tid) throw Error('目标不匹配');
+      item.report = taskReport(detail, bundle.tasks, events);
+    }
+    item.error = '';
+    renderRecord(false);
+  } catch {
+    if (valid()) {
+      item.error = '详情读取失败，正在等待刷新。';
+      renderRecord(false);
+    }
+  }
+}
+function renderRecord(load = true) {
   const bundle = bundles.get(room.id),
     m = roster.find((a) => a.memberId === record.mid);
   const tasks = (bundle?.tasks || []).filter((t) => !record.tid || t.taskId === record.tid);
-  $('title').textContent = m ? `${m.name} · ${m.role}` : record.tid ? '任务详情' : '项目白板';
+  const real = room.id !== DEMO;
+  const live = real && $('live').dataset.state === 'live';
+  const task = record.tid && tasks[0];
+  $('title').textContent = m ? `${cleanText(m.name)} · ${cleanText(m.role)}` : record.tid ? '任务详情' : '项目白板';
   $('details').textContent = m
-    ? `${presence(m)} · ${money(m.spentCny)}\n${m.task?.title || '当前没有分配任务'}\n\n${m.lines.join('\n') || '暂无独立活动'}`
-    : `${bundle?.swarm.goal || ''}\n\n${tasks.map((t) => `[${t.status}] ${t.title} · 尝试 ${t.attempt}`).join('\n') || '暂无任务'}`;
+    ? `${presence(m)} · ${computerReport(room.id, m, record.actions || [])}`
+    : `${cleanText(bundle?.swarm.goal)}\n\n${tasks.map(t => `[${taskStatusLabel(t.status)}] ${cleanText(t.title)} · 尝试 ${t.attempt}/${t.maxAttempts ?? bundle.swarm.maxAttempts ?? '—'}`).join('\n') || '暂无任务'}`;
+  if (task || m) {
+    if (task && record.report) $('details').textContent += '\n' + record.report;
+    if (record.error) $('details').textContent += '\n' + record.error;
+    if (live && load) loadReport(record, bundle);
+  }
+  if (!load) return;
   $('links').replaceChildren();
+  const visitTask = t => go(base(room.id) + '/task/' + encodeURIComponent(t.taskId));
+  if (real && !record.tid && !record.mid) {
+    for (const t of tasks) $('links').append(button('查看 · ' + cleanText(t.title), () => visitTask(t)));
+  }
+  if (real && m?.task) $('links').append(button('任务详情', () => visitTask(m.task)));
+  if (live && task && canRetry(bundle.swarm, task))
+    $('links').append(button('受控重试', () => manage({ swarm: bundle.swarm, task })));
   if (m)
     $('links').append(
       button('查看工位', () => go(base(room.id) + '/agent/' + encodeURIComponent(m.memberId))),
@@ -417,7 +459,7 @@ function display(name, anchor, draw, action, flip = false) {
     const line = (text, top, size, color) => {
       ctx.font = `600 ${size}px system-ui,sans-serif`;
       ctx.fillStyle = color;
-      let s = String(text).slice(0, 110);
+      let s = cleanText(text, 110);
       while (s.length && ctx.measureText(s).width > 930) s = s.slice(0, -1);
       ctx.fillText(s + (s.length < String(text).length ? '…' : ''), 36, top);
     };
@@ -461,12 +503,13 @@ function build(r, layout) {
   const stations = r.id && r.id !== DEMO ? [
     { x: -2.65, z: -depth / 2 + 2.25, label: '人工工位', meeting: false },
     { x: 2.65, z: -depth / 2 + 2.25, label: '会议桌', meeting: true },
+    { x: -3.8, z: depth / 2 - 2, label: '审批桌', approval: true },
   ] : [];
   room.tick = buildRoom(B, scene, { ...room, desks, stations, boards: [board], doors: [{ x: 0, z: -depth / 2 }] });
-  for (const { x, z, label, meeting } of stations) {
-    const action = () => collaborate({ meeting });
+  for (const { x, z, label, meeting, approval } of stations) {
+    const action = approval ? approvalDesk : () => collaborate({ meeting });
     display(label, { x, z, y: 1.28, w: 1.55, h: 0.88 },
-      () => ['OWNER', label, [meeting ? '会议 / 广播 / 决策' : '暂停 / 接管 / 交还']], action);
+      () => ['OWNER', label, [approval ? '详情 / 批准 / 拒绝' : meeting ? '会议 / 广播 / 决策' : '暂停 / 接管 / 交还']], action);
     const hit = B.MeshBuilder.CreateBox('station', { width: 2.3, height: 0.8, depth: 1 }, scene);
     hit.position.set(x, 0.4, z);
     hit.visibility = 0;
@@ -555,6 +598,10 @@ function floorPlan() {
     board.style.top = '20px';
     door.style.top = 'calc(100% - 20px)';
   } else {
+    const desk = button('审批桌', approvalDesk);
+    desk.id = 'floor-approval';
+    Object.assign(desk.style, { left: '14%', top: '10%', width: '27%' });
+    grid.append(desk);
     for (const meeting of [false, true]) {
       const station = button(meeting ? '会议桌' : '人工工位', () => collaborate({ meeting }));
       station.style.left = meeting ? '83%' : '17%';
@@ -619,7 +666,7 @@ function place(x, z, look) {
   camera.position.set(x, 1.66, z);
   camera.setTarget(look);
 }
-function arrive(r) {
+function arrive(r, positionOnly = false) {
   const task = r.type === 'task' ? bundles.get(r.id)?.tasks.find((t) => t.taskId === r.ref) : null;
   const mid = r.type === 'task' ? task?.assigneeMemberId : r.ref;
   const desk = room.desks[roster.findIndex((m) => m.memberId === mid)];
@@ -630,6 +677,7 @@ function arrive(r) {
   else if (r.type === 'board' || r.type === 'task' || !r.id)
     place(0, room.depth / 2 - 5.3, vec(0, 1.87, room.board.z));
   else place(0, -room.depth / 2 + 0.85, vec(0, 1.23, 0));
+  if (positionOnly) return;
   if (r.type === 'screen' && desk) openRecord({ mid });
   if (r.type === 'board' || task) openRecord({ tid: task?.taskId });
   if ((r.type === 'task' && !task) || (['screen', 'agent'].includes(r.type) && !desk)) {
@@ -688,7 +736,9 @@ async function refresh() {
     const layout = JSON.stringify([r.kind, r.id, ...roster.map((m) => m.memberId)]);
     if (layout !== room?.layout) {
       build(r, layout);
-      lastPath = null;
+      // A roster change rebuilds furniture, not the operator's open confirmation.
+      if (lastPath === path && document.querySelector('dialog[open]:not(#record)')) arrive(r, true);
+      else lastPath = null;
     }
     entries = directoryEntries();
     room.update.forEach((update) => update());
@@ -713,7 +763,7 @@ async function refresh() {
     if (waiting) {
       $('notice').hidden = false;
       $('notice').textContent = `${waiting} 项待审批 · 打开审批中心`;
-      $('notice').onclick = manage;
+      $('notice').onclick = approvalDesk;
     }
     if (lastPath !== path) {
       lastPath = path;

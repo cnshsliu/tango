@@ -1,4 +1,5 @@
 // HQ panels share the existing authenticated transport, never a separate RPC bridge.
+import { cleanText, safeJson } from './hq-data.js';
 const modes = { guarded: '防护', supervised: '监督', autonomous: '自主' };
 const states = { running: '运行中', paused: '已暂停', pause_requested: '暂停中', completed: '已完成', cancelled: '已取消' };
 const state = s => states[s.state] || s.state;
@@ -45,17 +46,38 @@ export function projectAction(s, kind, value, note) {
   }
   return { target, method: `swarm.${kind}`, params };
 }
+export function canRetry(s, t) {
+  const max = t?.maxAttempts ?? s.maxAttempts;
+  return t?.taskId && (!t.swarmId || t.swarmId === s.swarmId) && ['running', 'paused', 'created'].includes(s.state) &&
+    t.status === 'paused' && !t.leaseId && max > 0 && max < 10000 && t.attempt >= max;
+}
+function retryKey(s, t) {
+  if (!canRetry(s, t)) throw Error('仅可重试已暂停且次数耗尽的任务');
+  return json([t.taskId, t.title, t.attempt, t.maxAttempts ?? s.maxAttempts, s.pauseReason]);
+}
+export function retryAction(s, t, note) {
+  return { target: snapshot(s), reviewed: retryKey(s, t), method: 'task.retry',
+    params: { taskId: t.taskId, changedBy: 'dashboard-user', reason: reason(note) } };
+}
+export function approvalAction(s, a, approved, note) {
+  if (!a.approvalId || a.swarmId !== s.swarmId || a.status !== 'pending') throw Error('审批目标无效');
+  return { target: snapshot(s), reviewed: json(a), method: 'approval.decide',
+    params: { approvalId: a.approvalId, approved, decidedBy: 'dashboard-user', reason: reason(note) } };
+}
 export async function submit(action, rpc, live) {
   const { target, method, params } = action;
   const check = () => { if (!live()) throw Error('连接或场景已改变，请重新打开控制台'); };
   check();
   if (target) {
     const scope = { swarmId: target.swarmId };
-    const { swarm } = await rpc('swarm.get', scope);
+    const { swarm, tasks } = await rpc('swarm.get', scope);
+    if (method === 'task.retry' && retryKey(swarm, tasks.find(t => t.taskId === params.taskId)) !== action.reviewed)
+      throw Error('任务已变更，请刷新后重新确认');
     if (json(snapshot(swarm)) !== json(target)) throw Error('项目已变更，请刷新后重新确认');
     if (method === 'approval.decide') {
       const { approvals } = await rpc('approval.list', scope);
-      if (!approvals.some(a => a.swarmId === target.swarmId && a.approvalId === params.approvalId && a.status === 'pending'))
+      if (!approvals.some(a => a.swarmId === target.swarmId && a.approvalId === params.approvalId && a.status === 'pending' &&
+        json(a) === action.reviewed))
         throw Error('审批已变更，请刷新');
     }
   } else await rpc('runtime.status');
@@ -119,8 +141,9 @@ export function managementPanel(title, live) {
   return { body, active, button, run, show: (...nodes) => body.replaceChildren(...nodes) };
 }
 
-export function openConsole({ rpc, refresh, live, enter }, id) {
-  const { body, active, button, run, show } = managementPanel('总裁室 · 项目控制台', live);
+export function openConsole({ rpc, refresh, live, enter }, id, station) {
+  const title = station?.task ? '项目白板 · 受控重试' : station?.approvals ? '审批桌' : '总裁室 · 项目控制台';
+  const { body, active, button, run, show } = managementPanel(title, live);
   const p = text => el('p', text);
   const home = () => button('全部项目', overview);
   const visit = id => button('进入办公室', () => enter(id));
@@ -135,7 +158,7 @@ export function openConsole({ rpc, refresh, live, enter }, id) {
       button('管理与诊断', () => project(s.swarmId)), visit(s.swarmId));
   }
   function confirm(action, title, summary, back) {
-    show(el('h3', `确认${title}？`), p(summary), p(`提交参数\n${json(action.params)}`),
+    show(el('h3', `确认${title}？`), p(summary), p(`提交参数\n${action.reviewed ? safeJson(action.params) : json(action.params)}`),
       button('返回修改', back), button(`确认${title}`, async () => {
         // Never replay an ambiguous write (e.g. response lost after creation).
         show(home(), p('正在核对目标并提交，请勿重复操作。'));
@@ -151,6 +174,8 @@ export function openConsole({ rpc, refresh, live, enter }, id) {
         const sid = action.target?.swarmId || result.swarmId;
         show(el('h3', `已提交：${title}`), p(`${sid} · ${result.state ? state(result) : result.status || money(result.budgetCny)}`),
           home(), button('查看项目', () => project(sid)), visit(sid));
+        if (result.requiresSwarmResume) body.append(p('已增加一次机会，项目仍暂停，需手动恢复。'));
+        if (result.swarmResumed) body.append(p('项目已自动恢复调度。'));
         if (result.workerAction) body.append(p('项目已启动，工作进程尚需独立授权启动；本面板不启动进程。'));
       }));
   }
@@ -208,22 +233,41 @@ export function openConsole({ rpc, refresh, live, enter }, id) {
         body.append(button('取消项目', () => review(projectAction(s, 'cancel'), '取消项目并撤销租约（不可恢复）')),
           amount, button('调整预算', () => review(projectAction(s, 'setBudget', amount.value, note.value), '调整预算')));
       }
+      approvalRows(s, approvals, render);
+    };
+    render();
+  }
+  function approvalRows(s, rows, render) {
+      const approvals = rows.filter(a => a.swarmId === s.swarmId);
       body.append(el('h3', `审批中心 · ${approvals.length} 项`));
-      for (const a of approvals.filter(a => a.swarmId === swarmId)) {
-        const detail = `${a.kind} · ${a.status} · ${a.approvalId}\n申请人 ${a.requestedBy || '—'} · 任务 ${a.taskId || '—'}\n${json(a.subject)}`;
+      for (const a of approvals) {
+        const detail = `${s.swarmId} · ${a.kind} · ${a.status} · ${a.approvalId}\n申请人 ${cleanText(a.requestedBy) || '—'} · 任务 ${a.taskId || '—'}\n${safeJson(a.subject)}\n决定人 ${cleanText(a.decidedBy) || '—'} · 理由 ${cleanText(a.reason, 512) || '—'}`;
         body.append(p(detail));
         if (a.status !== 'pending') continue;
         const why = field('审批理由');
         body.append(why, ...[true, false].map(approved => {
           const label = approved ? '批准' : '拒绝';
-          return button(label, () => confirm({ target: snapshot(s), method: 'approval.decide',
-            params: { approvalId: a.approvalId, approved, decidedBy: 'dashboard-user', reason: reason(why.value) } },
-            label, `${summary}\n${detail}`, render));
+          return button(label, () => confirm(approvalAction(s, a, approved, why.value), label, detail, render));
         }));
       }
+  }
+  async function desk() {
+    const [{ swarm }, { approvals }] = await Promise.all(['swarm.get', 'approval.list'].map(method => rpc(method, { swarmId: id })));
+    if (swarm.swarmId !== id) throw Error('项目不匹配');
+    const render = () => {
+      show(button('刷新审批', desk), p(`${cleanText(swarm.goal)} · ${id}`));
+      approvalRows(swarm, approvals, render);
     };
     render();
   }
+  function retry() {
+    const { swarm, task } = station;
+    const note = field('重试理由（请先修复失败原因）');
+    const summary = `${id} · ${task.taskId} · ${cleanText(task.title)}\n已尝试 ${task.attempt} 次。仅增加一次机会，不重置费用或历史。因耗尽暂停的项目可能自动恢复调度并消耗预算。`;
+    const render = () => show(p(summary), note, button('授权重试', () =>
+      confirm(retryAction(swarm, task, note.value), '授权重试', summary, render)));
+    render();
+  }
   show(home());
-  run(id ? () => project(id) : overview);
+  run(station?.task ? retry : station?.approvals ? desk : id ? () => project(id) : overview);
 }
