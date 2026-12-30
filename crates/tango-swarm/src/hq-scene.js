@@ -106,11 +106,11 @@ export function cacheOpaqueRoom(scene, opaque = opaqueRoomMeshes(scene)) {
     target.createDepthStencilTexture(0, false);
     return target;
   };
-  let target = allocate(), cached, live, capture, reuse, previous;
+  let target, cached, live, capture, reuse, previous, width, height;
   const restored = engine.onContextRestoredObservable.add(() => { cached = null; });
   scene.onDisposeObservable.add(() => {
     engine.onContextRestoredObservable.remove(restored);
-    target.dispose();
+    target?.dispose();
     effect.dispose();
     previous = cached = live = capture = null;
     opaque.clear();
@@ -120,10 +120,14 @@ export function cacheOpaqueRoom(scene, opaque = opaqueRoomMeshes(scene)) {
   const candidates = scene.getActiveMeshCandidates;
   scene.getActiveMeshCandidates = () => {
     const all = candidates();
-    if (target.width !== engine.getRenderWidth() || target.height !== engine.getRenderHeight()) {
-      cached = null;
-      target.dispose();
-      target = allocate();
+    // A scale change can preserve aspect ratio (and thus the candidate key).
+    // Draw directly until both dimensions settle; allocate only on capture.
+    const w = engine.getRenderWidth(), h = engine.getRenderHeight();
+    if (width !== w || height !== h) {
+      width = w; height = h;
+      previous = cached = live = null;
+      target?.dispose();
+      target = null;
     }
     capture = null;
     reuse = cached === all && effect.isReady();
@@ -150,6 +154,7 @@ export function cacheOpaqueRoom(scene, opaque = opaqueRoomMeshes(scene)) {
   });
   scene.onBeforeRenderingGroupObservable.add(({renderingGroupId}) => {
     if (renderingGroupId !== 0 || !capture) return;
+    target ??= allocate();
     engine.bindFramebuffer(target);
     engine.clear(scene.clearColor, true, true);
   });
@@ -2640,6 +2645,9 @@ export function buildRoom(B, scene, options = {}) {
   // clipping and world transforms. Picking uses the separate full mesh list.
   let candidates;
   if (desks.length >= 16) {
+    // Lights and material parameters are final. Beacons swap entire materials;
+    // freezing shader readiness does not freeze animated world matrices.
+    for (const mat of allMats) mat.freeze();
     // A seated rig stays within 1.55 units of this point even at full
     // extension (including its desk light). Reject whole seats, never cull
     // by a moving limb's previous-frame bounds. Picking remains independent.

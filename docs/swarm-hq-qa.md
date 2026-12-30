@@ -58,6 +58,19 @@ node crates/tango-swarm/tests/hq-ego.mjs
 
 失败即停，不重试、不切服务。记录终端阶段、退出码或错误类别；若脚本内失败且同一 p1 仍在隔离 HQ，原轮只补采打开的对话框和 canvas 数量，不输出页面正文、原始异常或 CLI 日志。CLI 中断或归属不明时无页面诊断。失败空间留在测试机，勿附着其他页面；销毁测试环境时一并清除。
 
+### 独立长帧对照（协调员可选，不替代验收）
+
+沿用上述隔离测试机、默认 bootstrap 和本工作树构建，单独运行，保持页面前台：
+
+```sh
+node --test crates/tango-swarm/tests/hq-{art,profile}.test.mjs
+node crates/tango-swarm/tests/hq-profile-ego.mjs
+```
+
+第二条另建临时 Runtime 和专属 TaskSpace，依次采集空白页、32 人桌面、移动、真实 32 条消息突发，核对审计后输出 `/tmp/hq-profile-*/profile.json`。比较 `summary` 各组的 RAF 时间戳间隔 `raf`、回调到达间隔 `callbacks`、同步 `scene.render` 耗时 `render`（含阻塞，不是 GPU 计时）和绘制结束间隔 `gaps`。直方图分界为 20/35/50/90/110 ms，等于界值进右桶。`slow` 将 ≥50 ms 间隔拆成绘制和绘制外时间，关联长任务（null 表示不支持）及 `changes` 中的缩放、尺寸和渲染目标创建；嵌套耗时不能相加。空白页也有约 100 ms 间隔且 HQ 慢帧主要耗在绘制外，才支持调度假设，不能仅凭 p95 定因。
+
+尺寸连续变化时直接画，稳定后才分配静态目标；大房间冻结材质就绪状态，仍逐帧绘制动态物体。`counts.captures/restores/effects` 分别统计整个引擎的 `bindFramebuffer/drawArraysType/enableEffect` 调用，不代表缓存命中或实际材质切换。用 `traces` 对照起止 scale、重建时间与突发 `latencyMs`；正式 FPS 仍用原验收脚本。
+
 ### 证据判读
 
 - 以终端打印的 `evidence` 目录为准。`report.json` 逐阶段写入，须退出码 0 且 `complete: true`；残缺报告只作排错。`created.png` 只证明运行态。每次状态检查另经本实例认证 IPC 只读 `worker.list`（不在 HTTP 白名单），要求非空且所有 processId 为空，同时 `activeProcesses=0`。无执行器、模型、密钥配置；不把运行态、成员或消息回执当成 Worker 执行。

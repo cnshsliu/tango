@@ -106,6 +106,7 @@ test('vendored Babylon geometry follows desk signals without rebuilding the scen
       assert.ok(floor.material.disableLighting && floor.material.isFrozen);
       const sky = next.getMeshByName('hq_sky');
       assert.ok(sky.material.uniqueId > floor.material.uniqueId, 'opaque room before full-screen sky');
+      assert.ok([sky,batch,...detailed].every(m=>m.material.isFrozen), 'immutable shaders, animated transforms');
       const baked = floor.getVerticesData('color');
       assert.ok(baked.length === floor.getTotalVertices()*4 && new Set(baked).size > 10);
       assert.ok(next.lights.length >= 4);
@@ -199,6 +200,7 @@ test('stationary opaque pass reuses color AND depth, leaves glass, screens and a
   }
   assert.equal(frame(),view.data);
   assert.deepEqual(draws,[]);
+  assert.equal(targets.length,0,'no allocation on a moving view');
   ready=true;
   frame();
   assert.deepEqual(frame(),[glass,screen,head]);
@@ -208,6 +210,11 @@ test('stationary opaque pass reuses color AND depth, leaves glass, screens and a
   assert.equal(frame(),view.data);
   width/=2;
   assert.equal(frame(),view.data);
+  width-=8;
+  assert.equal(frame(),view.data);
+  assert.equal(targets.length,1,'no intermediate render targets while resizing');
+  frame();
+  assert.equal(targets.length,2);
   assert.ok(targets[0].disposed);
   assert.equal(targets.at(-1).width,width);
   engine.onContextRestoredObservable.run();
