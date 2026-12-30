@@ -13144,6 +13144,28 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
+#[test]
+fn hq_audit_scopes_before_paging() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(r#"
+        CREATE TABLE events(seq INTEGER PRIMARY KEY,event_id TEXT,occurred_at_ms INTEGER,
+            kind TEXT,actor_json TEXT,payload_json TEXT,swarm_id TEXT,task_id TEXT);
+        INSERT INTO events VALUES
+        (1,'a',1,'agent.denied','{}','{"swarmId":"s","memberId":"m","taskId":"t"}','s','t'),
+        (2,'b',2,'approval.decided','{}','{"swarmId":"s","decidedBy":"m","taskId":"t","approved":false}','s','t'),
+        (3,'c',3,'approval.decided','{}','{"swarmId":"s","decidedBy":"m","taskId":"t","approved":true}','s','t'),
+        (4,'d',4,'agent.denied','{}','{"swarmId":"s2","memberId":"m","taskId":"t"}','s2','t'),
+        (5,'e',5,'agent.denied','{}','{"swarmId":"s","memberId":"m2","taskId":"t"}','s','t'),
+        (6,'f',6,'agent.denied','{}','{"swarmId":"s","memberId":"m","taskId":"t2"}','s','t2');
+    "#).unwrap();
+    let mut params = json!({"strictScope":true,"swarmId":"s","memberId":"m","taskId":"t",
+        "deniedOnly":true,"newestFirst":true,"limit":1});
+    assert_eq!(audit_query(&conn, &params).unwrap()["nextCursor"], 2);
+    params["beforeSeq"] = json!(2);
+    assert_eq!(audit_query(&conn, &params).unwrap()["nextCursor"], 1);
+    assert_eq!(audit_query(&conn, &json!({"limit":1})).unwrap()["nextCursor"], 1);
+}
+
 fn query_audit_events(
     conn: &Connection,
     params: &Value,
@@ -13169,19 +13191,40 @@ fn query_audit_events(
         clauses.push("seq < ?".into());
         binds.push(SqlValue::Integer(before));
     }
-    if let Some(swarm_id) = opt_str(object, "swarmId") {
-        clauses.push("(swarm_id = ? OR payload_json LIKE ?)".into());
-        binds.push(SqlValue::Text(swarm_id.to_string()));
-        binds.push(SqlValue::Text(format!("%{swarm_id}%")));
+    // NewEvent's optional index columns can be NULL. Match structured IDs
+    // before LIMIT, never a project ID mentioned in another project's text.
+    if params["strictScope"] == true {
+        clauses.push("json_extract(payload_json,'$.swarmId') = ?".into());
+        binds.push(SqlValue::Text(req_str(object, "swarmId")?.to_owned()));
+        if let Some(id) = opt_str(object, "taskId") {
+            clauses.push("(? IN (json_extract(payload_json,'$.taskId'), json_extract(payload_json,'$.parentTaskId'))
+                OR EXISTS (SELECT 1 FROM json_each(payload_json,'$.exhaustedTaskIds') WHERE value = ?))".into());
+            binds.extend([SqlValue::Text(id.into()), SqlValue::Text(id.into())]);
+        }
+        if let Some(id) = opt_str(object, "memberId") {
+            clauses.push("(? IN (json_extract(actor_json,'$.id'),json_extract(payload_json,'$.actor.id'),json_extract(payload_json,'$.actor'))
+                OR EXISTS (SELECT 1 FROM json_each(payload_json) WHERE (key LIKE '%memberId'
+                    OR key IN ('requestedBy','decidedBy','reviewedBy','updatedBy','evaluatedBy')) AND value = ?))".into());
+            binds.extend([SqlValue::Text(id.into()), SqlValue::Text(id.into())]);
+        }
+    } else {
+        if let Some(swarm_id) = opt_str(object, "swarmId") {
+            clauses.push("(swarm_id = ? OR payload_json LIKE ?)".into());
+            binds.push(SqlValue::Text(swarm_id.to_string()));
+            binds.push(SqlValue::Text(format!("%{swarm_id}%")));
+        }
+        if let Some(task_id) = opt_str(object, "taskId") {
+            clauses.push("(task_id = ? OR payload_json LIKE ?)".into());
+            binds.push(SqlValue::Text(task_id.to_string()));
+            binds.push(SqlValue::Text(format!("%{task_id}%")));
+        }
+        if let Some(member_id) = opt_str(object, "memberId") {
+            clauses.push("payload_json LIKE ?".into());
+            binds.push(SqlValue::Text(format!("%{member_id}%")));
+        }
     }
-    if let Some(task_id) = opt_str(object, "taskId") {
-        clauses.push("(task_id = ? OR payload_json LIKE ?)".into());
-        binds.push(SqlValue::Text(task_id.to_string()));
-        binds.push(SqlValue::Text(format!("%{task_id}%")));
-    }
-    if let Some(member_id) = opt_str(object, "memberId") {
-        clauses.push("payload_json LIKE ?".into());
-        binds.push(SqlValue::Text(format!("%{member_id}%")));
+    if params["deniedOnly"] == true {
+        clauses.push("(kind GLOB '*.denied' OR kind GLOB '*.rejected' OR (kind='approval.decided' AND json_type(payload_json,'$.approved')='false'))".into());
     }
     if let Some(actor) = opt_str(object, "actor") {
         clauses.push("actor_json LIKE ?".into());
@@ -13222,8 +13265,9 @@ fn query_audit_events(
     }
     let sql = format!(
         "SELECT seq,event_id,occurred_at_ms,kind,actor_json,payload_json FROM events \
-         WHERE {} ORDER BY seq ASC LIMIT ?",
-        clauses.join(" AND ")
+         WHERE {} ORDER BY seq {} LIMIT ?",
+        clauses.join(" AND "),
+        if params["newestFirst"] == true { "DESC" } else { "ASC" }
     );
     binds.push(SqlValue::Integer(limit));
     let mut stmt = conn.prepare(&sql).map_err(internal)?;

@@ -1,5 +1,5 @@
 // HQ panels share the existing authenticated transport, never a separate RPC bridge.
-import { cleanText, safeJson } from './hq-data.js';
+import { auditSummary, cleanText, safeJson } from './hq-data.js';
 const modes = { guarded: '防护', supervised: '监督', autonomous: '自主' };
 const states = { running: '运行中', paused: '已暂停', pause_requested: '暂停中', completed: '已完成', cancelled: '已取消' };
 const state = s => states[s.state] || s.state;
@@ -98,6 +98,98 @@ function field(label, type = 'text') {
   node.setAttribute('aria-label', label);
   return node;
 }
+const PAGE = 50;
+export async function auditPage(rpc, filter, previous, beforeSeq) {
+  const cursor = beforeSeq ? { beforeSeq } : { afterSeq: previous?.rows[0]?.seq || 0 };
+  const { events } = await rpc('audit.query', { ...filter, strictScope: true, newestFirst: true, limit: PAGE + 1, ...cursor });
+  const unique = new Map((previous?.rows || []).map(e => [e.seq, e]));
+  for (const e of events) {
+    if (e.payload?.swarmId === filter.swarmId && Number.isSafeInteger(e.seq) && (!beforeSeq || e.seq < beforeSeq))
+      unique.set(e.seq, e);
+  }
+  const rows = [...unique.values()].sort((a, b) => b.seq - a.seq);
+  return { rows: rows.slice(0, PAGE), more: rows.length > PAGE || !!previous?.more };
+}
+
+// Read-only: unlike write confirmations, this dialog can safely survive an outage.
+export function openActivity(rpc, id) {
+  const dialog = el('dialog'), close = el('button', '关闭'), status = el('p'), list = el('section');
+  dialog.className = 'owner-tools hq-activity';
+  dialog.setAttribute('aria-label', '项目活动大屏');
+  close.onclick = () => dialog.close();
+  status.setAttribute('role', 'status');
+  const member = el('select'), task = el('select'), denied = el('button'), raw = el('button');
+  const latest = el('button', '回到实时'), older = el('button', '更早记录');
+  const members = new Map(), tasks = new Map();
+  function options(select, label, values, key) {
+    select.setAttribute('aria-label', label);
+    select.append(new Option(label, ''));
+    for (const [id, row] of values) select.append(new Option(`${cleanText(row[key])} · ${id}`, id));
+  }
+  let page, before, timer, generation = 0, ready = false, deniedOnly = false, verbose = false;
+  function paint() {
+    raw.textContent = verbose ? '切换到摘要' : '查看原始事件';
+    denied.textContent = deniedOnly ? '仅拒绝：开' : '仅拒绝：关';
+    denied.setAttribute('aria-pressed', String(deniedOnly));
+    older.disabled = !page?.more;
+    list.replaceChildren();
+    if (!page) return;
+    if (!page.rows.length) list.append(el('p', '暂无匹配的活动'));
+    for (const e of page.rows) {
+      const p = e.payload, mid = p.memberId || p.actor?.id || e.actor?.id;
+      const meta = [`#${e.seq}`, new Date(e.occurredAtMs).toLocaleString('zh-CN'), e.kind,
+        members.get(mid)?.name, mid, tasks.get(p.taskId)?.title, p.taskId, e.eventId];
+      list.append(el('small', cleanText(meta.filter(Boolean).join(' · '), 600)),
+        verbose ? el('pre', safeJson(e)) : el('p', auditSummary(e, tasks)));
+    }
+  }
+  async function load() {
+    const token = ++generation;
+    const valid = () => dialog.open && generation === token;
+    clearTimeout(timer);
+    if (!page) status.textContent = '正在读取活动…';
+    try {
+      if (!ready) {
+        const bundle = await rpc('swarm.get', { swarmId: id });
+        if (!valid()) return;
+        if (bundle.swarm.swarmId !== id) throw Error('项目不匹配');
+        for (const m of bundle.members) members.set(m.memberId, m);
+        for (const t of bundle.tasks) tasks.set(t.taskId, t);
+        options(member, '全部成员', members, 'name');
+        options(task, '全部任务', tasks, 'title');
+        ready = true;
+      }
+      const next = await auditPage(rpc, { swarmId: id, deniedOnly,
+        memberId: member.value || undefined, taskId: task.value || undefined }, page, before);
+      if (!valid()) return;
+      const changed = !page || next.rows[0]?.seq !== page.rows[0]?.seq;
+      page = next;
+      status.textContent = `${before ? '历史 · 已停止跟随' : '实时 · 每 3 秒更新'} · ${page.rows.length} 条`;
+      if (changed) paint();
+      if (before) return;
+    } catch (e) {
+      if (!valid()) return;
+      status.textContent = `活动连接中断，自动重试中：${cleanText(e.message)}`;
+    }
+    timer = setTimeout(load, 3000);
+  }
+  function reset(cursor) {
+    before = cursor;
+    page = null;
+    paint();
+    load();
+  }
+  member.onchange = task.onchange = latest.onclick = () => reset();
+  denied.onclick = () => { deniedOnly = !deniedOnly; reset(); };
+  raw.onclick = () => { verbose = !verbose; paint(); };
+  older.onclick = () => reset(page.rows.at(-1).seq);
+  dialog.onclose = () => { clearTimeout(timer); dialog.remove(); };
+  dialog.append(close, el('h2', '项目活动大屏'), el('small', id), member, task, denied, raw, older, latest, status, list);
+  document.body.append(dialog);
+  dialog.showModal();
+  reset();
+}
+
 // One scene-local modal. Async transitions disable all actions until completion;
 // closing/navigating invalidates pending checks before they can dispatch a write.
 export function managementPanel(title, live) {
@@ -210,19 +302,9 @@ export function openConsole({ rpc, refresh, live, enter }, id, station) {
     const summary = `${s.goal}\n${swarmId} · ${state(s)} · ${s.autonomy} · 已用 ¥${b.spentCny} / ${money(b.budgetCny)}`;
     const note = field('暂停或调整预算原因'), amount = field('新硬预算（元）', 'number');
     const review = (action, title) => confirm(action, title, summary, render);
-    const activity = async () => {
-      const { lastEventSeq } = await rpc('runtime.status');
-      const { events } = await rpc('audit.query', { ...scope, afterSeq: Math.max(0, lastEventSeq - 500), limit: 500 });
-      show(button('返回项目', render), button('刷新', activity), el('h3', '近期审计 · ' + swarmId));
-      if (!events.length) body.append(p('最近 500 条全局事件中无此项目记录'));
-      for (const event of events.reverse()) {
-        const details = el('details');
-        details.append(el('summary', `#${event.seq} · ${event.kind}`), p(json(event.payload)));
-        body.append(details);
-      }
-    };
+    const activity = () => openActivity(rpc, swarmId);
     const render = () => {
-      show(home(), button('刷新', () => project(swarmId)), visit(swarmId), button('近期审计', activity), el('h3', '项目诊断'), p(summary),
+      show(home(), button('刷新', () => project(swarmId)), visit(swarmId), button('活动大屏 · 审计', activity), el('h3', '项目诊断'), p(summary),
         p(`预留 ¥${b.reservedBudgetCny} · 剩余 ${b.remainingCny < 0 ? '不限额' : `¥${b.remainingCny}`} · 租约 ${c.activeLeases}/${s.maxConcurrency}\n待调度 ${c.pendingTasks} · 活跃 ${c.activeTasks} · 完成 ${c.completedTasks} · 失败或暂停 ${c.failedTasks}`),
         p([s.pauseReason, s.blockedReason, ...(s.pauseDetail?.exhaustedTaskIds || []),
           ...tasks.filter(t => ['blocked', 'failed', 'paused'].includes(t.status)).map(t => `${t.status} · ${t.title} · ${t.taskId}`)].filter(Boolean).join('\n')));

@@ -1,8 +1,8 @@
 import * as B from '/hq-engine.js';
 import { buildRoom } from '/hq-scene.js';
-import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport } from '/hq-data.js';
+import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
 import { openOwner } from '/owner.js';
-import { openConsole, canRetry } from '/hq-console.js';
+import { openConsole, canRetry, openActivity } from '/hq-console.js';
 
 const $ = (id) => document.getElementById(id),
   canvas = $('world');
@@ -322,6 +322,12 @@ $('query').onkeydown = (e) => {
   }
 };
 const approvalDesk = () => manage({ approvals: true });
+function activityBoard() {
+  const id = route().id;
+  if (!id || id === DEMO || room.id !== id) return;
+  dismiss();
+  openActivity(rpc, id);
+}
 function manage(station) {
   const path = current(), id = route().id;
   const live = () => current() === path && id !== DEMO && !$('manage').disabled &&
@@ -515,6 +521,12 @@ function build(r, layout) {
     hit.visibility = 0;
     hit.metadata = { label, action };
   }
+  if (stations.length) {
+    display('活动大屏', { x: 4.45, y: board.y, z: board.z, w: 3.2, h: 2 }, () => {
+      const lines = events.slice(-4).reverse().map(e => `#${e.seq} ${auditSummary(e)}`);
+      return ['AUDIT', '活动大屏 · 点击查看历史', lines.length ? lines : ['暂无项目活动']];
+    }, activityBoard);
+  }
   floorPlan();
   const box = (x, y, z, w, h, d) => {
     const b = B.MeshBuilder.CreateBox('bezel', { width: w, height: h, depth: d }, scene);
@@ -601,7 +613,9 @@ function floorPlan() {
     const desk = button('审批桌', approvalDesk);
     desk.id = 'floor-approval';
     Object.assign(desk.style, { left: '14%', top: '10%', width: '27%' });
-    grid.append(desk);
+    const activity = button('活动大屏', activityBoard);
+    Object.assign(activity.style, { left: '85%', top: '10%', width: '29%' });
+    grid.append(desk, activity);
     for (const meeting of [false, true]) {
       const station = button(meeting ? '会议桌' : '人工工位', () => collaborate({ meeting }));
       station.style.left = meeting ? '83%' : '17%';
@@ -718,15 +732,17 @@ async function refresh() {
       throw Error('该项目不存在或已归档。');
     }
     if (r.id) {
-      const after = room?.id === r.id ? cursor : Math.max(0, rt.lastEventSeq - 500);
+      const same = room?.id === r.id && cursor <= rt.lastEventSeq;
+      const after = same ? cursor : 0;
       const [bundle, audit] = await Promise.all([
         rpc('swarm.get', { swarmId: r.id }),
-        rpc('audit.query', { swarmId: r.id, afterSeq: after, limit: 500 }),
+        rpc('audit.query', { swarmId: r.id, strictScope: true, newestFirst: true, afterSeq: after, limit: 500 }),
       ]);
       if (current() !== path) return;
       bundles.set(r.id, bundle);
-      events = (room?.id === r.id ? events : []).concat(audit.events).slice(-500);
-      cursor = audit.events.at(-1)?.seq || after;
+      const fresh = audit.events.filter(e => e.payload?.swarmId === r.id && e.seq > after).reverse();
+      events = (same ? events : []).concat(fresh).slice(-500);
+      cursor = Math.max(rt.lastEventSeq, fresh.at(-1)?.seq || after);
       roster = team(bundle, events);
     } else {
       roster = [];

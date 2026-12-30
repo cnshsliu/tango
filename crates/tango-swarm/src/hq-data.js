@@ -313,6 +313,28 @@ function pickMemberTask(memberId, tasks, assignmentTimes) {
   return best;
 }
 
+export function auditSummary(event, taskById = new Map()) {
+  const p = event.payload || {};
+  const labels = {
+    'agent.denied': '代理调用被拒绝', 'swarm.pause_requested': '已请求暂停',
+    'swarm.pause_timeout': '暂停超时', 'swarm.created': '已创建项目', 'swarm.started': '项目启动',
+    'task.created': '已创建任务', 'action.intended': '准备执行动作', 'lease.renewed': '租约续期',
+    'member.heartbeat': '成员心跳', 'lease.pause_acknowledged': '已确认暂停',
+  };
+  const title = labels[event.kind] || describeEvent(event, p.memberId, {
+    taskById, finishedActions: new Set(), modelCostKeys: new Set(),
+  }) || `项目事件 · ${event.kind}`;
+  const parts = [title, p.actionKind || p.action, p.rule, p.code];
+  if (event.kind === 'agent.denied') parts.push(p.message);
+  for (const [key, label] of Object.entries({ source: '来源', transport: '通道', requestedBy: '发起人',
+    reason: '原因', blockedReason: '阻塞', cascadedFrom: '级联自', pauseId: '暂停 ID',
+    actionId: '动作 ID', approvalId: '审批 ID', leaseId: '租约 ID', correlationId: '关联 ID' })) {
+    if (p[key]) parts.push(`${label}：${cleanText(p[key], 512)}`);
+  }
+  if (Array.isArray(p.exhaustedTaskIds)) parts.push(`耗尽任务：${p.exhaustedTaskIds.join('、')}`);
+  return cleanText(parts.filter(Boolean).join(' · '), 1600);
+}
+
 function describeEvent(event, memberId, ctx) {
   const payload = isObject(event.payload) ? event.payload : {};
   const kind = str(event.kind);
