@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveTo, Show};
@@ -15,7 +16,7 @@ use crossterm::{execute, queue};
 use unicode_width::UnicodeWidthChar;
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use serde_json::{json, Value};
-use tango_swarm::client::{Client, EventStream, StreamItem};
+use tango_swarm::client::{Client, StreamItem};
 
 pub struct TuiData {
     pub swarms: Vec<Value>,
@@ -94,8 +95,7 @@ impl TuiData {
         }
     }
 
-    fn load(&mut self, client: &Client) -> Result<bool, String> {
-        let previous_id = self.selected_swarm_id();
+    fn load(&mut self, client: &Client, selected: Option<&str>, initial: bool) -> Result<(), String> {
         let list = client
             .request("swarm.list", json!({}))
             .map_err(|e| e.to_string())?;
@@ -104,24 +104,16 @@ impl TuiData {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        clamp_index(&mut self.selected_swarm, self.swarms.len());
-        let current_id = self.selected_swarm_id();
-        let swarm_changed = previous_id != current_id;
-        if let Some(swarm_id) = current_id {
-            self.swarm_detail = client
-                .request("swarm.get", json!({ "swarmId": swarm_id }))
-                .ok();
-            self.tasks = client
-                .request("task.list", json!({ "swarmId": swarm_id }))
-                .ok()
-                .and_then(|v| v.get("tasks").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
-            self.approvals = client
-                .request("approval.list", json!({ "swarmId": swarm_id }))
-                .ok()
-                .and_then(|v| v.get("approvals").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
-            if self.events.is_empty() {
+        self.selected_swarm = selected.and_then(|id| self.swarms.iter()
+            .position(|s| s["swarmId"] == id)).unwrap_or_default();
+        if let Some(swarm_id) = self.selected_swarm_id() {
+            let detail = client.request("swarm.get", json!({"swarmId":swarm_id}))
+                .map_err(|e| e.to_string())?;
+            self.tasks = detail["tasks"].as_array().cloned().unwrap_or_default();
+            self.swarm_detail = Some(detail);
+            self.approvals = client.request("approval.list", json!({"swarmId":swarm_id}))
+                .map_err(|e| e.to_string())?["approvals"].as_array().cloned().unwrap_or_default();
+            if initial {
                 // Read the tail, not the oldest page of a long-running swarm.
                 let latest = client.request("runtime.status", json!({})).ok()
                     .and_then(|s| s["lastEventSeq"].as_u64()).unwrap_or_default();
@@ -144,7 +136,23 @@ impl TuiData {
         }
         clamp_index(&mut self.task_index, self.tasks.len());
         clamp_index(&mut self.approval_index, self.approvals.len());
-        Ok(swarm_changed)
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, snapshot: Self) {
+        if self.selected_swarm_id() != snapshot.selected_swarm_id() {
+            self.confirm = None;
+            self.task_index = 0;
+            self.approval_index = 0;
+        }
+        self.swarms = snapshot.swarms;
+        self.selected_swarm = snapshot.selected_swarm;
+        self.swarm_detail = snapshot.swarm_detail;
+        self.tasks = snapshot.tasks;
+        self.approvals = snapshot.approvals;
+        clamp_index(&mut self.task_index, self.tasks.len());
+        clamp_index(&mut self.approval_index, self.approvals.len());
+        if self.status.starts_with("runtime unavailable:") { self.status.clear(); }
     }
 
     fn selected_approval(&self) -> Option<&Value> {
@@ -312,7 +320,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             if data.swarms.is_empty() {
                 lines.push("  No Swarms yet — create one with `tango-swarm-runtime swarm create --goal ...`".into());
             }
-            for (i, swarm) in data.swarms.iter().enumerate() {
+            for (i, swarm) in data.swarms.iter().enumerate().skip(first).take(body_rows) {
                 let marker = if i == data.selected_swarm { "▶" } else { " " };
                 let used = swarm.get("spentCny").and_then(Value::as_f64).unwrap_or(0.0);
                 let limit = swarm.get("budgetCny").and_then(Value::as_f64).unwrap_or(0.0);
@@ -333,10 +341,11 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             if data.tasks.is_empty() {
                 lines.push("  No tasks in this Swarm.".into());
             }
-            for (i, task) in data.tasks.iter().enumerate() {
+            for (i, task) in data.tasks.iter().enumerate().skip(first).take(body_rows) {
                 let marker = if i == data.task_index { "▶" } else { " " };
                 let assignee = task
-                    .get("assignedMemberId")
+                    .get("assigneeMemberId")
+                    .or_else(|| task.get("assignedMemberId"))
                     .and_then(Value::as_str)
                     .or_else(|| {
                         task.get("attempts")
@@ -363,7 +372,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
             if data.approvals.is_empty() {
                 lines.push("  No approvals requested in this Swarm.".into());
             }
-            for (i, approval) in data.approvals.iter().enumerate() {
+            for (i, approval) in data.approvals.iter().enumerate().skip(first).take(body_rows) {
                 let marker = if i == data.approval_index { "▶" } else { " " };
                 let subject = approval
                     .get("subject")
@@ -391,8 +400,6 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
         }
         _ => {}
     }
-    let body_start = 3 + first.min(lines.len() - 3);
-    lines.drain(3..body_start);
     lines.resize(3 + body_rows, String::new());
     for row in &mut lines[3..] {
         *row = truncate(row, width);
@@ -499,23 +506,51 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn draw(data: &TuiData) -> Result<(), String> {
-    let (width, height) = terminal::size().unwrap_or((100, 30));
-    let lines = render_lines(data, width as usize, height as usize);
-    let mut out = std::io::stdout();
-    // Address rows explicitly: a newline on the bottom row scrolls the tabs away.
+fn changed_rows(lines: &[String], previous: &[String]) -> std::io::Result<Vec<u8>> {
     let mut frame = Vec::new();
     for (row, line) in lines.iter().enumerate() {
-        queue!(frame, MoveTo(0, row as u16), Clear(ClearType::CurrentLine))
-            .map_err(|e| e.to_string())?;
+        if previous.get(row) == Some(line) { continue; }
+        queue!(frame, MoveTo(0, row as u16), Clear(ClearType::CurrentLine))?;
         frame.extend_from_slice(line.as_bytes());
     }
-    out.write_all(&frame).map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())?;
+    Ok(frame)
+}
+
+fn draw(data: &TuiData, previous: &mut Vec<String>) -> std::io::Result<()> {
+    let (width, height) = terminal::size().unwrap_or((100, 30));
+    let lines = render_lines(data, width as usize, height as usize);
+    let frame = changed_rows(&lines, previous)?;
+    if !frame.is_empty() {
+        let mut out = std::io::stdout().lock();
+        out.write_all(&frame)?;
+        out.flush()?;
+    }
+    *previous = lines;
     Ok(())
 }
 
+// Same retention as Activity. Even if a state event falls out of the window,
+// its invalidation survives until the UI swaps out this batch.
+#[derive(Default)]
+struct Burst {
+    events: VecDeque<Value>,
+    dirty: bool,
+}
+
+impl Burst {
+    fn push(&mut self, event: Value) {
+        self.dirty |= event_changes_state(event["kind"].as_str().unwrap_or_default());
+        if self.events.len() == 500 { self.events.pop_front(); }
+        self.events.push_back(event);
+    }
+}
+
+fn refresh_due(dirty: bool, elapsed: Duration) -> bool {
+    elapsed >= Duration::from_millis(if dirty { 150 } else { 800 })
+}
+
 fn event_changes_state(kind: &str) -> bool {
+    if matches!(kind, "lease.renewed" | "member.heartbeat" | "action.intended") { return false; }
     [
         "swarm.",
         "task.",
@@ -532,57 +567,35 @@ fn event_changes_state(kind: &str) -> bool {
     .any(|prefix| kind.starts_with(prefix))
 }
 
-fn decide_approval(client: &Client, data: &mut TuiData, approved: bool, approval_id: &str) {
-    let reason = if approved {
-        "approved in swarm TUI"
-    } else {
-        "denied in swarm TUI"
-    };
-    match client.request(
-        "approval.decide",
-        json!({
-            "approvalId": approval_id,
-            "approved": approved,
-            "decidedBy": "tui-user",
-            "reason": reason,
-        }),
-    ) {
-        Ok(result) => {
-            data.status = format!(
-                "approval {} → {}",
-                short(approval_id),
-                text(&result, "status")
-            );
-        }
-        Err(error) => data.status = format!("decision failed: {error}"),
-    }
-    data.confirm = None;
-    let _ = data.load(client);
+#[derive(Debug)]
+enum Action {
+    Refresh,
+    Decide(bool, String),
+    Pause(bool, String),
 }
 
-fn toggle_swarm_pause(client: &Client, data: &mut TuiData) {
-    let Some(swarm) = data.swarms.get(data.selected_swarm) else {
-        return;
-    };
-    let swarm_id = text(swarm, "swarmId");
-    let state = text(swarm, "state");
-    let method = if state == "paused" {
-        "swarm.resume"
-    } else {
-        "swarm.pause"
-    };
-    match client.request(method, json!({ "swarmId": swarm_id })) {
-        Ok(result) => {
-            data.status = format!(
-                "{} {} → {}",
-                if method == "swarm.pause" { "paused" } else { "resumed" },
-                short(&swarm_id),
-                text(&result, "state")
-            );
+impl Action {
+    fn execute(self, client: &Client) -> String {
+        match self {
+            Self::Refresh => "refreshed".into(),
+            Self::Decide(approved, id) => {
+                let reason = if approved { "approved in swarm TUI" } else { "denied in swarm TUI" };
+                match client.request("approval.decide", json!({
+                    "approvalId": id, "approved": approved, "decidedBy": "tui-user", "reason": reason,
+                })) {
+                    Ok(result) => format!("approval {} → {}", short(&id), text(&result, "status")),
+                    Err(error) => format!("decision failed: {error}"),
+                }
+            }
+            Self::Pause(pause, id) => {
+                let method = if pause { "swarm.pause" } else { "swarm.resume" };
+                match client.request(method, json!({ "swarmId": id })) {
+                    Ok(result) => format!("{method} {} → {}", short(&id), text(&result, "state")),
+                    Err(error) => format!("swarm action failed: {error}"),
+                }
+            }
         }
-        Err(error) => data.status = format!("swarm action failed: {error}"),
     }
-    let _ = data.load(client);
 }
 
 fn move_selection(data: &mut TuiData, delta: isize) {
@@ -599,14 +612,15 @@ fn move_selection(data: &mut TuiData, delta: isize) {
     *index = next;
 }
 
-fn handle_key(client: &Client, data: &mut TuiData, code: KeyCode, modifiers: KeyModifiers) -> bool {
+fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, modifiers: KeyModifiers) -> bool {
     if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
         return true;
     }
     if let Some((approved, id)) = data.confirm.clone() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
-                decide_approval(client, data, approved, &id);
+                data.confirm = None;
+                *action = Some(Action::Decide(approved, id));
             }
             _ => {
                 data.confirm = None;
@@ -624,8 +638,6 @@ fn handle_key(client: &Client, data: &mut TuiData, code: KeyCode, modifiers: Key
                 return true;
             }
         }
-        KeyCode::Char('c') if event::poll(Duration::from_millis(0)).unwrap_or(false) => {}
-        KeyCode::Char('c') if event::poll(Duration::from_millis(0)).unwrap_or(false) => {}
         KeyCode::Tab | KeyCode::Right => data.view = (data.view + 1) % 4,
         KeyCode::BackTab | KeyCode::Left => data.view = (data.view + 3) % 4,
         KeyCode::Char('1') => data.view = 0,
@@ -635,13 +647,12 @@ fn handle_key(client: &Client, data: &mut TuiData, code: KeyCode, modifiers: Key
         KeyCode::Char('v') if data.view == 3 => data.verbose = !data.verbose,
         KeyCode::Down | KeyCode::Char('j') => move_selection(data, 1),
         KeyCode::Up | KeyCode::Char('k') => move_selection(data, -1),
-        KeyCode::Char('r') => {
-            data.status = match data.load(client) {
-                Ok(_) => "refreshed".into(),
-                Err(error) => format!("refresh failed: {error}"),
-            };
+        KeyCode::Char('r') => *action = Some(Action::Refresh),
+        KeyCode::Char('p') if data.view == 0 => {
+            if let Some(s) = data.swarms.get(data.selected_swarm) {
+                *action = Some(Action::Pause(s["state"] != "paused", text(s, "swarmId")));
+            }
         }
-        KeyCode::Char('p') if data.view == 0 => toggle_swarm_pause(client, data),
         KeyCode::Char('a') if data.view == 2 => {
             if let Some(approval) = data.selected_approval() {
                 if text(approval, "status") == "pending" {
@@ -674,11 +685,11 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
         }
     };
     let mut data = TuiData::default();
-    if let Err(error) = data.load(&client) {
-        eprintln!("tango-swarm-runtime: tui initial load failed: {error}");
-        return 1;
-    }
     if once || !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        if let Err(error) = data.load(&client, None, true) {
+            eprintln!("tango-swarm-runtime: tui initial load failed: {error}");
+            return 1;
+        }
         print!("{}", snapshot_text(&data));
         return 0;
     }
@@ -691,64 +702,121 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
         eprintln!("tango-swarm-runtime: cannot open alternate screen: {error}");
         return 1;
     }
-    let mut stream: Option<EventStream> = None;
+    let inbox = Arc::new(Mutex::new(Burst::default()));
+    let root = root.clone();
+    let feed = inbox.clone();
+    let feed_root = root.clone();
+    std::thread::spawn(move || {
+        let mut cursor = None;
+        while Arc::strong_count(&feed) > 1 {
+            if let Ok(reader) = Client::connect_local(&feed_root) {
+                if cursor.is_none() {
+                    cursor = reader.request("runtime.status", json!({})).ok()
+                        .and_then(|s| s["lastEventSeq"].as_u64()).map(|seq| seq.saturating_sub(500));
+                }
+                if let Ok(mut stream) = reader.subscribe(cursor, None) {
+                    drop(reader);
+                    while Arc::strong_count(&feed) > 1 {
+                        match stream.next(Duration::from_secs(1)) {
+                            Ok(StreamItem::Event(e)) => {
+                                if cursor.is_some_and(|seq| e.seq <= seq) { continue; }
+                                cursor = Some(e.seq);
+                                let value = json!({"seq":e.seq,"eventId":e.event_id,"occurredAtMs":e.occurred_at_ms,
+                                    "kind":e.kind,"payload":e.payload});
+                                feed.lock().unwrap().push(value);
+                            }
+                            Ok(StreamItem::Timeout) => continue,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    // Only one snapshot can be in flight. A slow Runtime cannot block input or
+    // build a backlog of redundant RPCs. Never replay a mutation on reconnect.
+    let (jobs, work) = mpsc::sync_channel::<(Option<String>, Option<Action>)>(1);
+    let (results, replies) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut client = Some(client);
+        while let Ok((id, action)) = work.recv() {
+            let mut note = None;
+            let result = (|| {
+                if client.is_none() {
+                    client = Some(Client::connect_local(&root).map_err(|e| e.to_string())?);
+                }
+                let c = client.as_ref().unwrap();
+                note = action.map(|a| a.execute(c));
+                let mut snapshot = TuiData::default();
+                snapshot.load(c, id.as_deref(), false)?;
+                Ok::<_, String>(snapshot)
+            })();
+            if result.is_err() { client = None; }
+            if results.send((id, result, note)).is_err() { break; }
+        }
+    });
     let mut last_refresh = Instant::now();
     let mut dirty = false;
+    let mut pending = Some(Action::Refresh);
+    let mut busy = false;
+    let mut repaint = true;
+    let mut previous = Vec::new();
     loop {
-        if let Some(stream_ref) = stream.as_mut() {
-            match stream_ref.next(Duration::from_millis(50)) {
-                Ok(StreamItem::Event(event)) => {
-                    let value = json!({
-                        "seq": event.seq,
-                        "eventId": event.event_id,
-                        "occurredAtMs": event.occurred_at_ms,
-                        "kind": event.kind,
-                        "payload": event.payload,
-                    });
-                    let kind = text(&value, "kind");
-                    data.push_event(value);
-                    if event_changes_state(&kind) {
-                        dirty = true;
-                    }
-                }
-                Ok(StreamItem::Closed(_)) | Ok(StreamItem::EndOfStream) => stream = None,
-                Ok(StreamItem::Timeout) => {}
-                Err(_) => stream = None,
+        if let Ok((id, result, note)) = replies.try_recv() {
+            busy = false;
+            if let Some(note) = note { data.status = note; }
+            match result {
+                Ok(snapshot) if id == data.selected_swarm_id() => data.apply_snapshot(snapshot),
+                Ok(_) => dirty = true,
+                Err(e) => data.status = format!("runtime unavailable: {e}"),
             }
-        } else if let Ok(new_stream) = client.subscribe(Some(data.last_event_seq), None) {
-            stream = Some(new_stream);
+            repaint = true;
         }
-        if dirty || last_refresh.elapsed() >= Duration::from_millis(800) {
-            if let Err(error) = data.load(&client) {
-                data.status = format!("runtime unavailable: {error}");
-            }
-            dirty = false;
+        let burst = std::mem::take(&mut *inbox.lock().unwrap());
+        dirty |= burst.dirty;
+        repaint |= data.view == 3 && !burst.events.is_empty();
+        for e in burst.events { data.push_event(e); }
+        if !busy && (pending.is_some() || refresh_due(dirty, last_refresh.elapsed())) {
+            if jobs.send((data.selected_swarm_id(), pending.take())).is_err() { return 1; }
             last_refresh = Instant::now();
+            busy = true;
+            dirty = false;
         }
-        if let Err(error) = draw(&data) {
-            eprintln!("tango-swarm-runtime: tui draw failed: {error}");
-            return 1;
+        if repaint {
+            if let Err(error) = draw(&data, &mut previous) {
+                eprintln!("tango-swarm-runtime: tui draw failed: {error}");
+                return 1;
+            }
+            repaint = false;
         }
-        let wait = if dirty {
-            Duration::from_millis(0)
-        } else {
-            Duration::from_millis(100)
-        };
-        match event::poll(wait) {
+        // Terminal readiness wakes poll immediately; no subscription read here.
+        match event::poll(Duration::from_millis(16)) {
             Ok(true) => match event::read() {
                 Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
-                    if handle_key(&client, &mut data, key.code, key.modifiers) {
-                        break;
+                    let before = data.selected_swarm;
+                    let mut action = None;
+                    if handle_key(&mut action, &mut data, key.code, key.modifiers) { break; }
+                    if before != data.selected_swarm {
+                        data.swarm_detail = None;
+                        data.tasks.clear();
+                        data.approvals.clear();
+                        data.task_index = 0;
+                        data.approval_index = 0;
+                        dirty = true;
                     }
+                    if let Some(a) = action {
+                        if pending.is_none() { pending = Some(a); }
+                        else { data.status = "request pending".into(); }
+                    }
+                    repaint = true;
                 }
-                Ok(Event::Resize(_, _)) => {}
-                _ => {}
+                Ok(Event::Resize(_, _)) => { previous.clear(); repaint = true; }
+                Ok(_) => {}
+                Err(_) => return 1,
             },
             Ok(false) => {}
-            Err(error) => {
-                data.status = format!("input error: {error}");
-                break;
-            }
+            Err(_) => return 1,
         }
     }
     0
@@ -757,6 +825,81 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_frequency_32_agents_keep_input_and_bounded_history() {
+        let mut data = TuiData { view: 3, ..Default::default() };
+        let inbox = Arc::new(Mutex::new(Burst::default()));
+        let feed = inbox.clone();
+        let started = Instant::now();
+        let producer = std::thread::spawn(move || {
+            for seq in 1..=32_000u64 {
+                let kind = if seq % 10 == 1 { "task.progress" } else { "lease.renewed" };
+                let event = json!({"seq":seq,"kind":kind,"payload":{"memberId":format!("m-{}",seq%32)}});
+                feed.lock().unwrap().push(event);
+            }
+        });
+        let mut keys = 0;
+        let mut previous = Vec::new();
+        loop {
+            let burst = std::mem::take(&mut *inbox.lock().unwrap());
+            assert!(burst.events.len() <= 500);
+            for event in burst.events { data.push_event(event); }
+            let before = data.verbose;
+            assert!(!handle_key(&mut None, &mut data, KeyCode::Char('v'), KeyModifiers::NONE));
+            assert_ne!(data.verbose, before);
+            keys += 1;
+            let lines = render_lines(&data, 96, 24);
+            assert!(!changed_rows(&lines, &previous).unwrap().is_empty());
+            assert!(changed_rows(&lines, &lines).unwrap().is_empty());
+            previous = lines;
+            if data.last_event_seq == 32_000 { break; }
+            assert!(started.elapsed() < Duration::from_secs(30), "event feed stalled");
+            std::thread::yield_now();
+        }
+        producer.join().unwrap();
+        assert_eq!(data.events.len(), 500);
+        for (i, event) in data.events.iter().enumerate() { assert_eq!(event["seq"], 31_501+i); }
+        eprintln!("32 agents, 32000 events, {keys} input/paint cycles: {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn burst_retains_invalidation_and_throttles_refreshes() {
+        let mut burst = Burst::default();
+        burst.push(json!({"kind":"task.completed"}));
+        for _ in 0..1000 { burst.push(json!({"kind":"lease.renewed"})); }
+        assert!(burst.dirty);
+        assert_eq!(burst.events.len(), 500);
+        assert!(!refresh_due(true, Duration::from_millis(149)));
+        assert!(refresh_due(true, Duration::from_millis(150)));
+        assert!(!refresh_due(false, Duration::from_millis(799)));
+        assert!(refresh_due(false, Duration::from_millis(800)));
+        let diff = changed_rows(&["tabs".into(),"new".into()], &["tabs".into(),"old".into()]).unwrap();
+        assert!(diff.ends_with(b"new"));
+        assert!(!diff.windows(4).any(|w| w == b"tabs"));
+    }
+
+    #[test]
+    fn renewals_do_not_trigger_state_rpc() {
+        assert!(!event_changes_state("lease.renewed"));
+        assert!(!event_changes_state("member.heartbeat"));
+        assert!(event_changes_state("lease.expired"));
+        assert!(event_changes_state("approval.requested"));
+    }
+
+    #[test]
+    fn approval_confirmation_keeps_original_id_across_async_refresh() {
+        let mut data = TuiData { view: 2, ..Default::default() };
+        data.approvals.push(json!({"approvalId":"first","status":"pending"}));
+        let mut action = None;
+        handle_key(&mut action, &mut data, KeyCode::Char('d'), KeyModifiers::NONE);
+        assert!(action.is_none());
+        let mut next = TuiData::default();
+        next.approvals.push(json!({"approvalId":"second","status":"pending"}));
+        data.apply_snapshot(next);
+        handle_key(&mut action, &mut data, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(matches!(action, Some(Action::Decide(false, id)) if id == "first"));
+    }
 
     #[test]
     fn activity_summarizes_selected_swarm_and_retains_raw_events() {

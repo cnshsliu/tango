@@ -2176,6 +2176,10 @@ deny), refresh (`r`) and quit (`q`). In Activity only, `v` switches between the 
 progress summary (UTC, member roles, task milestones, latest successful model call per task,
 failures and costs) and the raw Runtime event stream across Swarms. The summary hides routine
 renewals, not lease expirations. Both views share the latest 500 events; `--once` stays raw.
+Interactive input runs separately from the subscription reader and RPC worker. Event bursts
+share redraws; only changed terminal rows are written. State changes coalesce over 150 ms
+with an 800 ms fallback refresh. Lease renewals and member heartbeats do not force reloads.
+The Tasks view shows the current assignee from the Swarm snapshot.
 Connected clients replay events from their cursor through
 `events.subscribe` so disconnects do not lose Activity. On a non-TTY or with `--once` it prints a
 stable text snapshot for scripting/tests. `swarm approvals|approve|deny|events` provide the same
