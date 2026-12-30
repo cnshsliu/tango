@@ -46,6 +46,11 @@ pub(super) fn queue(tx: &Transaction<'_>, params: &Value, now: i64) -> Result<(V
         let assigned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE swarm_id=?1 AND id=?2 AND assignee_member_id=?3 AND (status IN ('assigned','in_progress') OR (status='paused' AND ?4!='steer')))", params![swarm,task,member,kind], |r| r.get(0)).map_err(internal)?;
         if !assigned { return Err(conflict("task is not assigned to this recipient")); }
     }
+    enqueue(tx, swarm, member, task, kind, intent, priority, key, &payload, now)
+}
+
+pub(super) fn enqueue(tx: &Transaction<'_>, swarm: &str, member: &str, task: Option<&str>, kind: &str, intent: &str, priority: i64, key: &str, payload: &str, now: i64) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let sender = owner(swarm);
     let id = format!("msg-{}", uuid_v4());
     tx.execute("INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,intent,payload_json,priority,idempotency_key,created_at_ms)
         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,swarm,task,sender,member,intent,payload,priority,key,now]).map_err(tx_err)?;

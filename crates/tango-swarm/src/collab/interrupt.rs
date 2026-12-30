@@ -12,6 +12,7 @@ pub(super) fn control(tx: &Transaction<'_>, params: &Value, now: i64, resume: bo
     let mut events = vec![];
     if resume {
         let changed = tx.execute("UPDATE task_interrupts SET resume=1 WHERE task_id=?1 AND resume=0
+            AND NOT EXISTS (SELECT 1 FROM human_handoffs WHERE task_id=?1 AND ended_at_ms IS NULL)
             AND EXISTS (SELECT 1 FROM tasks WHERE id=?1 AND swarm_id=?2 AND status='paused')", params![task,swarm]).map_err(tx_err)?;
         if changed != 1 { return Err(conflict("task is not on owner hold")); }
         events.push(NewEvent::new("task.resume_requested", params.clone()));
