@@ -25,11 +25,14 @@ async function profile({name,host,root,swarmId,ids,phase,targetId},checkTab,prob
   const task=blank?await createTaskSpace(name):await useTaskSpace(name);
   d.step='页面归属';
   const id=checkTab(await task.tabs(),targetId), page=task.page('p1');
-  async function guard(path) {
+  async function ownedUrl() {
     d.step='页面归属';checkTab(await task.tabs(),id);
     d.step='页面地址';const url=await page.url();
     d.step='页面归属';checkTab(await task.tabs(),id);
-    d.step='页面地址';
+    d.step='页面地址';return url;
+  }
+  async function guard(path) {
+    const url=await ownedUrl();
     if(url!==(path==='about:blank'?path:host+path)) throw Error();
   }
   async function evaluate(expression) {
@@ -45,7 +48,13 @@ async function profile({name,host,root,swarmId,ids,phase,targetId},checkTab,prob
     await page.cdp('Emulation.setTouchEmulationEnabled',{enabled:mobile,maxTouchPoints:5});
   }
   const demo='/hq/demo', desk=demo+'/agent/2';
-  if(!blank) await guard(phase==='desktop'?'about:blank':burst?desk:demo);
+  if(blank) {
+    const initial=await ownedUrl();
+    if(initial==='chrome://new-tab-page/') {
+      d.step='页面导航';await page.goto('about:blank');
+      await guard('about:blank');
+    } else if(initial!=='about:blank') throw Error();
+  } else await guard(phase==='desktop'?'about:blank':burst?desk:demo);
   if(phase==='finish') {
     d.step='结束空间';await task.finish({keep:[]});return {finished:true};
   }

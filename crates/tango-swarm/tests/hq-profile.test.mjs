@@ -6,14 +6,16 @@ import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 
 const args={name:'hq-profile-random',host:'http://127.0.0.1:23456'};
 const own={label:'p1',openedBy:'agent',targetId:'owned'};
-async function simulate(log,{fail,rows=[own],late=rows,url,at=5}={}) {
+async function simulate(log,{fail,rows=[own],late=rows,url,at=5,initial='about:blank',redirect,afterGoto,events=[]}={}) {
   const root=mkdtempSync('/tmp/profile-test-'), ids=Array.from({length:32},(_,i)=>'id'+i);
   writeFileSync(root+'/auth.token','fixture');
-  let round=0,location='about:blank',read=false;
+  let round=0,location=initial,read=false,navigated=false;
   const step=k=>{log.push(k);if(k===fail)throw Error('private details');};
-  const page={url(){read=true;return round===at&&url||location;},goto(u){location=u;},
+  const page={url(){read=true;if(round===1)events.push(location);return round===at&&url||location;},
+    goto(u){if(round===1){events.push('goto '+u);navigated=true;}location=redirect??u;},
     waitForFunction(){},selectOption(){},evaluate(fn){if(String(fn).includes('data-seat'))location+='/agent/2';},
     async cdp(method,{expression}){
+      if(round===1)events.push(method);
       if(method!=='Runtime.evaluate')return;
       step('probe'+round);
       let tick;
@@ -28,7 +30,7 @@ async function simulate(log,{fail,rows=[own],late=rows,url,at=5}={}) {
       const value=await run(window,document,performance,{getItem:()=> 'fixture'},fetch,timer,{Engine:{LastCreatedScene:scene}});
       return {result:{value}};
     }};
-  const task={tabs:()=>round===at?(read?late:rows):[own],page:()=>page,
+  const task={tabs:()=>navigated&&afterGoto?afterGoto:round===at?(read?late:rows):[own],page:()=>page,
     finish(options){assert.deepEqual(options,{keep:[]});step('finish');}};
   async function invoke(source){
     round++;read=false;const lines=[];
@@ -56,6 +58,22 @@ test('serialized rounds execute page probes without sending raw samples over ego
     const events=[];await assert.rejects(simulate(events,{fail}),{message:expected});
     assert.deepEqual(events,log.slice(0,log.indexOf(fail)+1));
   }
+});
+
+test('serialized blank control normalizes only the fresh owned Chrome new tab before CDP',async()=>{
+  const initial='chrome://new-tab-page/',events=[];
+  await simulate([],{initial,events});
+  assert.deepEqual(events.slice(0,4),[initial,'goto about:blank','about:blank','Emulation.setDeviceMetricsOverride']);
+  for(const opts of [{initial:initial+'?x'},{initial:'chrome://newtab/'},{redirect:'about:blank#x'},{redirect:initial},
+    {rows:[{...own,openedBy:'user'}]},{late:[own,own]},{afterGoto:[{...own,targetId:'other'}]}]){
+    const calls=[],log=[];
+    await assert.rejects(simulate(log,{initial,at:1,events:calls,...opts}),
+      {message:opts.rows||opts.late||opts.afterGoto?'页面归属':'页面地址'});
+    assert.deepEqual(log,['create']);
+    assert.deepEqual(calls.filter(x=>x.startsWith('goto ')),opts.redirect||opts.afterGoto?['goto about:blank']:[]);
+    assert.ok(!calls.some(x=>/^(Emulation|Runtime)\./.test(x)));
+  }
+  await assert.rejects(simulate([],{at:2,url:initial}),{message:'页面地址'});
 });
 
 test('profile never closes an ambiguous, changed or off-route page',async()=>{
