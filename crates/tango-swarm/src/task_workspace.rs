@@ -20,8 +20,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
-use tango_swarm::objects::{is_valid_digest, sha256_hex, ObjectStore};
-use tango_swarm::paths::SwarmRoot;
+use crate::objects::{is_valid_digest, sha256_hex, ObjectStore};
+use crate::paths::SwarmRoot;
 
 /// Maximum size of a report artifact accepted by `deliverable.add` as
 /// `reportText`. Mirrors the protocol bound enforced by the Runtime.
@@ -173,7 +173,7 @@ fn workspace_chain(
 fn verify_workspace_containment(
     root_path: &Path,
     workspace: &Path,
-    components: &[String; 4],
+    components: &[String],
 ) -> Result<(), String> {
     let canonical_root = std::fs::canonicalize(root_path).map_err(|error| {
         format!(
@@ -237,6 +237,21 @@ pub fn resolve_general_workspace(
     }
     verify_workspace_containment(&root_path, &workspace, &components)?;
     Ok(workspace)
+}
+
+pub(crate) fn resolve_git_workspace(root: &SwarmRoot, swarm: &str, task: &str) -> Result<PathBuf, String> {
+    safe_component("swarmId", swarm)?;
+    safe_component("taskId", task)?;
+    let base = absolute_root(root)?;
+    require_safe_dir(&base, "runtime root")?;
+    let components = ["worktrees".to_owned(), swarm.to_owned(), task.to_owned()];
+    let mut path = base.clone();
+    for component in &components {
+        path.push(component);
+        require_safe_dir(&path, "task worktree")?;
+    }
+    verify_workspace_containment(&base, &path, &components)?;
+    Ok(path)
 }
 
 fn index_label(index: usize) -> &'static str {
@@ -791,7 +806,7 @@ mod tests {
     fn temp_root(label: &str) -> (PathBuf, SwarmRoot) {
         let dir = std::env::temp_dir().join(format!(
             "tango-swarm-workspace-{label}-{}",
-            tango_swarm::util::uuid_v4()
+            crate::util::uuid_v4()
         ));
         std::fs::create_dir_all(dir.join("objects")).unwrap();
         std::fs::create_dir_all(dir.join("db")).unwrap();

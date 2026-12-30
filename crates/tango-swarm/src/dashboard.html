@@ -513,6 +513,7 @@ async function openRecord(kind, id) {
           <button id="task-attempts-btn" data-task="${esc(id)}">Set max attempts</button>
         </div>`;
       bindTaskDetailActions();
+      bindHumanHandoff(body, task, detail.humanHandoff);
     } else if (kind === 'member') {
       const grants = await rpc('member.grants', { memberId: id }).catch(() => ({}));
       const member = ((state.swarm && state.swarm.members) || []).find(m => m.memberId === id) || { memberId: id };
@@ -531,6 +532,43 @@ async function openRecord(kind, id) {
     }
     if (!dialog.open) dialog.showModal();
   } catch (err) { title.textContent = 'Error'; body.textContent = err.message; if (!dialog.open) dialog.showModal(); }
+}
+
+function bindHumanHandoff(body, task, pack) {
+  const active = pack && pack.endedAtMs === null;
+  const panel = document.createElement('section');
+  if (active) {
+    body.querySelector('#task-takeover-btn').disabled = true;
+    panel.innerHTML = `<h3>Human workspace · v${Number(pack.version)}</h3>
+      <p>Open this folder in your editor. Stay in the assigned workspace.</p>
+      <pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(pack.workspace)}</pre>
+      <details><summary>Handoff package & editor arguments</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(pack, null, 2))}</pre></details>
+      <p>${pack.workspaceKind === 'git' ? 'Commit on the assigned branch' : 'Save report.md'} before requesting independent review.</p>
+      <textarea placeholder="Results, remaining work or proposed plan" maxlength="4000"></textarea>
+      <label><input type="checkbox"> I closed the editor and stopped all writers.</label>
+      <div class="row"><button data-outcome="review">Submit for review</button>
+      <button data-outcome="partial">Return partial work</button><button data-outcome="plan">Return with plan</button>
+      <button data-outcome="abandon">Abandon and stay paused</button></div>`;
+  } else if (task.status === 'paused') {
+    panel.innerHTML = '<p>Wait for the previous writer to exit before takeover.</p><button data-method="task.humanTakeover">Take over as human</button> <button data-method="task.resume">Resume owner hold</button>';
+  } else if (['assigned', 'in_progress'].includes(task.status)) {
+    panel.innerHTML = '<button data-method="task.pause">Pause for human takeover</button>';
+  } else return;
+  body.append(panel);
+  for (const btn of panel.querySelectorAll('button')) btn.onclick = async () => {
+    const args = { swarmId: task.swarmId, taskId: task.taskId };
+    if (active) {
+      const editorClosed = panel.querySelector('input').checked;
+      if (!editorClosed) return window.alert('Confirm all writers have stopped first.');
+      Object.assign(args, { editorClosed, version: pack.version, outcome: btn.dataset.outcome, note: panel.querySelector('textarea').value });
+    }
+    btn.disabled = true;
+    try {
+      await rpc(active ? 'task.handback' : btn.dataset.method, args);
+      await openRecord('task', task.taskId);
+      refresh();
+    } catch (error) { window.alert(error.message); btn.disabled = false; }
+  };
 }
 
 function bindTaskDetailActions() {

@@ -20,7 +20,7 @@ mod agent_relay;
 mod remote_transport;
 mod remote_worker;
 mod swarm_tui;
-mod task_workspace;
+use tango_swarm::task_workspace;
 mod worker_guard;
 
 const EXIT_OK: i32 = 0;

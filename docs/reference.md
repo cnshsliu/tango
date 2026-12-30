@@ -1684,7 +1684,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
-`task.create|dispatch|progress|complete|fail|review|release|takeover|pause|resume|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`,
 `deliverable.add`, `acceptance.evaluate`, `message.direct|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,

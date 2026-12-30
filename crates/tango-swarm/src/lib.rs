@@ -33,6 +33,7 @@ pub mod secrets;
 pub mod server;
 pub mod store;
 pub mod supervisor;
+pub mod task_workspace;
 pub mod templates;
 pub mod upgrade;
 pub mod util;

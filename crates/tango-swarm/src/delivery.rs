@@ -73,7 +73,7 @@ fn abs_root(root: &SwarmRoot) -> Result<PathBuf, RpcError> {
     }
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)

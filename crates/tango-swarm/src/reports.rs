@@ -92,8 +92,21 @@ pub(crate) fn write(
         p["kind"] = json!("report");
         p["digest"] = json!(digest);
         p["refUri"] = json!(format!("cas:sha256:{digest}"));
-        let (mut value, mut events) =
+        let (value, events) =
             crate::collab::handle(tx, root, method, &normalized, now, policy)?;
+        return publish(tx, root, &request["taskId"], text, now, value, events);
+    }
+    let (value, events) = crate::collab::handle(tx, root, method, args, now, policy)?;
+    verify_events(tx, &store, value, events)
+}
+
+// Only after domain validation (worker fence or exclusive owner handback).
+pub(crate) fn publish(
+    tx: &Transaction<'_>, root: &SwarmRoot, task: &Value, text: &str, now: i64,
+    mut value: Value, mut events: Vec<NewEvent>,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+        let store = ObjectStore::new(root);
+        let digest = sha256_hex(text.as_bytes());
         let id = events
             .iter()
             .find(|e| e.kind == "deliverable.added")
@@ -114,11 +127,12 @@ pub(crate) fn write(
             params![id, digest, now],
         )
         .map_err(internal)?;
-        events.push(NewEvent::new("object.put",json!({"digest":digest,"size":size,"ownerKind":"deliverable","ownerId":id,"role":"content","taskId":request["taskId"]})));
+        events.push(NewEvent::new("object.put",json!({"digest":digest,"size":size,"ownerKind":"deliverable","ownerId":id,"role":"content","taskId":task})));
         value["digest"] = json!(digest);
-        return Ok((value, events));
-    }
-    let (value, events) = crate::collab::handle(tx, root, method, args, now, policy)?;
+        Ok((value, events))
+}
+
+fn verify_events(tx: &Transaction<'_>, store: &ObjectStore, value: Value, events: Vec<NewEvent>) -> Result<(Value, Vec<NewEvent>), RpcError> {
     for event in &events {
         let tasks = match event.kind.as_str() {
             "task.quality_gates" | "task.reviewed" => vec![event.payload["taskId"]
