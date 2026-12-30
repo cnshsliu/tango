@@ -102,15 +102,17 @@ try {
     await size.selectOption(value);
     const n = Number(value);
     assert.equal(await page.locator('#floor [data-seat]').count(), n);
-    assert.deepEqual(await page.evaluate(async () => {
+    const counts = await page.evaluate(async () => {
       const { Engine } = await import('/hq-engine.js');
       const scene = Engine.LastCreatedScene;
+      const tally = (nodes) => [nodes.length, new Set(nodes.map(({ position: p }) => `${p.x},${p.z}`)).size];
       return [
-        scene.transformNodes.filter((node) => node.name.startsWith('hq_person_')).length,
-        scene.meshes.filter((mesh) => mesh.name === 'seat').length,
-        scene.meshes.filter((mesh) => mesh.name.startsWith('电脑 · ')).length,
+        tally(scene.transformNodes.filter((node) => node.name.startsWith('hq_person_'))),
+        tally(scene.meshes.filter((mesh) => mesh.name === 'seat')),
+        tally(scene.meshes.filter((mesh) => mesh.name.startsWith('电脑 · '))),
       ];
-    }), [n, n, n]);
+    });
+    assert.deepEqual(counts, [[n, n], [n, n], [n, n]], 'distinct people, seats and monitors');
     await page.keyboard.press('Tab');
     assert.equal(await page.locator('#results [data-dest]').count(), n);
     await page.keyboard.press('Escape');
@@ -127,7 +129,13 @@ try {
     });
     assert.ok(clear, 'floor destinations must not overlap');
   };
-  for (const value of sizes) await checkSize(value);
+  const cameraPosition = () => page.evaluate(async () => {
+    const { Engine } = await import('/hq-engine.js');
+    return Engine.LastCreatedScene.activeCamera.position.asArray();
+  });
+  await checkSize('1');
+  const entrance = await cameraPosition();
+  for (const value of sizes.slice(1)) await checkSize(value);
   await checkMap();
   await shot('office-32');
   await page.click('[data-seat="32"]');
@@ -137,8 +145,18 @@ try {
   await page.waitForSelector('#record[open]');
   assert.match(await page.innerText('#title'), /32/);
   await page.keyboard.press('Escape');
+  await page.keyboard.press('m');
+  await page.click('[data-dest="/hq/demo/screen/32"]');
+  await page.waitForSelector('#record[open]');
+  assert.match(await page.innerText('#title'), /32/);
+  await page.keyboard.press('Escape');
   await checkSize('1');
   assert.equal(new URL(page.url()).pathname, '/hq/demo');
+  assert.deepEqual(await cameraPosition(), entrance, 'removed monitor returns to entrance');
+  // Back now targets the removed desk, including its saved 32-person camera pose.
+  await page.goBack();
+  assert.equal(new URL(page.url()).pathname, '/hq/demo');
+  assert.deepEqual(await cameraPosition(), entrance, 'stale history cannot restore a removed desk');
   assert.equal(await page.locator('dialog[open]').count(), 0);
   assert.equal(calls, 0, 'demo must not contact Runtime');
   await page.goto(host + '/hq/swarm/sw-test/screen/m-test');
@@ -167,6 +185,7 @@ try {
   await page.click('#floor-toggle');
   await page.waitForSelector('#floor [data-seat="2"]');
   await shot('mobile');
+  await size.click({ trial: true });
   await size.selectOption('32');
   await checkMap();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
