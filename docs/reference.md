@@ -2339,7 +2339,11 @@ IDs are URL-encoded; `?map` opens the directory. Authenticate through the Dashbo
 share its token in a deep link. HQ polls every three seconds while visible and keeps up to 500
 recent scoped events. Computers show up to eight attributed summaries, not raw terminal output.
 Heartbeats expire after 30 seconds; recent task execution evidence can indicate activity for up
-to 120 seconds. Offline workers are not animated. Only the current room is rendered. Favorites,
+to 120 seconds in reports. The office uses a stricter signal: a fresh heartbeat, running project,
+`busy` member, `in_progress` task and attributed execution event for that task within eight seconds.
+Idle and demo seats never type. Offline workers are not animated. The scene batches rigid geometry
+by material and joint, and adjusts render resolution every three seconds (hardware scale 1–1.75,
+reduce resolution below 28 fps, recover above 52 fps). Only the current room is rendered. Favorites,
 recent destinations and transition preferences are local to the browser. See the handbook for controls.
 ### HQ 功能矩阵（`swarm_tui.rs` / `swarm_tui/owner.rs` 与 Runtime RPC）
 
@@ -2362,6 +2366,12 @@ The clickable floor plan tracks the camera and uses the same safe landing points
 For the optional browser smoke test, run `node /path/to/crates/tango-swarm/tests/hq-browser.mjs <port> [screenshot-directory]`
 from a directory with Playwright installed (`CHROME_CHANNEL=chrome` for installed Chrome). It uses
 an isolated browser context and mock RPCs, including a simulated disconnect and recovery.
+
+For fixed-camera visual comparisons run `node crates/tango-swarm/tests/hq-art-shots.mjs 6f8e58e3`
+(Node 22, local Chrome; set `CHROME` to the executable outside macOS). The revision must be present
+locally. A disposable Chrome profile loads only Git/worktree assets via a DevTools pipe, without
+starting a Runtime. Compare `before` and `after` aisle and desk PNGs in `crates/tango-swarm/hq-shots/`
+(1440×900, default three-person demo).
 
 ### Secret broker references and HTTP proxy
 

@@ -1,5 +1,5 @@
 import * as B from '/hq-engine.js';
-import { buildRoom } from '/hq-scene.js';
+import { buildRoom, deskSignal, renderScale } from '/hq-scene.js';
 import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
 import { openOwner } from '/owner.js';
 import { openConsole, canRetry, openActivity } from '/hq-console.js';
@@ -184,8 +184,9 @@ function preview(r) {
     name,
     role,
     memberId: String(i + 1),
-    active: i !== 2,
+    active: false,
     online: true,
+    signal: 'idle',
     task: { taskId: `demo-${i}`, title, status: i === 2 ? 'review' : 'in_progress', attempt: 1 },
     lines: lines.map((s) => 'DEMO  /  ' + s),
   }));
@@ -452,8 +453,9 @@ function display(name, anchor, draw, action, flip = false) {
     previous = signature;
     const accent = tag.startsWith('离线') ? '#a4b7ce' : tag.startsWith('在线') ? '#ffcb86' : '#89ffcd';
     const bg = ctx.createLinearGradient(0, 0, 1024, height);
-    bg.addColorStop(0, '#0b222e');
-    bg.addColorStop(1, '#193e40');
+    const offline = tag.startsWith('离线');
+    bg.addColorStop(0, offline ? '#101317' : '#0b222e');
+    bg.addColorStop(1, offline ? '#1b2029' : tag.startsWith('在线') ? '#353234' : '#16504c');
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, 1024, height);
     ctx.fillStyle = accent;
@@ -475,6 +477,10 @@ function display(name, anchor, draw, action, flip = false) {
     lines.forEach((s, i) =>
       line(s, 165 + i * step, Math.min(32, step * 0.73), i === 0 ? '#fff1bf' : '#cef0f4'),
     );
+    if (offline) {
+      ctx.fillStyle = '#09111d99';
+      ctx.fillRect(0, 133, 1024, height - 133);
+    }
     tex.update();
   });
 }
@@ -490,17 +496,19 @@ function build(r, layout) {
   camera.fov = 1.04;
   camera.inputs.clear();
   const count = roster.length,
-    columns = count <= 3 ? Math.max(count, 1) : 4,
+    columns = count <= 2 ? 2 : 4,
     rows = Math.ceil(count / columns);
-  const width = Math.max(13, columns * 3.6 + 3),
-    depth = Math.max(11, rows * 3.6 + 6);
+  // Two banks around a clear 1.8 m sightline. Leave a full cross-aisle at
+  // both ends, including behind the last row of chairs at the Owner tables.
+  const width = columns === 4 ? 18 : 13,
+    depth = Math.max(11, rows * 3.6 + 7.4);
   room = { id: r.id, kind: r.kind, width, depth, layout, update: [], obstacles: [] };
   const desks = roster.map((m, i) => ({
     index: i,
-    x: ((i % columns) - (columns - 1) / 2) * 3.5,
+    identity: m.memberId,
+    x: ((i % columns) - (columns - 1) / 2) * 3.5 + (i % columns < columns / 2 ? -0.65 : 0.65),
     z: (rows - 1) * 1.8 - Math.floor(i / columns) * 3.6,
-    active: () => roster[i]?.active,
-    online: () => roster[i]?.online || roster[i]?.active,
+    signal: () => roster[i]?.signal || 'away',
   }));
   const board = { x: 0, y: 1.94, z: depth / 2 - 0.24, w: 5.2, h: 2.5 };
   room.desks = desks;
@@ -511,7 +519,9 @@ function build(r, layout) {
     { x: 2.65, z: -depth / 2 + 2.25, label: '会议桌', meeting: true },
     { x: -3.8, z: depth / 2 - 2, label: '审批桌', approval: true },
   ] : [];
-  room.tick = buildRoom(B, scene, { ...room, desks, stations, boards: [board], doors: [{ x: 0, z: -depth / 2 }] });
+  const auditBoard = { x: 4.45, y: board.y, z: board.z, w: 3.2, h: 2 };
+  room.tick = buildRoom(B, scene, { ...room, desks, stations,
+    boards: stations.length ? [board, auditBoard] : [board], doors: [{ x: 0, z: -depth / 2 }] });
   for (const { x, z, label, meeting, approval } of stations) {
     const action = approval ? approvalDesk : () => collaborate({ meeting });
     display(label, { x, z, y: 1.28, w: 1.55, h: 0.88 },
@@ -522,25 +532,14 @@ function build(r, layout) {
     hit.metadata = { label, action };
   }
   if (stations.length) {
-    display('活动大屏', { x: 4.45, y: board.y, z: board.z, w: 3.2, h: 2 }, () => {
+    display('活动大屏', auditBoard, () => {
       const lines = events.slice(-4).reverse().map(e => `#${e.seq} ${auditSummary(e)}`);
       return ['AUDIT', '活动大屏 · 点击查看历史', lines.length ? lines : ['暂无项目活动']];
     }, activityBoard);
   }
   floorPlan();
-  const box = (x, y, z, w, h, d) => {
-    const b = B.MeshBuilder.CreateBox('bezel', { width: w, height: h, depth: d }, scene);
-    b.position.set(x, y, z);
-    b.isPickable = false;
-    b.material = black;
-  };
-  const black = new B.StandardMaterial('graphite', scene);
-  black.diffuseColor = B.Color3.FromHexString('#17232c');
   desks.forEach(({ x, z }, i) => {
     const mid = roster[i].memberId;
-    box(x, 1.34, z + 0.05, 1.61, 0.97, 0.085);
-    box(x, 0.88, z + 0.09, 0.17, 0.35, 0.1);
-    box(x, 0.78, z, 0.55, 0.04, 0.29);
     display(
       '电脑 · ' + roster[i].name,
       { x, y: 1.34, z, w: 1.55, h: 0.91 },
@@ -549,7 +548,8 @@ function build(r, layout) {
         return [
           `${presence(m)}    /    ${money(m.spentCny)}     •     STATION ${String(i + 1).padStart(2, '0')}`,
           m.name || m.role,
-          [m.task?.title || m.model || '没有执行中的任务', ...(m.lines.length ? m.lines : ['暂无活动'])],
+          [m.task?.title || m.model || '没有执行中的任务',
+            ...(m.active ? m.lines : ['最近记录 · 非实时执行', ...m.lines])],
         ];
       },
       () => go(base(room.id) + '/screen/' + encodeURIComponent(mid)),
@@ -706,6 +706,22 @@ function arrive(r, positionOnly = false) {
     showDirectory();
   }
 }
+// Re-evaluate deadlines even when an RPC stalls. Only redraw when a signal changes.
+function syncSignals(connected, now = Date.now()) {
+  let changed = false;
+  for (const m of roster) {
+    const signal = connected ? deskSignal(m, now) : 'away';
+    if (signal === m.signal) continue;
+    changed = true;
+    m.signal = signal;
+    m.active = signal === 'typing';
+    m.online = signal !== 'away';
+  }
+  return changed;
+}
+function liveCount() {
+  return `${roster.filter(m => m.active).length}/${roster.length} 工作中`;
+}
 async function refresh() {
   if (loading) {
     pending = true;
@@ -744,6 +760,7 @@ async function refresh() {
       events = (same ? events : []).concat(fresh).slice(-500);
       cursor = Math.max(rt.lastEventSeq, fresh.at(-1)?.seq || after);
       roster = team(bundle, events);
+      syncSignals(navigator.onLine);
     } else {
       roster = [];
       events = [];
@@ -764,7 +781,7 @@ async function refresh() {
     $('place').textContent =
       bundles.get(r.id)?.swarm.goal || (r.kind === 'ceo' ? '总裁室 · 指挥中心' : '项目大厅');
     $('live').textContent = r.id
-      ? `${roster.filter((m) => m.active).length}/${roster.length} 工作中`
+      ? liveCount()
       : `${swarms.length} PROJECTS`;
     $('manage').disabled = false;
     const alert =
@@ -793,10 +810,7 @@ async function refresh() {
     $('manage').disabled = true;
     document.querySelector('.hq-panel[open]')?.close();
     $('live').textContent = 'OFFLINE';
-    roster.forEach((m) => {
-      m.active = false;
-      m.online = false;
-    });
+    syncSignals(false);
     room?.update.forEach((update) => update());
     if ($('record').open) renderRecord();
   } finally {
@@ -863,8 +877,7 @@ canvas.onclick = (e) => {
     document.pointerLockElement === canvas
       ? target
       : scene.pick(
-          ((e.clientX - rect.left) * engine.getRenderWidth()) / rect.width,
-          ((e.clientY - rect.top) * engine.getRenderHeight()) / rect.height,
+          e.clientX - rect.left, e.clientY - rect.top,
         )?.pickedMesh;
   if (hit?.metadata?.action) hit.metadata.action();
   else walk();
@@ -918,8 +931,26 @@ window.onkeydown = (e) => {
   if (e.code === 'KeyF' || e.code === 'KeyE') target?.metadata.action();
   keys.add(e.code);
 };
+let sampleStart = 0, frames = 0, nextSignal = 0;
 function frame() {
   if (!scene || document.hidden) return;
+  const now = performance.now();
+  if (now >= nextSignal) {
+    nextSignal = now + 200;
+    if (room.id && room.id !== DEMO && syncSignals(navigator.onLine)) {
+      room.update.forEach(update => update());
+      if ($('live').dataset.state === 'live') $('live').textContent = liveCount();
+      if ($('record').open) renderRecord();
+    }
+  }
+  frames++;
+  if (now - sampleStart >= 3000) {
+    const scale = engine.getHardwareScalingLevel();
+    const next = renderScale(scale, frames * 1000 / (now - sampleStart));
+    if (sampleStart && now - sampleStart < 4000 && next !== scale) engine.setHardwareScalingLevel(next);
+    sampleStart = now;
+    frames = 0;
+  }
   const dt = Math.min(0.06, engine.getDeltaTime() / 1000),
     p = camera.position;
   if (!overhead && !document.querySelector('dialog[open]')) {
@@ -937,7 +968,8 @@ function frame() {
   room.locate?.();
   room.tick(performance.now() / 1000);
   scene.render();
-  const hit = scene.pick(engine.getRenderWidth() / 2, engine.getRenderHeight() / 2)?.pickedMesh;
+  // Babylon converts CSS pixels to the scaled render target internally.
+  const hit = scene.pick(canvas.clientWidth / 2, canvas.clientHeight / 2)?.pickedMesh;
   if (hit !== target) {
     target = hit;
     $('aim').textContent = hit?.metadata?.label ? 'E  ·  ' + hit.metadata.label : '';

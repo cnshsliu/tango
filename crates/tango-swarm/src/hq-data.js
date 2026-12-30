@@ -676,11 +676,8 @@ export function team(bundle, events, now = Date.now()) {
     const task = memberId ? pickMemberTask(memberId, tasks, assignmentTimes) : null;
     const online = fresh(num(member.lastHeartbeatMs), nowMs, ONLINE_WINDOW_MS);
     const statusStopped = member.status === 'paused' || member.status === 'stopped';
-    const evidenceRecent = fresh(
-      lastEvidenceMs.get(JSON.stringify([memberId, task?.taskId])) ?? null,
-      nowMs,
-      EVIDENCE_WINDOW_MS,
-    );
+    const evidenceAt = lastEvidenceMs.get(JSON.stringify([memberId, task?.taskId])) ?? null;
+    const evidenceRecent = fresh(evidenceAt, nowMs, EVIDENCE_WINDOW_MS);
     const active =
       Boolean(task) &&
       WORKING_TASK_STATUSES.has(task.status) &&
@@ -702,6 +699,10 @@ export function team(bundle, events, now = Date.now()) {
       ...member,
       online,
       active,
+      // A heartbeat can keep the task report active, but cannot animate a desk.
+      motionUntil: active && online && evidenceRecent && member.status === 'busy' &&
+        swarm.state === 'running' && task.status === 'in_progress' &&
+        evidenceAt >= (assignmentTimes.get(task.taskId) ?? 0) ? Math.min(evidenceAt, nowMs) + 8000 : 0,
       task,
       lines,
     };
