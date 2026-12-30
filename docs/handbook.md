@@ -890,6 +890,16 @@ See [remote worker](swarm-remote-worker.md), [transport](swarm-remote-transport.
 The foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
 event log, object store, IPC and protocol described in `docs/reference.md` ("Swarm Runtime").
 
+- **Message a worker:** As the human `owner` (not a scheduled worker), use `swarm.get` to find
+  the recipient, then send the local Runtime RPC `message.direct`, for example
+  `{"swarmId":"s","recipientMemberId":"m","kind":"supplement","taskId":"t","text":"Check the empty case","idempotencyKey":"note-1"}`.
+  Use `chat` without a task for a non-interrupting note. A supplement targets the recipient's
+  assigned task and can carry into later tool rounds (eight mail slots per request, pending mail
+  first). Neither wakes the worker nor changes approvals. Without another eligible model proxy
+  request, mail may stay queued. Don't send secrets: mail is stored and sent to the model.
+  Check `message.list` → `receipt`: queued → delivered → read → replied. Read means the model
+  returned a finish signal, not that it followed the instruction. Only an explicit, non-truncated
+  answer counts as a reply; look for its `correlationId` matching the original `messageId`.
 - **Start on demand:** `tango-swarm-runtime connect --root <dir>` probes the endpoint, starts a
   detached runtime if needed, completes the authenticated handshake and prints `runtime.status`.
   Clients and UIs never own runtime state; closing them does not stop an active runtime.

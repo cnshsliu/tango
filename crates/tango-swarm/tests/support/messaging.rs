@@ -7,6 +7,46 @@ use tango_swarm::config::SwarmConfig;
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
 use tango_swarm::paths::SwarmRoot;
 
+#[test]
+fn owner_mail_is_scoped_durable_and_not_a_worker() {
+    let t = TestRoot::new("owner-mail");
+    let root = SwarmRoot::at(&t.path);
+    let start = || RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    let create = || c.request("swarm.create", json!({"goal":"mail"})).unwrap()["swarmId"].clone();
+    let sid = create();
+    let other = create();
+    let scope = json!({"swarmId":sid});
+    let detail = c.request("swarm.get", scope.clone()).unwrap();
+    let owner = &detail["owner"]["memberId"];
+    assert_eq!(detail["owner"]["kind"], "human");
+    assert_eq!(detail["members"], json!([]));
+    assert!(c.request("member.session.create", json!({"swarmId":sid,"memberId":owner})).is_err());
+    let member = c.request("member.add", json!({"swarmId":sid,"role":"implementer","name":"worker"})).unwrap()["memberId"].clone();
+    let mail = json!({"swarmId":sid,"recipientMemberId":member,"kind":"chat","text":"private","idempotencyKey":"once"});
+    let sent = c.request("message.direct", mail.clone()).unwrap();
+    let mut bad = mail.clone();
+    bad["swarmId"] = other;
+    assert!(c.request("message.direct", bad).is_err());
+    for method in ["message.deliver", "message.ack"] {
+        assert!(c.request(method, json!({"memberId":member,"messageId":sent["messageId"],"status":"processed"})).is_err());
+    }
+    c.request("runtime.shutdown", json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+    let srv = start();
+    let c = Client::connect_local(&root).unwrap();
+    let retry = c.request("message.direct", mail).unwrap();
+    assert_eq!(retry["messageId"], sent["messageId"]);
+    assert_eq!(retry["duplicate"], true);
+    let rows = c.request("message.list", scope).unwrap();
+    assert_eq!(rows["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["messages"][0]["senderMemberId"], *owner);
+    assert_eq!(rows["messages"][0]["status"], "queued");
+    c.request("runtime.shutdown", json!({"graceMs":200})).unwrap();
+    srv.wait().unwrap();
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
