@@ -248,11 +248,17 @@ async function main() {
     assert.deepEqual((await rpc('swarm.list')).swarms,[]);
     const report = {port,pid:child.pid,runtimeId:identity.runtimeId,baseline:'94321f10',phases:{}};
     const save = () => writeFileSync(output+'/report.json',JSON.stringify(report,null,2));
+    let targetId;
     async function run(phase,extra={}) {
       stage=phase;
       await status();
-      const result=await invoke({name,phase,host,baseline,output,project,root,...extra});
+      const result=await invoke({name,phase,host,baseline,output,project,root,...extra,targetId});
       stage=phase+' verification';
+      if(phase==='create') {
+        assert.ok(typeof result.targetId==='string' && result.targetId.trim(),'missing ego target');
+        targetId=result.targetId;
+        delete result.targetId;
+      }
       if (result.times) { result.frames = frameStats(result.times); delete result.times; }
       report.phases[phase] = result;
       save(); console.log(phase,result);

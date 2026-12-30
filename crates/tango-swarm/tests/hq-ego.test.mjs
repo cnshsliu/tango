@@ -68,15 +68,66 @@ test('preflight executes without page or space access; CLI errors discard raw ou
   assert.throws(()=>egoResult(0,'HQ_RESULT:secret'),{message:'ego invalid result'});
 });
 
+const owned={label:'p1',openedBy:'agent',targetId:'original'};
+const invalidTabs=[[],[owned,{...owned,label:'p2'}],...[
+  {label:'p2'},{openedBy:'user'},{openedBy:undefined},{openedBy:'unknown'},
+  {targetId:undefined},{targetId:'  '},{targetId:42},{targetId:'replacement'}
+].map(patch=>[{...owned,...patch}])];
+
+test('create reaches navigation with metadata only on task.tabs()',async()=>{
+  const {exercise}=await import('./hq-ego-page.mjs');
+  const host='http://127.0.0.1:49155', calls=[];
+  globalThis.createTaskSpace=async name=>({tabs:async()=>[owned],page:id=>({
+    cdp:async()=>{},goto:async url=>{calls.push([name,id,url]);throw Error('navigation probe');}
+  })});
+  try {
+    await assert.rejects(exercise({name:'fresh',phase:'create',host}),/navigation probe/);
+    assert.deepEqual(calls,[['fresh','p1',host+'/hq/demo']]);
+  } finally {delete globalThis.createTaskSpace;}
+});
+
+test('resume and finish reject ambiguous or changed tabs before page access',async()=>{
+  const {exercise}=await import('./hq-ego-page.mjs');
+  try {
+    const cases=invalidTabs.map(rows=>[rows,owned.targetId]);
+    cases.push([[owned],undefined]);
+    for(const phase of ['pause','finish']) for(const [rows,targetId] of cases) {
+      globalThis.useTaskSpace=async()=>({tabs:async()=>rows,page:()=>assert.fail('page accessed')});
+      await assert.rejects(exercise({phase,targetId}),/unexpected ego page/);
+    }
+    let closed=false;
+    const host='http://127.0.0.1:49155';
+    let rows=[owned];
+    globalThis.useTaskSpace=async()=>({tabs:async()=>rows,finish:async()=>{closed=true;},
+      page:()=>({url:async()=>{rows=[{...owned,targetId:'replacement'}];return host+'/hq/demo';}})});
+    await assert.rejects(exercise({phase:'finish',host,targetId:owned.targetId}),/unexpected ego page/);
+    assert.equal(closed,false);
+  } finally {delete globalThis.useTaskSpace;}
+});
+
+test('diagnostic rechecks tabs after UI failure before any further page access',async()=>{
+  const {egoScript}=await import('./hq-ego.mjs');
+  const host='http://127.0.0.1:49155';
+  for(const rows of invalidTabs) {
+    let checks=0, reads=0;
+    const use=async()=>({tabs:async()=>++checks===1?[owned]:rows,page:()=>({
+      url:async()=>{reads++;return host+'/hq/demo';},cdp:async()=>{throw Error();},evaluate:()=>reads++
+    })});
+    const script=egoScript({phase:'pause',host,targetId:owned.targetId});
+    await Function('console','useTaskSpace',`return (async()=>{${script}})()` )({log(){}},use);
+    assert.deepEqual([checks,reads],[2,1]);
+  }
+});
+
 test('UI failure diagnoses only the same owned p1 without replay or raw error',async()=>{
   const {egoScript}=await import('./hq-ego.mjs');
   const host='http://127.0.0.1:49155', calls=[], lines=[];
-  const use=async name=>({page:id=>{
+  const use=async name=>({tabs:async()=>[owned],page:id=>{
     calls.push([name,id]);
-    return {openedBy:'agent',url:async()=>host+'/hq/demo?secret',cdp:async()=>{throw Error('secret');},
+    return {url:async()=>host+'/hq/demo?secret',cdp:async()=>{throw Error('secret');},
       evaluate:async()=>({dialogs:1,canvases:2})};
   }});
-  const script=egoScript({phase:'pause',name:'hq-test',host});
+  const script=egoScript({phase:'pause',name:'hq-test',host,targetId:owned.targetId});
   await Function('console','useTaskSpace',`return (async()=>{${script}})()` )({log:s=>lines.push(s)},use);
   assert.deepEqual(calls,[['hq-test','p1']]);
   assert.match(lines.join(''),/"dialogs":1/);
@@ -86,13 +137,13 @@ test('UI failure diagnoses only the same owned p1 without replay or raw error',a
 test('create uses a fresh space only and refuses a user p1 before even reading its URL',async()=>{
   const {egoScript,egoResult}=await import('./hq-ego.mjs');
   const calls=[], lines=[];
-  const create=async name=>({page:id=>{
-    calls.push([name,id]);
-    return {openedBy:'user',url:()=>calls.push('url'),evaluate:()=>calls.push('inspect')};
-  }});
+  const create=async name=>({tabs:async()=>{
+    calls.push(name);
+    return [{...owned,openedBy:'user'}];
+  },page:()=>calls.push('page')});
   const script=egoScript({phase:'create',name:'hq-fresh'});
   await Function('console','createTaskSpace',`return (async()=>{${script}})()` )({log:s=>lines.push(s)},create);
-  assert.deepEqual(calls,[['hq-fresh','p1']]);
+  assert.deepEqual(calls,['hq-fresh']);
   assert.throws(()=>egoResult(0,lines.join('\n')),/ownership AssertionError/);
 });
 
@@ -100,9 +151,9 @@ test('ego round must not drive a page outside the expected isolated origin', asy
   const {exercise}=await import('./hq-ego-page.mjs');
   const host='http://127.0.0.1:49155';
   let driven=false;
-  globalThis.useTaskSpace=async()=>({page:()=>({openedBy:'agent',url:async()=>host.replace('49155','49156')+'/hq',cdp:async()=>{driven=true;}})});
+  globalThis.useTaskSpace=async()=>({tabs:async()=>[owned],page:()=>({url:async()=>host.replace('49155','49156')+'/hq/demo',cdp:async()=>{driven=true;}})});
   try {
-    await assert.rejects(exercise({phase:'pause',host}),/unexpected ego page/);
+    await assert.rejects(exercise({phase:'pause',host,targetId:owned.targetId}),/unexpected ego page/);
     assert.equal(driven,false);
   } finally {delete globalThis.useTaskSpace;}
 });
@@ -113,8 +164,8 @@ test('finish refuses a user page, missing ownership or a non-HQ route before clo
   let finished=0;
   try {
     for (const [openedBy,url] of [['user',host+'/hq/demo'],['unknown',host+'/hq/demo'],[undefined,host+'/hq/demo'],['agent',host+'/'],['agent',host+'/hq/demo']]) {
-      globalThis.useTaskSpace=async()=>({page:()=>({openedBy,url:async()=>url}),finish:async()=>{finished++;}});
-      const run=exercise({phase:'finish',host});
+      globalThis.useTaskSpace=async()=>({tabs:async()=>[{...owned,openedBy}],page:()=>({url:async()=>url}),finish:async()=>{finished++;}});
+      const run=exercise({phase:'finish',host,targetId:owned.targetId});
       if(openedBy==='agent' && url.endsWith('/hq/demo')) await run;
       else await assert.rejects(run,/unexpected ego page/);
     }

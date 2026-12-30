@@ -52,7 +52,9 @@ node crates/tango-swarm/tests/hq-ego.mjs
 
 **结果通道**：ego-browser 0.6.5.39 可将 `HQ_RESULT:` 写在 stderr 的 notice 之后，stdout 为空。每轮只执行一次，分别收齐两流的分片后按行解析，仅接受退出码为 0 且两流合计恰好一行以 `HQ_RESULT:` 开头的有效结果。缺失、重复或解析失败报 `ego invalid result`，不回显原始输出，也不重试。回归测试使用本地 Node 子进程模拟 CLI，不启动浏览器或 Runtime。
 
-**ego 连接与排错**：先用 `ego-browser nodejs` 做 15 秒无页面预检，仅打印固定标记。若出现 `[preflight] ego exit 5`，检查测试机默认 bootstrap 是否已就绪；此时尚未启动 Runtime。旧版随机指定服务名会连不到 bootstrap，不能再加该参数。只有 ego CLI 使用系统 HOME、PATH 等必要环境，Runtime 仍使用临时 HOME。随机名只标识本次新建的唯一 TaskSpace，后续只复用其中 `openedBy === 'agent'` 的 p1，不枚举空间、页面或配置。续轮先以 `page.url()` 核对隔离来源和 HQ 路径。每轮限时 180 秒，全部通过才另起 finish 轮，在确认 p1 仍是本轮 Runtime 的 `/hq/demo` 后清理空间。
+**ego 连接与排错**：先用 `ego-browser nodejs` 做 15 秒无页面预检，仅打印固定标记。若出现 `[preflight] ego exit 5`，检查测试机默认 bootstrap 是否已就绪；此时尚未启动 Runtime。旧版随机指定服务名会连不到 bootstrap，不能再加该参数。只有 ego CLI 使用系统 HOME、PATH 等必要环境，Runtime 仍使用临时 HOME。每轮限时 180 秒，全部通过才另起 finish 轮。
+
+**页面归属**：协调员实测 `14195e3d` 在 ego-browser 0.6.5.39 预检通过，但 create 在导航前报 `ownership AssertionError`：`task.page('p1')` 和 `info()` 不提供归属字段。修订后每轮只读本次随机名新建的唯一 TaskSpace 的 `await task.tabs()`，不枚举其他空间或全局页面。必须恰有一行，`label === 'p1'`、`openedBy === 'agent'` 且 `targetId` 为非空白字符串。create 返回的目标 ID 仅在内存传给后续各轮，不写报告；缺失、变化、多页或未知归属均停止。续轮还以 `page.url()` 核对隔离来源和 HQ 路径。诊断前重新核验该行；finish 仅在确认本次 Runtime 的 `/hq/demo` 并再次核对目标后清理。修订仅做模拟回归，真实导航及后续验收仍待外部执行。
 
 失败即停，不重试、不切服务。记录终端阶段、退出码或错误类别；若脚本内失败且同一 p1 仍在隔离 HQ，原轮只补采打开的对话框和 canvas 数量，不输出页面正文、原始异常或 CLI 日志。CLI 中断或归属不明时无页面诊断。失败空间留在测试机，勿附着其他页面；销毁测试环境时一并清除。
 

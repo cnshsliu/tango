@@ -1,12 +1,22 @@
 // Serialized as one ego-browser nodejs round. No external bindings or inherited environment.
-export async function exercise({name,phase,host,baseline,output,project,root,swarmId,approvalId,ids},diagnostic={}) {
+export async function exercise({name,phase,host,baseline,output,project,root,swarmId,approvalId,ids,targetId},diagnostic={}) {
   const assert = (await import('node:assert/strict')).default;
   const fs = await import('node:fs/promises');
   diagnostic.step='space';
   const task = phase === 'create' ? await createTaskSpace(name) : await useTaskSpace(name);
   diagnostic.step='ownership';
+  // ego 0.6.5.39 exposes ownership on TaskSpace tab rows, not Page handles.
+  async function ownedTarget() {
+    const tabs=await task.tabs();
+    assert.ok(Array.isArray(tabs) && tabs.length===1,'unexpected ego page count');
+    const tab=tabs[0];
+    assert.ok(tab?.label==='p1' && tab.openedBy==='agent','unexpected ego page owner');
+    assert.ok(typeof tab.targetId==='string' && tab.targetId.trim(),'unexpected ego page target');
+    return tab.targetId;
+  }
+  const current=await ownedTarget();
+  if(phase!=='create') assert.equal(current,targetId,'unexpected ego page target');
   const page = task.page('p1');
-  assert.equal(page.openedBy,'agent','unexpected ego page owner');
   diagnostic.step='route';
   if(phase!=='create') {
     const expected=phase==='after'?baseline:host;
@@ -14,12 +24,14 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
     assert.ok(url.origin===expected && url.pathname.startsWith('/hq/'),'unexpected ego page');
     if(phase==='finish') {
       assert.equal(url.pathname,'/hq/demo','unexpected ego page');
+      diagnostic.step='ownership';
+      assert.equal(await ownedTarget(),current,'unexpected ego page target');
       await task.finish({keep:[]});
       return {phase};
     }
   }
   diagnostic.inspect=async()=>{
-    if(page.openedBy!=='agent') return;
+    if(await ownedTarget()!==current) return;
     const url=new URL(await page.url());
     if(![host,baseline].includes(url.origin) || !/^\/hq(?:\/|$)/.test(url.pathname)) return;
     const {dialogs,canvases}=await page.evaluate(()=>({
@@ -151,6 +163,7 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
     await press('只读预览'); await seen('尚未创建');
     await page.selectOption('[aria-label="权限模式"]','guarded'); await fill('硬预算（元）','10');
     await submit('创建并启动'); await seen('运行中'); await shot('created');
+    return {phase,width,height,targetId:current};
   } else if(phase==='pause') {
     await press('查看项目'); await seen('项目诊断'); await fill('暂停或调整预算原因','隔离维护');
     await submit('暂停');
