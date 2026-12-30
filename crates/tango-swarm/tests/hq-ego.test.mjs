@@ -23,10 +23,25 @@ test('ego round must not drive a page outside the expected isolated origin', asy
   const {exercise}=await import('./hq-ego-page.mjs');
   const host='http://127.0.0.1:49155';
   let driven=false;
-  globalThis.useTaskSpace=async()=>({page:()=>({openedBy:'agent',evaluate:async()=>host+'0',cdp:async()=>{driven=true;}})});
+  globalThis.useTaskSpace=async()=>({page:()=>({openedBy:'agent',url:async()=>host.replace('49155','49156')+'/hq',cdp:async()=>{driven=true;}})});
   try {
     await assert.rejects(exercise({phase:'pause',host}),/unexpected ego page/);
     assert.equal(driven,false);
+  } finally {delete globalThis.useTaskSpace;}
+});
+
+test('finish refuses a user page, missing ownership or a non-HQ route before closing', async()=>{
+  const {exercise}=await import('./hq-ego-page.mjs');
+  const host='http://127.0.0.1:49155';
+  let finished=0;
+  try {
+    for (const [openedBy,url] of [['unknown',host+'/hq/demo'],[undefined,host+'/hq/demo'],['agent',host+'/'],['agent',host+'/hq/demo']]) {
+      globalThis.useTaskSpace=async()=>({page:()=>({openedBy,url:async()=>url}),finish:async()=>{finished++;}});
+      const run=exercise({phase:'finish',host});
+      if(openedBy==='agent' && url.endsWith('/hq/demo')) await run;
+      else await assert.rejects(run,/unexpected ego page/);
+    }
+    assert.equal(finished,1);
   } finally {delete globalThis.useTaskSpace;}
 });
 
@@ -43,6 +58,20 @@ test('running project is not worker evidence; require populated roster and no pr
   verifyWorkers([{processId:null}], 0);
   for (const rows of [[],[{}],[{processId:'p1'}]]) assert.throws(() => verifyWorkers(rows,0));
   assert.throws(() => verifyWorkers([{processId:null}],1));
+});
+
+test('meeting must match UI checkboxes, audited audience and both queued messages', async()=>{
+  const {verifyMeeting}=await import('./hq-ego.mjs');
+  const meeting={owner:'owner:s',kind:'meeting',threadId:'thread',memberIds:['a','b']};
+  const messages=meeting.memberIds.map(recipientMemberId=>({recipientMemberId,senderMemberId:'owner:s',
+    receipt:'queued',messageId:'msg-'+recipientMemberId,payload:{text:'隔离会议记录',threadId:'thread',kind:'meeting'}}));
+  const check=(ids,rows)=>verifyMeeting(meeting,ids,rows);
+  check(['b','a'],messages);
+  assert.throws(()=>check(['a','c'],messages));
+  assert.throws(()=>check(['a','b'],[messages[0],messages[0]]));
+  assert.throws(()=>check(['a','b'],messages.slice(1)));
+  messages[0].payload.threadId='another';
+  assert.throws(()=>check(['a','b'],messages));
 });
 
 test('audit requires exactly one scoped transition and both distinct decisions', () => {

@@ -4,10 +4,16 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
   const fs = await import('node:fs/promises');
   const task = phase === 'create' ? await createTaskSpace(name) : await useTaskSpace(name);
   const page = task.page('p1');
-  assert.notEqual(page.openedBy,'unknown');
+  assert.ok(page.openedBy && page.openedBy!=='unknown','unexpected ego page owner');
   if(phase!=='create') {
     const expected=phase==='after'?baseline:host;
-    assert.equal(await page.evaluate(()=>location.origin),expected,'unexpected ego page');
+    const url=new URL(await page.url());
+    assert.ok(url.origin===expected && url.pathname.startsWith('/hq/'),'unexpected ego page');
+    if(phase==='finish') {
+      assert.equal(url.pathname,'/hq/demo','unexpected ego page');
+      await task.finish({keep:[]});
+      return {phase};
+    }
   }
   const mobile = phase === 'mobile' || phase === 'pause';
   const width = mobile ? 390 : 1440, height = mobile ? 844 : 900;
@@ -142,8 +148,14 @@ export async function exercise({name,phase,host,baseline,output,project,root,swa
     await press('进入办公室'); await wait(id=>location.pathname==='/hq/swarm/'+id,swarmId); await live();
     await press('会议桌','#floor-grid'); await seen('会议选择');
     await click('dialog[open] label:nth-of-type(1) input'); await click('dialog[open] label:nth-of-type(2) input');
+    const selected=await page.evaluate(()=>[...document.querySelectorAll('dialog[open] input:checked')].map(e=>e.value));
+    assert.equal(selected.length,2);
     await page.fill('dialog[open] textarea','隔离会议记录'); await press('发起会议 · Meeting');
-    await seen('Runtime accepted'); await seen('隔离会议记录'); await shot('owner'); await press('关闭 · Close');
+    await seen('Runtime accepted'); await seen('回执 · Receipts (2)');
+    await wait(()=>[...document.querySelectorAll('dialog[open] section p')].filter(p=>
+      p.innerText.includes('隔离会议记录') && p.innerText.includes('queued')).length===2);
+    await shot('owner'); await press('关闭 · Close');
+    return {selected};
   } else if(approvalId) {
     await click('#floor-approval'); await seen(approvalId); await fill('审批理由','隔离'+phase);
     await submit(phase); await press('关闭');

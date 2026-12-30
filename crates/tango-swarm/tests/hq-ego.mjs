@@ -51,6 +51,21 @@ export function verifyAudit(events, id, approvals) {
   return {transport:pause.transport,budget:[budget.beforeCny,budget.afterCny],meetingRecipients:meeting.memberIds,
     decisions:decisions.map(({payload:{approvalId,approved,decidedBy,reason}})=>({approvalId,approved,decidedBy,reason}))};
 }
+export function verifyMeeting(meeting, selected, messages) {
+  assert.ok(meeting.threadId && selected.length===2 && new Set(selected).size===2);
+  assert.deepEqual([...meeting.memberIds].sort(),[...selected].sort());
+  assert.deepEqual(messages.map(m=>m.recipientMemberId).sort(),[...selected].sort());
+  assert.equal(new Set(messages.map(m=>m.messageId)).size,2);
+  for(const m of messages) {
+    assert.ok(m.messageId);
+    assert.equal(m.senderMemberId,meeting.owner);
+    assert.equal(m.payload.kind,'meeting');
+    assert.equal(m.payload.threadId,meeting.threadId);
+    assert.equal(m.payload.text,'隔离会议记录');
+    assert.equal(m.receipt,'queued');
+  }
+  return messages.map(({messageId,recipientMemberId,receipt})=>({messageId,recipientMemberId,receipt}));
+}
 export function verifyBurst(events, swarmId, ids, messages) {
   const sent = events.filter(e=>e.kind==='message.sent');
   assert.equal(sent.length,32);
@@ -182,8 +197,7 @@ async function main() {
     async function run(phase,extra={}) {
       await status();
       const args = {name,phase,host,baseline,output,project,root,...extra};
-      const script = phase === 'finish' ? `const task=await useTaskSpace('${name}'); await task.finish({keep:[]});` :
-        `const result=await (${exercise})(${JSON.stringify(args)}); console.log('HQ_RESULT:'+JSON.stringify(result));`;
+      const script = `const result=await (${exercise})(${JSON.stringify(args)}); console.log('HQ_RESULT:'+JSON.stringify(result));`;
       const egoEnv = {...env,PATH:env.PATH+':'+process.execPath.slice(0,process.execPath.lastIndexOf('/'))};
       round = spawn(ego,['--ego-server-name='+name,'nodejs'],{env:egoEnv,cwd:home,timeout:180000,stdio:['pipe','pipe','inherit']});
       let text = '';
@@ -192,7 +206,6 @@ async function main() {
       round.stdin.on('error',()=>{}).end(script+'\n');
       const [code] = await done;
       assert.equal(code,0,phase);
-      if (phase === 'finish') return;
       const line = text.split('\n').find(s=>s.startsWith('HQ_RESULT:'));
       assert.ok(line,phase+' missing result');
       const result = JSON.parse(line.slice(10));
@@ -220,7 +233,8 @@ async function main() {
     assert.equal((await state('paused',10)).pauseReason,'隔离维护');
     await run('resume'); await state('running',10);
     await run('budget'); await state('running',15);
-    await run('owner',{swarmId});
+    const {selected}=await run('owner',{swarmId});
+    const {messages}=await rpc('message.list',scope);
     const approvals = [];
     for (const decision of ['批准','拒绝']) {
       const {approvalId} = await rpc('approval.request',{swarmId,kind:'qa'});
@@ -233,6 +247,7 @@ async function main() {
     const {live} = await run('cancel'); await state('cancelled',15);
     const {events} = await rpc('audit.query',{swarmId,strictScope:true,limit:500});
     report.transitions = verifyAudit(events,swarmId,approvals);
+    report.receipts = verifyMeeting(events.find(e=>e.kind==='message.discussion').payload,selected,messages);
     report.audit = events.map(({seq,kind})=>({seq,kind}));
     const demo = await run('demo'); verifyTrace(live,demo.calls,demo.ms);
     await run('mobile');
