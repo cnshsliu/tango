@@ -1630,6 +1630,7 @@ concurrent requests, and charges reported SSE `usage` (full prompt rate includin
 Missing usage fails closed; this is an estimate, not reconciliation with provider invoices.
 `swarm.setBudget {swarmId, budgetCny: 0}` removes a root Swarm's cap even after charges have
 accrued. `budget.status` reports `remainingCny: -1`; metering and any task/member caps remain.
+`swarm.setCostAlert {swarmId, alertCny}` configures a user-owned soft reminder threshold (0 disables). Each time cumulative spend crosses an additional multiple of `alertCny`, `cost.alert` records spend, threshold and used budget fraction with `softReminder: true`, `paused: false`; it never rejects costs or pauses work, including with unlimited budgets. `cost.alert_configured` audits changes. Repetitive blind retries are independently circuit-broken: three consecutive task failures with the same normalized reason record `task.repeated_failure` with occurrence count and evidence preview, pause automatic rework, lower that task's attempt limit to its actual attempt count, and require an explicit `task.retry` (which grants exactly one more attempt without rewriting history).
 Delegated Swarms still require a positive budget within their parent allocation.
 
 `software-delivery` with a project directory waits for a fresh heartbeat from an ephemeral local
@@ -1711,7 +1712,7 @@ and [organization design](swarm-organization.md). Organization roles are design 
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
+`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|setCostAlert|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|infrastructureFailure|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,

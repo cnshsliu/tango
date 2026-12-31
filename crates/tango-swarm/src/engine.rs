@@ -1485,6 +1485,7 @@ fn charge_model_usage(
             ));
         }
     }
+    events.extend(crate::collab::cost_alert_events(tx, swarm_id, spent, new_spent, budget, now_ms));
     Ok(events)
 }
 

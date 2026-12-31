@@ -163,6 +163,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.setBudget"
             | "swarm.setConcurrency"
             | "swarm.setMaxAttempts"
+            | "swarm.setCostAlert"
             | "resource.setConcurrency"
             | "resource.setQuota"
             | "swarm.setGoal"
@@ -669,6 +670,7 @@ pub fn handle(
         "swarm.setBudget" => set_budget(tx, params, now_ms),
         "swarm.setConcurrency" => set_swarm_concurrency(tx, params, now_ms),
         "swarm.setMaxAttempts" => set_swarm_max_attempts(tx, params, now_ms),
+        "swarm.setCostAlert" => set_cost_alert(tx, params, now_ms),
         "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
         "resource.setQuota" => set_local_quota(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
@@ -5774,6 +5776,20 @@ fn fail_task(
             |r| r.get(0),
         )
         .map_err(internal)?;
+    let normalize = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let current_signature = normalize(reason);
+    let previous_reasons: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT json_extract(evidence_json,'$.reason') FROM task_attempts \
+             WHERE task_id=?1 AND result='failed' AND evidence_json!='' ORDER BY attempt DESC,id DESC LIMIT 10",
+        ).map_err(internal)?;
+        let mapped = stmt.query_map(params![lease.task_id], |r| r.get::<_, Option<String>>(0))
+            .map_err(internal)?.filter_map(|r| r.ok().flatten()).collect();
+        mapped
+    };
+    let same_consecutive = previous_reasons.iter()
+        .take_while(|r| normalize(r) == current_signature).count() + 1;
+    let breaker = same_consecutive >= 3 && lease.attempt < max_attempts;
     end_lease(tx, &lease.lease_id, "released", now_ms)?;
     tx.execute(
         "UPDATE task_attempts SET ended_at_ms=?1, result='failed', evidence_json=?2 \
@@ -5791,8 +5807,16 @@ fn fail_task(
         params![now_ms, lease.member_id],
     )
     .map_err(tx_err)?;
-    let exhausted = lease.attempt >= max_attempts;
+    let exhausted = lease.attempt >= max_attempts || breaker;
+    let effective_max = if breaker { lease.attempt } else { max_attempts };
     let status = if exhausted { "paused" } else { "rework" };
+    if breaker {
+        // Make explicit retry the only way past the breaker; never silently add attempts.
+        tx.execute(
+            "UPDATE tasks SET max_attempts=?1 WHERE id=?2",
+            params![effective_max, lease.task_id],
+        ).map_err(tx_err)?;
+    }
     tx.execute(
         "UPDATE tasks SET status=?1, lease_id=NULL, assignee_member_id=NULL, updated_at_ms=?2 WHERE id=?3",
         params![status, now_ms, lease.task_id],
@@ -5807,8 +5831,23 @@ fn fail_task(
             "attempt": lease.attempt,
             "reason": reason,
             "exhausted": exhausted,
+            "failureBreakerTripped": breaker,
         }),
     )];
+    if breaker {
+        events.push(NewEvent::new("task.repeated_failure", json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "memberId": lease.member_id,
+            "attempt": lease.attempt,
+            "occurrences": same_consecutive,
+            "reasonPreview": reason.chars().take(300).collect::<String>(),
+            "actionRequired": "task.retry",
+            "stoppedAutomaticRetries": true,
+            "originalMaxAttempts": max_attempts,
+            "preservedAttemptLimit": lease.attempt,
+        })));
+    }
     invalidate_task_acceptance(
         tx,
         &lease.swarm_id,
@@ -5824,7 +5863,8 @@ fn fail_task(
                 "swarmId": lease.swarm_id,
                 "taskId": lease.task_id,
                 "attempts": lease.attempt,
-                "maxAttempts": max_attempts,
+                "maxAttempts": effective_max,
+                "failureBreakerTripped": breaker,
             }),
         ));
         maybe_pause_exhausted_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
@@ -12581,6 +12621,65 @@ fn decide_approval(
     ))
 }
 
+/// User-configured soft cost reminders. Never pauses or enforces a cap.
+pub(crate) fn cost_alert_events(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    old_spent: f64,
+    new_spent: f64,
+    budget: f64,
+    _now_ms: i64,
+) -> Vec<NewEvent> {
+    if new_spent <= old_spent || !new_spent.is_finite() {
+        return Vec::new();
+    }
+    let raw: Option<String> = tx.query_row(
+        "SELECT value FROM runtime_meta WHERE key=?1",
+        params![format!("cost_alert:{swarm_id}")], |r| r.get(0),
+    ).optional().map_err(internal).unwrap_or(None);
+    let Some(alert) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok())
+        .and_then(|v| v["alertCny"].as_f64()).filter(|v| *v > 0.0) else { return Vec::new() };
+    let before_level = (old_spent / alert + 1e-9).floor() as i64;
+    let after_level = (new_spent / alert + 1e-9).floor() as i64;
+    if after_level <= before_level { return Vec::new(); }
+    vec![NewEvent::new("cost.alert", json!({
+        "swarmId": swarm_id,
+        "alertCny": alert,
+        "thresholdLevel": after_level,
+        "thresholdCny": alert * after_level as f64,
+        "spentCny": new_spent,
+        "budgetCny": budget,
+        "budgetUnlimited": budget <= 0.0,
+        "budgetUsedFraction": if budget > 0.0 { Some(new_spent / budget) } else { None },
+        "softReminder": true,
+        "paused": false,
+        "message": format!("费用增长提醒：累计 ¥{new_spent:.2}，已越过第 {after_level} 个 ¥{alert:.2} 软提醒阈值；仅提醒，不限制继续执行。"),
+    }))]
+}
+
+fn set_cost_alert(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let alert = opt_f64(object, "alertCny", -1.0)?;
+    if !alert.is_finite() || alert < 0.0 {
+        return Err(invalid("alertCny must be a finite non-negative number"));
+    }
+    swarm_state(tx, &swarm_id)?;
+    tx.execute(
+        "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![format!("cost_alert:{swarm_id}"), json!({"alertCny":alert,"updatedAtMs":now_ms}).to_string()],
+    ).map_err(tx_err)?;
+    Ok((json!({"swarmId":swarm_id,"alertCny":alert,"hardCap":false,"updatedAtMs":now_ms}),
+        vec![NewEvent::new("cost.alert_configured", json!({
+            "swarmId":swarm_id,"alertCny":alert,"enabled":alert>0.0,"hardCap":false,
+            "changedBy":opt_str(object,"changedBy").unwrap_or("user")
+        }))]))
+}
+
 fn record_cost(
     tx: &Transaction<'_>,
     params: &Value,
@@ -12817,6 +12916,7 @@ fn record_cost(
             ));
         }
     }
+    events.extend(cost_alert_events(tx, &swarm_id, spent, new_spent, budget, now_ms));
     Ok((
         json!({
             "swarmId": swarm_id,
@@ -15046,6 +15146,66 @@ mod exhausted_retry_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn repeated_identical_failures_trip_breaker_before_blind_attempt_exhaustion() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-break", 5);
+        add_member(&tx, &root, "sw-break", "coder");
+        let task = create_task(&tx, &root, "sw-break", "finish", json!({}), 2000);
+        let mut now = 3000i64;
+        for expected in 1..=3 {
+            let detail = task_detail(&tx, &task);
+            assert_eq!(detail["task"]["attempt"], expected);
+            let lease = detail["task"]["leaseId"].as_str().unwrap().to_string();
+            let token = detail["leases"].as_array().unwrap().iter().rev()
+                .find(|l| l["leaseId"] == lease.as_str()).unwrap()["fencingToken"].as_i64().unwrap();
+            let result = write(&tx, &root, "task.fail", json!({
+                "leaseId":lease,"fencingToken":token,"reason":"same compile error on main"
+            }), now).unwrap();
+            now += 10;
+            if expected < 3 {
+                assert_eq!(result.0["exhausted"], false);
+            } else {
+                assert_eq!(result.0["exhausted"], true, "breaker stops automatic retry");
+                assert!(result.1.iter().any(|e| e.kind == "task.repeated_failure"
+                    && e.payload["occurrences"] == 3));
+            }
+        }
+        let paused = task_detail(&tx, &task);
+        assert_eq!(paused["task"]["status"], "paused");
+        assert_eq!(paused["task"]["attempt"], 3);
+        assert_eq!(paused["task"]["maxAttempts"], 3, "no silent extra attempt granted");
+        // Explicit retry opens exactly one more attempt without rewriting history.
+        let retried = write(&tx, &root, "task.retry", json!({"taskId":task,"reason":"fixed root cause"}), now + 50).unwrap().0;
+        assert_eq!(retried["maxAttempts"], 4, "{retried}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cost_alert_is_a_transparent_soft_reminder_not_a_cap() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-cost", 3);
+        write(&tx, &root, "swarm.setBudget", json!({"swarmId":"sw-cost","budgetCny":0}), 900).unwrap();
+        write(&tx, &root, "swarm.setCostAlert", json!({
+            "swarmId":"sw-cost","alertCny":5,"changedBy":"user"
+        }), 1000).unwrap();
+        let first = write(&tx, &root, "cost.record", json!({"swarmId":"sw-cost","amountCny":3}), 1100).unwrap();
+        assert!(first.1.iter().all(|e| e.kind != "cost.alert"));
+        let second = write(&tx, &root, "cost.record", json!({"swarmId":"sw-cost","amountCny":4}), 1200).unwrap();
+        let alert = second.1.iter().find(|e| e.kind == "cost.alert").expect("crossing reminder");
+        assert_eq!(alert.payload["spentCny"], 7.0);
+        assert_eq!(alert.payload["softReminder"], true);
+        assert_eq!(alert.payload["paused"], false);
+        assert_eq!(alert.payload["budgetUnlimited"], true);
+        assert_eq!(query(&tx, &root, "swarm.get", &json!({"swarmId":"sw-cost"})).unwrap()["swarm"]["state"], "running");
+        let third = write(&tx, &root, "cost.record", json!({"swarmId":"sw-cost","amountCny":1}), 1300).unwrap();
+        assert!(third.1.iter().all(|e| e.kind != "cost.alert"), "same band does not spam reminders");
+        assert_eq!(third.0["spentCny"], 8.0, "spending continues, no implicit cap");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
