@@ -742,6 +742,18 @@ fn clear_worker_binding(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::R
     Ok(())
 }
 
+fn process_alive(pid: Option<u32>) -> bool {
+    let Some(pid) = pid else { return false; };
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 { return false; }
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    { let _ = pid; true }
+}
+
 pub struct Engine;
 
 impl Engine {
@@ -1914,6 +1926,14 @@ impl EngineCore {
                 Ok(BrokerRequestStart::Immediate(value)) => {
                     Handled::Response(Response::ok(id, value))
                 }
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
+            "worker.diagnose" => match self.worker_diagnose(params) {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
+            "worker.repairStaleBindings" => match self.repair_stale_bindings(params) {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
             "model.route" => match self.model_route(params) {
@@ -4528,6 +4548,159 @@ impl EngineCore {
 
     // Refresh only this ID from the daemon's own trusted config. Neither an IPC
     // caller nor a worker can supply an endpoint, price, or credential here.
+    fn worker_diagnose(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let swarm_id = params["swarmId"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("swarmId required"))?;
+        let live = self.supervisor.as_ref().map(|s| s.list()).unwrap_or_default();
+        let conn = self.store().connection();
+        let state: Option<String> = conn.query_row(
+            "SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0),
+        ).optional().map_err(|e| RpcError::new(ErrorCode::Internal, format!("swarm lookup: {e}")))?;
+        let Some(state) = state else { return Err(RpcError::new(ErrorCode::NotFound, "swarm not found")); };
+        let template: Option<String> = conn.query_row(
+            "SELECT template_id FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0),
+        ).optional().map_err(|err| RpcError::new(ErrorCode::Internal, err.to_string()))?.flatten();
+        let now = now_ms();
+        let mut stmt = conn.prepare(
+            "SELECT id,name,role,status,process_id,last_heartbeat_ms FROM swarm_members \
+             WHERE swarm_id=?1 ORDER BY created_at_ms,id",
+        ).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let rows = stmt.query_map(params![swarm_id], |r| Ok((
+            r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?, r.get::<_,Option<String>>(4)?, r.get::<_,Option<i64>>(5)?,
+        ))).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?
+          .collect::<Result<Vec<_>,_>>().map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let mut members = Vec::new();
+        let mut actions = std::collections::BTreeSet::new();
+        for (mid, name, role, status, process_id, heartbeat) in rows {
+            let mut issues = Vec::new();
+            let mut issue = |code: &str, detail: String, action: &str| {
+                actions.insert(action.to_string());
+                issues.push(json!({"code":code,"detail":detail,"action":action}));
+            };
+            let bound = process_id.as_ref().and_then(|id| live.iter().find(|p| &p.id == id));
+            let running_bound = bound.filter(|p| matches!(p.state, ProcessState::Starting | ProcessState::Running));
+            if let Some(id) = &process_id {
+                match bound {
+                    None => issue("stale_process_binding", format!("成员绑定进程 {id} 不在当前 Runtime 监管中"), "worker.repairStaleBindings"),
+                    Some(p) if !matches!(p.state, ProcessState::Starting | ProcessState::Running) => issue(
+                        "terminal_process_binding", format!("成员仍绑定已结束进程 {id}（{}）", p.state.as_str()), "worker.repairStaleBindings"),
+                    Some(p) => {
+                        if !process_alive(p.pid) {
+                            issue("process_not_alive", format!("监管记录为 {:?} 但 pid {:?} 已不存在，等待监督者清理", p.state, p.pid), "worker.repairStaleBindings");
+                        }
+                    }
+                }
+            } else if status == "busy" {
+                issue("busy_without_process", "成员为 busy 但没有受监管进程".into(), "检查租约并在到期后重试或 task.takeover");
+            } else if state == "running" && template.as_deref() == Some("software-delivery")
+                && matches!(role.as_str(), "implementer" | "tester") && status != "stopped"
+            {
+                issue("worker_not_running", format!("{} 成员没有运行中的本地 Worker", role), "swarm launch <swarmId>");
+            }
+            if let Some(at) = heartbeat {
+                let age = now.saturating_sub(at);
+                if age > 30_000 && status != "stopped" {
+                    issue("heartbeat_stale", format!("成员心跳已 {} ms 未更新", age), "检查实际进程或 swarm launch");
+                }
+            } else if running_bound.is_some() {
+                issue("heartbeat_missing", "进程在运行但成员没有心跳".into(), "检查 Worker 日志与进程状态");
+            }
+            let lease: Option<(String,String,i64)> = conn.query_row(
+                "SELECT l.lease_id,l.task_id,l.expires_at_ms FROM task_leases l \
+                 WHERE l.swarm_id=?1 AND l.member_id=?2 AND l.status='active' LIMIT 1",
+                params![swarm_id, mid], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).optional().map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            if let Some((lease_id,task_id,expires)) = &lease {
+                if *expires < now {
+                    issue("lease_expired_active", format!("任务 {task_id} 的租约 {lease_id} 已过期仍标为 active"), "等待租约巡检；必要时 task.takeover");
+                }
+                if running_bound.is_none() {
+                    issue("active_lease_without_process", format!("任务 {task_id} 持有租约 {lease_id} 但本机没有对应进程"), "等待租约到期或核对远程节点；必要时 task.takeover");
+                }
+            }
+            members.push(json!({
+                "memberId":mid, "name":name, "role":role, "status":status,
+                "processId":process_id, "processState":bound.map(|p| p.state.as_str()),
+                "pid":bound.and_then(|p| p.pid),
+                "lastHeartbeatMs":heartbeat,
+                "lastHeartbeatAgeMs":heartbeat.map(|at| now.saturating_sub(at)),
+                "lease":lease.map(|(lease_id,task_id,expires)| json!({
+                    "leaseId":lease_id,"taskId":task_id,"expiresAtMs":expires,
+                    "expired":expires < now
+                })),
+                "issues":issues,
+            }));
+        }
+        let healthy = members.iter().all(|m| m["issues"].as_array().is_some_and(Vec::is_empty));
+        Ok(json!({
+            "swarmId":swarm_id,"swarmState":state,"checkedAtMs":now,"healthy":healthy,
+            "members":members,"actions":actions,
+        }))
+    }
+
+    fn repair_stale_bindings(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let swarm_id = params["swarmId"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("swarmId required"))?.to_string();
+        let live = self.supervisor.as_ref().map(|s| s.list()).unwrap_or_default();
+        let now = now_ms();
+        let result = self.commit_write(Actor::runtime(), now, |tx| {
+            let rows = {
+                let mut stmt = tx.prepare(
+                    "SELECT m.id,m.process_id,m.status FROM swarm_members m \
+                     JOIN swarms s ON s.id=m.swarm_id WHERE m.swarm_id=?1",
+                )?;
+                let mapped = stmt.query_map(params![swarm_id], |r| Ok((
+                    r.get::<_,String>(0)?, r.get::<_,Option<String>>(1)?, r.get::<_,String>(2)?,
+                )))?.collect::<Result<Vec<_>,_>>()?;
+                mapped
+            };
+            let mut repaired = Vec::new();
+            let mut events = Vec::new();
+            for (mid, pid, status) in rows {
+                let Some(pid) = pid else { continue };
+                let alive = live.iter().any(|p| p.id == pid && p.owner_kind == "swarm_member"
+                    && p.owner_id == mid && matches!(p.state, ProcessState::Starting | ProcessState::Running));
+                if alive { continue; }
+                let active_lease: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND member_id=?2 AND status='active'",
+                    params![swarm_id, mid], |r| r.get(0),
+                )?;
+                let active_writer: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM task_writers WHERE swarm_id=?1 AND member_id=?2 AND ended_at_ms IS NULL",
+                    params![swarm_id, mid], |r| r.get(0),
+                )?;
+                tx.execute(
+                    "UPDATE swarm_members SET process_id=NULL, last_heartbeat_ms=NULL, updated_at_ms=?1 WHERE id=?2",
+                    params![now, mid],
+                )?;
+                let mut actions = vec!["run worker.diagnose again"];
+                if active_lease > 0 {
+                    actions.push("wait for lease expiry or use task.takeover");
+                } else if active_writer > 0 {
+                    actions.push("verify and end stale writer via worker.writerEnd");
+                } else if status == "busy" {
+                    tx.execute("UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2", params![now, mid])?;
+                    actions.push("worker is idle; retry swarm launch if needed");
+                }
+                let event = NewEvent::new("member.stale_binding_repaired", json!({
+                    "swarmId":swarm_id,"memberId":mid,"previousProcessId":pid,
+                    "activeLease":active_lease>0,"activeWriter":active_writer>0,"actions":actions,
+                }));
+                events.push(event);
+                repaired.push(json!({"memberId":mid,"previousProcessId":pid,"activeLease":active_lease>0,"activeWriter":active_writer>0,"actions":actions}));
+            }
+            Ok((repaired, events))
+        });
+        match result {
+            Ok((repaired, records)) => {
+                self.broadcast(&records);
+                Ok(json!({"swarmId":swarm_id,"repaired":repaired,"count":repaired.len()}))
+            }
+            Err(message) => Err(RpcError::new(ErrorCode::Internal, message)),
+        }
+    }
+
     fn model_route(&mut self, params: &Value) -> Result<Value, RpcError> {
         let id = params["swarmId"].as_str().filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_request("swarmId required"))?;

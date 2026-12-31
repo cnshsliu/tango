@@ -285,6 +285,49 @@ fn native_supervision_restarts_unexpectedly_exited_agent_loop() {
 }
 
 #[test]
+fn worker_diagnose_checks_real_process_heartbeat_and_launch_action() {
+    let t = TestRoot::new("diagnose-worker");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let c = tango_swarm::client::ensure_runtime_with_binary(
+        &root, &SwarmConfig::default(), Some(&t.config_home()), Path::new(bin()),
+    ).unwrap();
+    struct Shutdown<'a>(&'a Client);
+    impl Drop for Shutdown<'_> {
+        fn drop(&mut self) { let _ = self.0.request("runtime.shutdown", json!({"graceMs":500})); }
+    }
+    let _guard = Shutdown(&c);
+    let created = c.request("swarm.create", json!({"goal":"diagnose fixture", "templateId":"software-delivery", "autoPlan":false})).unwrap();
+    let id = &created["swarmId"];
+    let mid = &created["template"]["members"][0]["memberId"];
+    let query = json!({"swarmId":id});
+    let before = c.request("worker.diagnose", query.clone()).unwrap();
+    assert_eq!(before["healthy"], false);
+    let member = before["members"].as_array().unwrap().iter().find(|m| m["memberId"] == *mid).unwrap();
+    assert!(member["issues"].as_array().unwrap().iter().any(|i| i["code"]=="worker_not_running"), "{member}");
+    assert!(before["actions"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().starts_with("swarm launch")));
+    let program = t.path.join(format!("tango{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(bin(), &program).unwrap();
+    let first = c.request("worker.spawn", json!({"swarmId":id,"memberId":mid,
+        "args":["worker","agent-loop","--root",root.path(),"--swarm",id,"--member",mid,"--program",program]})).unwrap();
+    assert!(wait_until(|| member_diag(&c, &query, mid)["processState"] == "running"
+        && member_diag(&c, &query, mid)["lastHeartbeatMs"].is_number(), Duration::from_secs(5)));
+    let healthy = member_diag(&c, &query, mid);
+    assert_eq!(healthy["issues"], json!([]), "{healthy}");
+    assert_eq!(healthy["processId"], first["processId"]);
+    assert!(healthy["pid"].as_u64().is_some());
+    c.request("worker.stop", json!({"memberId":mid})).unwrap();
+    assert!(wait_until(|| member_diag(&c, &query, mid)["issues"].as_array().unwrap()
+        .iter().any(|i| i["code"]=="worker_not_running"), Duration::from_secs(5)));
+    let repaired = c.request("worker.repairStaleBindings", query.clone()).unwrap();
+    assert_eq!(repaired["count"], 0, "no live or stale binding was disturbed: {repaired}");
+}
+
+fn member_diag(c: &Client, query: &Value, mid: &Value) -> Value {
+    c.request("worker.diagnose", query.clone()).unwrap()["members"].as_array().unwrap()
+        .iter().find(|m| m["memberId"] == *mid).unwrap().clone()
+}
+
+#[test]
 fn runtime_spawns_supervises_and_stops_worker_loop_process() {
     let t = TestRoot::new("worker-sup");
     let repo = t.path.join("repo");

@@ -1715,7 +1715,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|infrastructureFailure|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
-`worker.writerBegin|writerCheck|writerEnd`,
+`worker.writerBegin|writerCheck|writerEnd`, `worker.repairStaleBindings`,
 `deliverable.add`, `acceptance.evaluate`, `message.direct|discuss|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
@@ -1726,7 +1726,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 Read methods: `swarm.get|list|goalHistory|define`,
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query|export`, `handoff.list`, `coordinator.status`, `integration.list`,
-`worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
+`worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `worker.diagnose`, `template.list|get`,
 `archive.list|get|export`, `team.list|get`, `team.profile|profile.diff`,
 `proposal.list`, `dispute.list|get`, `member.grants`, `member.session.list`,
 `delegation.list|lineage`, `retro.list|get|export`.
@@ -2317,6 +2317,7 @@ queues replacement local implementer/tester `agent-loop` processes previously st
 members or unknown orphan processes. `workersStarting` lists queued members, not confirmed
 heartbeats; `workersFailed` lists immediate scheduling failures. Check `worker.list` for a new
 process ID and heartbeat; asynchronous failures emit `member.worker_resume_failed`.
+`worker.diagnose {swarmId}` compares each member's binding against the live supervisor, checked OS pid, heartbeat age, and active lease expiry; it reports structured `issues` (`stale_process_binding`, `terminal_process_binding`, `process_not_alive`, `busy_without_process`, `worker_not_running`, `heartbeat_stale`/`missing`, `lease_expired_active`, `active_lease_without_process`) with concrete next actions and never changes state. `worker.repairStaleBindings {swarmId}` clears only bindings whose supervised process is absent or terminal, emits `member.stale_binding_repaired`, leaves active leases/writers intact, and returns whether each member still needs lease expiry/task takeover or writer verification.
 Managed worker
 processes receive only a minimal sanitized environment (PATH/HOME/TMP/locale/OS system keys);
 host credential variables such as API keys are never inherited. Worker commands run inside an
