@@ -323,7 +323,10 @@ fn ensure_and_connect(cmd_root: Option<PathBuf>) -> Result<(SwarmRoot, Client), 
 
 fn launch_team(cmd_root: Option<PathBuf>, id: &str) -> Result<Value, String> {
     let (root, config) = load_context(cmd_root)?;
-    let proxy = config.model_proxy.as_ref().ok_or("configure swarm.modelProxy first")?;
+    let default = config.model_proxy.as_ref().ok_or("configure swarm.modelProxy first")?;
+    let explicit = default.routes.get(id);
+    let proxy = explicit.unwrap_or(default);
+    if proxy.url.is_empty() { return Err(format!("no swarm.modelProxy route for {id}")); }
     let endpoint = tango_swarm::broker::parse_http_url(&proxy.url)?;
     let client = tango_swarm::client::ensure_runtime(&root, &config).map_err(|e| e.to_string())?;
     let rpc = |method: &str, params| client.request(method, params).map_err(|e| e.to_string());
@@ -340,10 +343,19 @@ fn launch_team(cmd_root: Option<PathBuf>, id: &str) -> Result<Value, String> {
     let refs = rpc("secret.list", json!({}))?;
     if !refs["secrets"].as_array().into_iter().flatten().any(|s| {
         let hosts: Vec<String> = serde_json::from_value(s["allowedHosts"].clone()).unwrap_or_default();
-        s["name"] == proxy.secret_name && s["available"] == true && (s["swarmId"].is_null() || s["swarmId"] == id)
+        s["name"] == proxy.secret_name && s["available"] == true
+            && ((explicit.is_none() && s["swarmId"].is_null()) || s["swarmId"] == id)
             && tango_swarm::broker::host_allowed(&hosts, &endpoint)
     }) {
         return Err("modelProxy needs an available secret reference authorized for this swarm and host".into());
+    }
+    match client.request("model.route", json!({"swarmId":id,"reload":true})) {
+        Ok(active) if active["explicit"] == explicit.is_some() && active["model"] == proxy.model
+            && active["secretName"] == proxy.secret_name && active["host"] == endpoint.host_header => {}
+        Ok(_) => return Err("Runtime model route differs from local configuration; check TANGO_HOME and restart after draining".into()),
+        // During a rolling binary upgrade an older daemon can still run legacy projects.
+        Err(e) if default.routes.is_empty() && e.message == "method not found: model.route" => {}
+        Err(e) => return Err(e.to_string()),
     }
     if !tango_swarm::sandbox::status().available { return Err("OS sandbox unavailable".into()); }
     let program = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -2831,7 +2843,7 @@ fn run_swarm_create(
     };
     if launch {
         match load_context(cmd_root.clone()) {
-            Ok((_, cfg)) if cfg.model_proxy.is_some() => {}
+            Ok((_, cfg)) if cfg.model_proxy.as_ref().is_some_and(|p| !p.url.is_empty()) => {}
             _ => { eprintln!("swarm create --launch requires swarm.modelProxy"); return EXIT_ERROR; }
         }
         if !params["projectRoot"].is_string() || params["templateId"] != "software-delivery" {

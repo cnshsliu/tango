@@ -45,6 +45,43 @@ fn launch_requires_proxy_before_worker_spawn() {
 }
 
 #[test]
+fn daemon_loads_only_the_selected_route_from_its_own_config() {
+    let t = TestRoot::new("live-route");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let run = |args: &[&str]| run(&home, &root, args);
+    let out = run(&["connect"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let client = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let route = |id: &str, reload: bool| client.request("model.route", json!({
+        "swarmId":id, "reload":reload, "model":"not-trusted"
+    }));
+    let proxy = json!({"model":"own","url":"https://example.org/v1/chat/completions","secretName":"ref-a"});
+    std::fs::write(home.join("config.json"), json!({"swarm":{"modelProxy":{
+        "routes":{"sw-a":proxy,"sw-b":proxy}
+    }}}).to_string()).unwrap();
+    assert!(route("sw-a", false).is_err());
+    let a = route("sw-a", true).unwrap();
+    assert_eq!(a["model"], "own");
+    assert_eq!(a["explicit"], true);
+    assert!(route("sw-b", false).is_err());
+    assert!(route("sw-unknown", true).is_err());
+    let mut changed = proxy.clone();
+    changed["inputPriceCnyPerMillionTokens"] = json!(8);
+    changed["url"] = json!("https://example.org/other");
+    std::fs::write(home.join("config.json"), json!({"swarm":{"modelProxy":{
+        "routes":{"sw-a":changed}
+    }}}).to_string()).unwrap();
+    assert!(route("sw-a", true).is_err(), "must not reset a running admission window");
+    std::fs::write(home.join("config.json"), "{}").unwrap();
+    assert!(route("sw-a", true).is_err());
+    assert_eq!(route("sw-a", false).unwrap(), a);
+    drop(client);
+    assert!(run(&["stop"]).status.success());
+}
+
+#[test]
 fn cli_connect_status_doctor_backup_stop_workflow() {
     let t = TestRoot::new("cli-flow");
     let home = t.config_home();

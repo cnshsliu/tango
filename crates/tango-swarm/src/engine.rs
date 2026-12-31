@@ -266,6 +266,7 @@ pub struct ModelJobMeta {
     pub member_id: String,
     pub host: String,
     pub model: String,
+    pricing: Option<crate::model_proxy::ModelPricing>,
 }
 
 /// In-memory budget reservation held by an in-flight priced model request.
@@ -596,7 +597,7 @@ impl EngineHandle {
 pub fn is_mutating_method(method: &str) -> bool {
     matches!(
         method,
-        "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create"
+        "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create" | "model.route"
     ) || crate::collab::is_write_method(method)
         || crate::memory::is_write_method(method)
         || crate::remote::is_write_method(method)
@@ -674,11 +675,18 @@ impl Engine {
         upgrade_binary: Option<PathBuf>,
         upgrade_check_interval: Duration,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
-        let model_guard = model_proxy
-            .as_ref()
-            .map(|p| p.upstream_guard().map(Arc::new))
-            .transpose()
-            .map_err(|e| crate::lifecycle::ServerError::Store(e.to_string()))?;
+        let mut model_routes = HashMap::new();
+        if let Some(mut proxy) = model_proxy {
+            let mut routes = std::mem::take(&mut proxy.routes);
+            if !proxy.url.is_empty() {
+                routes.insert(String::new(), proxy);
+            }
+            for (key, config) in routes {
+                let guard = config.upstream_guard()
+                    .map_err(|e| crate::lifecycle::ServerError::Store(e.to_string()))?;
+                model_routes.insert(key, (config, Arc::new(guard)));
+            }
+        }
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let handle_shared = shared.clone();
@@ -696,8 +704,7 @@ impl Engine {
                     subscription_limits,
                     backup_keep: backup_keep.max(1),
                     risk_policy,
-                    model_proxy,
-                    model_guard,
+                    model_routes,
                     model_reservations: Vec::new(),
                     max_frame_bytes,
                     engine_tx,
@@ -1018,8 +1025,8 @@ struct EngineCore {
     subscription_limits: SubscriptionLimits,
     backup_keep: usize,
     risk_policy: crate::config::RiskPolicy,
-    model_proxy: Option<crate::config::ModelProxyConfig>,
-    model_guard: Option<Arc<crate::model_proxy::UpstreamGuard>>,
+    // The empty key is the optional legacy route. Exact routes never fall back on failure.
+    model_routes: HashMap<String, (crate::config::ModelProxyConfig, Arc<crate::model_proxy::UpstreamGuard>)>,
     model_reservations: Vec<ModelReservation>,
     max_frame_bytes: usize,
     engine_tx: Sender<EngineMsg>,
@@ -1818,6 +1825,10 @@ impl EngineCore {
                 Ok(BrokerRequestStart::Immediate(value)) => {
                     Handled::Response(Response::ok(id, value))
                 }
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
+            "model.route" => match self.model_route(params) {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
             "model.request" => match self.start_model_request(conn, id, params) {
@@ -2764,7 +2775,7 @@ impl EngineCore {
             JobOutcome::ModelResponse { meta, result } => {
                 self.model_reservations
                     .retain(|reservation| reservation.job_id != job_id);
-                let pricing = self.model_proxy.as_ref().and_then(|p| p.model_pricing());
+                let pricing = meta.pricing;
                 let mut usage_and_cost: Option<(crate::model_proxy::TokenUsage, f64)> = None;
                 let mut usage_missing_reason: Option<String> = None;
                 let checked = match result {
@@ -4345,6 +4356,39 @@ impl EngineCore {
         Ok(BrokerRequestStart::Deferred)
     }
 
+    // Refresh only this ID from the daemon's own trusted config. Neither an IPC
+    // caller nor a worker can supply an endpoint, price, or credential here.
+    fn model_route(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let id = params["swarmId"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("swarmId required"))?;
+        if params["reload"] == true {
+            let cfg = crate::config::SwarmConfig::load_from_home(&crate::paths::tango_home())
+                .map_err(|e| RpcError::invalid_request(e.to_string()))?;
+            let mut default = cfg.model_proxy.unwrap_or_default();
+            let route = std::mem::take(&mut default.routes).remove(id);
+            // Add new projects live, but never reset a running guard, silently
+            // change prices or fall back after removal of an explicit route.
+            let current = self.model_routes.get(id).map(|(p, _)| p);
+            if let (None, Some(new)) = (current, route.as_ref()) {
+                if new.max_response_bytes >= self.max_frame_bytes {
+                    return Err(RpcError::invalid_request("route exceeds running maxFrameBytes"));
+                }
+                let guard = new.upstream_guard().map_err(|e| RpcError::invalid_request(e.to_string()))?;
+                self.model_routes.insert(id.to_owned(), (new.clone(), Arc::new(guard)));
+            } else if current != route.as_ref() || (current.is_none()
+                && self.model_routes.get("").map(|(p, _)| p) != (!default.url.is_empty()).then_some(&default)) {
+                return Err(RpcError::new(ErrorCode::Conflict,
+                    "active model route changed; restart after draining to apply changes"));
+            }
+        }
+        let explicit = self.model_routes.get(id);
+        let (p, _) = explicit.or_else(|| self.model_routes.get(""))
+            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "no modelProxy route for swarm"))?;
+        let target = crate::broker::parse_http_url(&p.url).map_err(RpcError::invalid_request)?;
+        Ok(json!({"swarmId":id, "explicit":explicit.is_some(), "model":p.model,
+            "host":target.host_header, "secretName":p.secret_name}))
+    }
+
     fn start_model_request(
         &mut self,
         conn: &ConnectionHandle,
@@ -4408,7 +4452,9 @@ impl EngineCore {
         let normalized_body = request
             .normalized_body()
             .map_err(|error| RpcError::invalid_request(format!("invalid model body: {error}")))?;
-        let Some(config) = self.model_proxy.clone() else {
+        let explicit_route = self.model_routes.get(&swarm_id);
+        let scoped_only = explicit_route.is_some();
+        let Some((config, guard)) = explicit_route.or_else(|| self.model_routes.get("")).cloned() else {
             return Err(RpcError::new(
                 ErrorCode::Conflict,
                 "model proxy is not configured",
@@ -4482,6 +4528,9 @@ impl EngineCore {
             )
             .optional()
             .map_err(|e| RpcError::new(ErrorCode::Internal, format!("model secret lookup: {e}")))?;
+        if scoped_only && matches!(&secret_row, Some((_, _, None, ..))) {
+            return Err(RpcError::new(ErrorCode::Conflict, "explicit model route requires a swarm-scoped secret"));
+        }
         let Some((source, variable, scoped_swarm, hosts_json, inject_header, inject_format)) =
             secret_row
         else {
@@ -4864,12 +4913,8 @@ impl EngineCore {
             },
         );
         let tx = self.engine_tx.clone();
-        // A single admission window covers every swarm and every retry.
-        let guard = self
-            .model_guard
-            .clone()
-            .expect("configured model proxy has a guard");
         let meta = ModelJobMeta {
+            pricing: config.model_pricing(),
             action_id: action_id.clone(),
             swarm_id,
             task_id,
