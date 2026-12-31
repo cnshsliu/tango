@@ -206,6 +206,310 @@ export function memberTarget(B, scene, x, z) {
   return hit;
 }
 
+export function gestureKey(e, canvas, focus) {
+  if (focus !== canvas || e.target !== canvas || e.defaultPrevented || e.repeat || e.isComposing ||
+      e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return null;
+  return e.code === 'KeyR' ? 'reward' : e.code === 'KeyP' ? 'warning' : null;
+}
+
+// Unlike E, use actual body triangles, not the invisible seat proxy. Include
+// non-pickable furniture in the nearest-hit test, but never the view model.
+export function aimedMember(scene, camera, swarmId) {
+  if (!swarmId) return null;
+  const hit = scene.pickWithRay(camera.getForwardRay(2.5), mesh =>
+    mesh.isEnabled() && mesh.isVisible && mesh.visibility > 0 && !mesh.metadata?.visitor);
+  const memberId = hit?.pickedMesh?.metadata?.agent;
+  return memberId && hit.distance <= 2.5 ? { swarmId, memberId } : null;
+}
+
+const actors = new WeakMap();
+
+// Gesture sounds are synthesized locally. Unlock only on a user keypress.
+export function gestureSounds(scene) {
+  let ctx;
+  function dispose() {
+    ctx?.close().catch(() => {});
+    ctx = null;
+  }
+  scene.onDisposeObservable.addOnce(dispose);
+  function tone(delay, from, to, length, volume) {
+    const osc = ctx.createOscillator(), gain = ctx.createGain(), t = ctx.currentTime + delay;
+    osc.frequency.setValueAtTime(from, t);
+    osc.frequency.exponentialRampToValueAtTime(to, t + length);
+    gain.gain.setValueAtTime(0, t);
+    gain.gain.linearRampToValueAtTime(volume, t + .004);
+    gain.gain.exponentialRampToValueAtTime(.0001, t + length);
+    osc.connect(gain).connect(ctx.destination);
+    osc.onended = () => { osc.disconnect(); gain.disconnect(); };
+    osc.start(t); osc.stop(t + length);
+  }
+  return { dispose, unlock() {
+    if (!globalThis.AudioContext) return;
+    try {
+      ctx ??= new AudioContext();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    } catch { /* silent fallback */ }
+  }, play(kind) {
+    if (ctx?.state !== 'running') return;
+    if (kind === 'reward') {
+      tone(0, 1700, 490, .055, .065);
+      tone(.036, 355, 930, .11, .08);
+    } else {
+      for (let i = 0; i < 3; i++) tone(i*.083, 205-i*19, 53, .16, .24-i*.055);
+      tone(.18, 138, 670, .22, .09);
+    }
+  } };
+}
+
+export function visitorArms(B, scene, camera) {
+  const sounds = gestureSounds(scene);
+  const node = (name, parent) => {
+    const n = new B.TransformNode(name, scene);
+    n.parent = parent;
+    return n;
+  };
+  const rig = node('visitor-arms', camera);
+  function material(color) {
+    const m = new B.StandardMaterial(color, scene);
+    m.diffuseColor = B.Color3.FromHexString(color);
+    m.emissiveColor = m.diffuseColor.scale(.25);
+    m.specularColor = new B.Color3(.12,.12,.12);
+    return m;
+  }
+  const navy = material('#234361'), linen = material('#eee6cf'), skin = material('#c48360'),
+    gold = material('#f4b433'), red = material('#cc412e');
+  function part(parent, mat, shape, x, y, z, w, h, d) {
+    const m = B.MeshBuilder[shape]('visitor-part', {height:1, segments:6, tessellation:16}, scene);
+    m.parent = parent;
+    m.material = mat;
+    m.position.set(x,y,z);
+    m.scaling.set(w,h,d);
+    m.metadata = { visitor:true };
+    m.isPickable = false;
+    m.renderingGroupId = 1;
+    return m;
+  }
+  const hands = [-1,1].map(side => {
+    const wrist = node(side < 0 ? 'visitor-left' : 'visitor-right', rig);
+    const band = (mat,z,width,length) => {
+      part(wrist,mat,'CreateCylinder',0,0,z,width,length,width*.84).rotation.x = Math.PI/2;
+    };
+    band(navy,-.156,.128,.26);
+    band(gold,-.034,.13,.006);
+    band(linen,-.015,.113,.031);
+    band(skin,.014,.088,.034);
+    part(wrist,skin,'CreateSphere',0,0,.063,.109,.063,.112);
+    part(wrist,skin,'CreateSphere',-side*.052,.009,.078,.035,.036,.078).rotation.y = -side*.36;
+    const fingers = [.078,.086,.079,.063].map((length,i) => {
+      const digit = node('finger', wrist);
+      digit.position.set(side*(i-1.5)*.023,0,.092);
+      part(digit,skin,'CreateSphere',0,0,length*.36,.024,.029,length);
+      part(digit,skin,'CreateSphere',0,-.013,length*.79,.022,.025,.039).rotation.x = .69;
+      return digit;
+    });
+    return { wrist, fingers };
+  });
+  const reward = node('reward', hands[1].wrist), warning = node('warning', hands[1].wrist);
+  for (const prop of [reward, warning]) {
+    prop.position.set(-.035,0,.1);
+    prop.rotation.z = .56;
+  }
+  const cylinder = (parent, mat, y, d, h) => part(parent,mat,'CreateCylinder',0,y,0,d,h,d);
+  cylinder(reward,red,.042,.09,.18);
+  for (const y of [-.04,.024,.125,.179]) cylinder(reward,gold,y,y > .13 ? .044 : .092,.006);
+  part(reward,red,'CreateSphere',0,.131,0,.09,.062,.09);
+  cylinder(reward,red,.165,.04,.05);
+  const cap = node('bottle-cap', reward);
+  cylinder(cap,gold,.195,.047,.026);
+  const label = material('#fff4ca');
+  label.name = '金鸿特饮';
+  if (typeof document !== 'undefined') {
+    const tex = new B.DynamicTexture(label.name,{width:256,height:320},scene,true);
+    const c = tex.getContext();
+    c.fillStyle = '#b61625'; c.fillRect(0,0,256,320);
+    c.strokeStyle = '#ffcb52'; c.lineWidth = 9; c.strokeRect(5,5,246,310);
+    c.textAlign = 'center'; c.fillStyle = '#ffdf75';
+    c.font = 'bold 109px sans-serif'; c.fillText('金鸿',128,144);
+    c.font = 'bold 80px sans-serif'; c.fillText('特饮',128,250);
+    tex.update(true);
+    label.diffuseTexture = tex;
+    label.emissiveColor = B.Color3.Black();
+  }
+  part(reward,label,'CreatePlane',0,.076,-.046,.078,.096,1);
+
+  cylinder(warning,navy,.037,.045,.22);
+  for (const y of [-.068,.112]) cylinder(warning,gold,y,.061,.019);
+  const bulb = node('inflatable',warning);
+  bulb.position.y = .124;
+  part(bulb,red,'CreateSphere',0,.127,0,.179,.292,.179);
+  for (let row=0; row<3; row++) for (let j=0; j<6; j++) {
+    const a = (j + row*.5)*Math.PI/3, r = row === 1 ? .088 : .076;
+    part(bulb,gold,'CreateSphere',r*Math.sin(a),.054+row*.073,r*Math.cos(a),.058,.056,.058);
+  }
+  part(bulb,gold,'CreateSphere',0,.271,0,.065,.052,.065);
+
+  // A single bottle changes parents at contact; no extra per-seat props.
+  const bottleMeshes = reward.getChildMeshes();
+  let receiver, reacting, drinkTime, bounceTime, popped;
+  function stowBottle() {
+    receiver = null;
+    reward.setEnabled(false);
+    reward.parent = hands[1].wrist;
+    reward.position.set(-.035,0,.1);
+    reward.rotation.set(0,0,.56);
+    cap.setEnabled(true);
+    cap.position.y = cap.rotation.y = 0;
+    for (const mesh of bottleMeshes) mesh.renderingGroupId = 1;
+  }
+  function react(dt, reduced) {
+    if (reacting) {
+      bounceTime += dt;
+      const kick = reduced ? 0 : Math.exp(-7*bounceTime)*Math.cos(23*bounceTime);
+      reacting.body.rotation.z = .24*kick;
+      reacting.head.rotation.z -= .45*kick;
+      reacting.armR.rotation.x -= .8*Math.abs(kick);
+      if (bounceTime > .72 || !reacting.root.isEnabled()) {
+        reacting.body.rotation.z = 0;
+        reacting = null;
+      }
+    }
+    if (!receiver) return;
+    drinkTime += dt;
+    const p = receiver, t = drinkTime;
+    if (t >= 1.55 || !p.root.isEnabled()) return stowBottle();
+    const twist = Math.min(1,t/.35), sip = Math.max(0,Math.min(1,(t-.36)*3,(1.48-t)*3));
+    cap.rotation.y = twist*5;
+    cap.position.y = twist**4*.045;
+    if (!popped && t >= .35) {
+      popped = true;
+      cap.setEnabled(false);
+      sounds.play('reward');
+    }
+    const lift = Math.min(1,(1.55-t)*4);
+    p.armL.rotation.x = -(.2+.33*sip)*lift;
+    p.elbowL.rotation.x = -(.24+.72*sip)*lift;
+    p.elbowR.rotation.x = -1.5*Math.sin(Math.PI*twist);
+    p.armR.rotation.y = -.72*Math.sin(Math.PI*twist);
+    p.head.rotation.x = -.1-(reduced ? .09 : .21)*sip;
+    p.head.rotation.y *= 1-sip;
+    p.armL.rotation.y = -.13*sip;
+    reward.position.copyFrom(p.handL.position);
+    // Counter the elbow lift, then tip the neck back to the mouth.
+    reward.rotation.x = -p.armL.rotation.x-p.elbowL.rotation.x-1.15*sip;
+  }
+
+  // Lower -> draw -> present -> transfer or rebound -> lower -> empty.
+  let pending, held, phase, dip, elapsed, stride = 0;
+  function equip(kind) {
+    held = kind;
+    if (!receiver) reward.setEnabled(kind === 'reward');
+    warning.setEnabled(kind === 'warning');
+  }
+  function reset() {
+    const cancelled = !!pending;
+    stowBottle();
+    if (reacting) reacting.body.rotation.z = 0;
+    reacting = null;
+    sounds.dispose();
+    equip(null);
+    pending = null;
+    phase = 'idle';
+    dip = elapsed = 0;
+    return cancelled;
+  }
+  function tick(dt, aspect, walking, reduced, aim) {
+    let action;
+    if (pending) {
+      const hit = aim();
+      if (!hit || hit.swarmId !== pending.swarmId || hit.memberId !== pending.memberId || hit.taskId !== pending.taskId) {
+        action = pending = null;
+        phase = 'lower';
+      }
+    }
+    if (phase === 'lower') {
+      dip = Math.min(1,dip + dt*5);
+      if (dip === 1) {
+        equip(pending?.kind);
+        phase = 'raise';
+      }
+    } else if (phase === 'raise') {
+      dip = Math.max(0,dip - dt*5);
+      if (!dip) {
+        phase = held ? 'present' : 'idle';
+        elapsed = 0;
+      }
+    } else if (phase === 'present') {
+      elapsed += dt;
+      if (elapsed >= .32) {
+        const person = actors.get(scene)?.get(pending.memberId);
+        action = person?.root.isEnabled() ? pending : null;
+        pending = null;
+        elapsed = 0;
+        if (!action) phase = 'lower';
+        else if (held === 'warning') {
+          phase = 'bounce';
+          if (reacting) reacting.body.rotation.z = 0;
+          reacting = person;
+          bounceTime = -dt;
+          sounds.play('warning');
+        } else {
+          phase = 'return';
+          held = null;
+          receiver = person;
+          drinkTime = -dt;
+          popped = false;
+          reward.parent = person.elbowL;
+          reward.rotation.z = 0;
+          for (const mesh of bottleMeshes) mesh.renderingGroupId = 0;
+        }
+      }
+    } else if (phase === 'bounce') {
+      elapsed += dt;
+      if (pending && elapsed >= .16) {
+        phase = 'present';
+        elapsed = .1;
+      } else if (elapsed >= .55) phase = 'lower';
+    } else if (phase === 'return') {
+      elapsed += dt;
+      if (elapsed >= .28) phase = 'idle';
+    }
+    react(dt,reduced);
+    const present = phase === 'present', bounce = phase === 'bounce';
+    const spring = bounce && !reduced ? Math.cos(elapsed*32)*Math.exp(-9*elapsed) : 0;
+    bulb.scaling.set(1+.19*spring,1-.38*spring,1+.19*spring);
+    bulb.rotation.z = .24*spring;
+    const swing = held === 'warning' && present ? Math.max(0,(elapsed-.1)/.22) : 0;
+    const strike = bounce ? Math.exp(-elapsed*15) : swing*swing;
+    const reach = present ? (held === 'warning' ? strike : elapsed/.32) :
+      phase === 'return' ? 1-elapsed/.28 : strike;
+    stride += walking ? dt*10 : 0;
+    const sway = walking && !reduced ? Math.sin(stride) : 0;
+    const breath = reduced ? 0 : .005*Math.sin(performance.now()*.002);
+    hands.forEach(({wrist,fingers}, i) => {
+      const side = i ? 1 : -1, grip = i && held, drop = i*dip*dip*(3-2*dip);
+      const extend = i*reach*(reduced ? .5 : 1);
+      const club = i && held === 'warning';
+      const wind = club && !reduced ? (present ? Math.min(1,elapsed*10)*(1-strike) :
+        bounce ? Math.sin(Math.min(Math.PI,elapsed*9)) : 0) : 0;
+      wrist.position.set(side*Math.min(.316,aspect*.155)*(grip ? .79 : 1)*(1-.55*extend),
+        (grip ? -.15 : -.221) + breath + side*.009*sway - drop*.73 + .09*wind + .095*extend,
+        .47 + side*.019*sway + extend*.23);
+      wrist.rotation.set(club ? .38-.46*wind+extend*.72-.1*spring : grip ? -.08 : .19,
+        -side*Math.min(.42,aspect*.26)*(1-.45*extend), -side*.56);
+      fingers.forEach((f,j) => { f.rotation.x = grip ? 1.38 : .32 + j*.09; });
+    });
+    return action;
+  }
+  reset();
+  tick(0,1,false,true);
+  return { tick, reset, sounds, visible: value => rig.setEnabled(value), start(kind, lock) {
+    if (pending?.kind === kind || (receiver && kind === 'reward')) return false;
+    pending = { ...lock, kind };
+    if (phase !== 'bounce' || kind !== 'warning') phase = 'lower';
+    return true;
+  } };
+}
+
 export function canStand(room, x, z) {
   return Math.abs(x) < room.width / 2 - 0.4 && Math.abs(z) < room.depth / 2 - 0.4 &&
     !room.obstacles.some(o => x > o.x1 - 0.16 && x < o.x2 + 0.16 && z > o.z1 - 0.16 && z < o.z2 + 0.16);
@@ -1758,6 +2062,7 @@ export function buildRoom(B, scene, options = {}) {
         else for (const part of parts) part.parent = joint;
       }
     }
+    for (const mesh of root.getChildMeshes()) mesh.metadata.agent = desk.identity;
     const beacon = own(B.MeshBuilder.CreateBox('hq_signal_' + index,
       { width: 0.46, height: 0.024, depth: 0.094 }, scene));
     beacon.position.set(dx, 1.832, dz + 0.05);
@@ -2501,7 +2806,8 @@ export function buildRoom(B, scene, options = {}) {
   buildCity();
   buildBoardFrames();
 
-  const persons = [];
+  const persons = [], byMember = new Map();
+  actors.set(scene, byMember);
   for (let i = 0; i < desks.length; i++) {
     const desk = desks[i];
     const dx = desk.x, dz = desk.z;
@@ -2515,7 +2821,9 @@ export function buildRoom(B, scene, options = {}) {
     addBox(M.metalBlack, 0.17, 0.35, 0.1, dx, 0.88, dz + 0.09);
     addBox(M.metalBlack, 0.55, 0.04, 0.29, dx, 0.765, dz);
     buildChair(dx - 0.57, dz - 0.64, i + 1);
-    persons.push(makePerson(desk, i, dx, dz));
+    const person = makePerson(desk, i, dx, dz);
+    persons.push(person);
+    byMember.set(desk.identity, person);
   }
 
   for (const { x, z, meeting, approval, label } of opt.stations || []) {
@@ -2737,6 +3045,7 @@ export function buildRoom(B, scene, options = {}) {
       p.armR.rotation.x = -(w * 0.012 + 0.004 * Math.sin(ph * 0.9 + 0.8));
       p.armL.rotation.z = 0.012 * Math.sin(ph * 1.1);
       p.armR.rotation.z = -0.012 * Math.sin(ph * 1.1 + 0.5);
+      p.armL.rotation.y = p.armR.rotation.y = 0;
       p.handL.position.y = p.handLBaseY + liftL * 0.15;
       p.handR.position.y = p.handRBaseY + liftR * 0.15;
 

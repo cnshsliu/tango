@@ -145,7 +145,7 @@ export function openActivity(rpc, id) {
     const added = [];
     for (const e of page.rows) {
       if (head && e.seq <= head) break;
-      const p = e.payload, mid = p.memberId || p.actor?.id || e.actor?.id;
+      const p = e.payload, mid = p.memberId || (p.intent === 'reply' ? p.senderMemberId : p.recipientMemberId) || p.actor?.id || e.actor?.id;
       const time = new Date(e.occurredAtMs);
       const meta = [`#${e.seq}`, Number.isFinite(+time) ? clock.format(time) : '时间未知', e.kind,
         members.get(mid)?.name, mid, tasks.get(p.taskId)?.title, p.taskId, e.eventId];

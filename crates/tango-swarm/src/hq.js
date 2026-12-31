@@ -1,7 +1,8 @@
 import * as B from '/hq-engine.js';
-import { buildRoom, deskSignal, qualitySampler, officeLayout, canStand, memberTarget, monitorUpload, cacheOpaqueRoom, fitMonitorLine } from '/hq-scene.js';
+import { buildRoom, deskSignal, qualitySampler, officeLayout, canStand, memberTarget, monitorUpload, cacheOpaqueRoom, fitMonitorLine,
+  gestureKey, visitorArms, aimedMember } from '/hq-scene.js';
 import { team, destinations, cleanText, taskReport, taskStatusLabel, computerReport, auditSummary } from '/hq-data.js';
-import { openOwner } from '/owner.js';
+import { openOwner, gestureArgs } from '/owner.js';
 import { openConsole, canRetry, openActivity } from '/hq-console.js';
 
 const $ = (id) => document.getElementById(id),
@@ -45,7 +46,7 @@ async function rpc(method, params = {}) {
   });
   if (res.status === 401) throw Error('请先登录本机 Swarm Dashboard，再打开 Tango HQ。');
   const data = await res.json();
-  if (!data.ok) throw Error(data.error?.message || 'Runtime 不可用');
+  if (!data.ok) throw Object.assign(Error(data.error?.message || 'Runtime 不可用'), { rejected: !!data.error });
   return data.result;
 }
 const keys = new Set(),
@@ -83,7 +84,11 @@ function route() {
     ref,
   };
 }
+function cancelGesture() {
+  if (room?.arms.reset()) feedback('动作已取消 · 未发送');
+}
 function unlock() {
+  cancelGesture();
   drag = null;
   keys.clear();
   if (document.pointerLockElement === canvas) document.exitPointerLock();
@@ -542,7 +547,7 @@ function build(r, layout) {
   camera.minZ = 0.04;
   camera.fov = 1.04;
   camera.inputs.clear();
-  room = { id: r.id, kind: r.kind, layout, update: [], sample: qualitySampler(),
+  room = { id: r.id, kind: r.kind, layout, update: [], sample: qualitySampler(), arms: visitorArms(B, scene, camera),
     ...officeLayout(roster, i => roster[i]?.signal || 'away') };
   const { desks, depth } = room;
   document.body.classList.toggle('crowded', desks.length >= 16);
@@ -973,11 +978,54 @@ $('manage').onclick = manage;
 document
   .querySelectorAll('[data-dismiss]')
   .forEach((b) => (b.onclick = () => b.closest('dialog').close()));
+let feedbackTimer, sending = false, muted = false;
+function feedback(text) {
+  clearTimeout(feedbackTimer);
+  $('gesture').textContent = text;
+  feedbackTimer = setTimeout(() => { $('gesture').textContent = ''; }, 4500);
+}
+function gestureTarget() {
+  if (!room || overhead || turn || lastPath !== current() || document.hidden ||
+      document.activeElement !== canvas || document.querySelector('dialog[open]')) return null;
+  const lock = aimedMember(scene, camera, room.id);
+  const m = lock && roster.find(m => m.memberId === lock.memberId);
+  if (!m || m.signal === 'away') return null;
+  if (room.id !== DEMO && ($('live').dataset.state !== 'live' || !navigator.onLine ||
+      !m.active || !m.task?.taskId || deskSignal(m, Date.now()) === 'away')) return null;
+  return { ...lock, taskId: m.task?.taskId };
+}
+async function deliverGesture(action) {
+  const { swarmId, memberId, kind } = action;
+  const label = kind === 'reward' ? '奖励' : '警告';
+  const name = roster.find(m => m.memberId === memberId).name;
+  if (swarmId === DEMO) return feedback(`演示 · ${label} ${name} · 未发送`);
+  const source = room;
+  let args;
+  try {
+    args = gestureArgs(bundles.get(swarmId), action, gestureTarget());
+  } catch (e) { return feedback(`未发送 · ${e.message}`); }
+  sending = true;
+  try {
+    feedback(`${label} ${name} · 动作完成，发送中`);
+    const result = await rpc('message.direct', args);
+    if (!result?.messageId) throw Error('缺少消息 ID');
+    const status = result.duplicate ? '重复请求，未重发' : result.count > 1 ? `已合并 ×${result.count}` : '已入队';
+    if (room === source) feedback(`${label} ${name} · ${status} ${result.messageId} · 私聊查看回执`);
+  } catch (e) {
+    if (room === source) feedback(`${label} ${name} · ${e.rejected ? '发送失败' : '未确认发送，请核对私聊记录'} · ${e.message}`);
+  } finally {
+    sending = false;
+  }
+}
+canvas.onblur = cancelGesture;
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelGesture(); });
 document.onpointerlockchange = () => {
+  if (!document.pointerLockElement) cancelGesture();
   $('walk').textContent = document.pointerLockElement ? '漫游中' : '进入漫游';
   keys.clear();
 };
 window.onblur = () => {
+  cancelGesture();
   drag = null;
   keys.clear();
   clearHover();
@@ -1004,6 +1052,23 @@ window.onkeydown = (e) => {
       unlock();
       $('map').focus();
     } else showDirectory(true);
+    return;
+  }
+  if (e.code === 'KeyB' && !e.shiftKey && e.target === canvas && room) {
+    muted = !muted;
+    if (muted) room.arms.sounds.dispose();
+    else room.arms.sounds.unlock();
+    return feedback(muted ? '动作音效已静音 · B 恢复' : '动作音效已开启 · B 静音');
+  }
+  const kind = gestureKey(e, canvas, document.activeElement);
+  if (kind && room && !overhead && !turn && !sending) {
+    const lock = gestureTarget();
+    if (!lock) return feedback('请对准 2.5 米内无遮挡、有当前任务的在线成员');
+    if (lock.swarmId !== DEMO) lock.idempotencyKey = crypto.randomUUID();
+    if (!room.arms.start(kind, lock)) return;
+    if (!muted) room.arms.sounds.unlock();
+    const name = roster.find(m => m.memberId === lock.memberId).name;
+    feedback(`${kind === 'reward' ? '奖励' : '警告'} ${name} · 保持瞄准 · Esc 取消`);
     return;
   }
   if (e.code === 'KeyM') {
@@ -1042,7 +1107,7 @@ function frame() {
   const next = room.sample(now, scale);
   if (next !== scale) engine.setHardwareScalingLevel(next);
   const dt = Math.min(0.06, engine.getDeltaTime() / 1000),
-    p = camera.position;
+    p = camera.position, oldX = p.x, oldZ = p.z;
   if (turn) {
     const t = reduced.matches ? 1 : Math.min(1, (now - turn.start) / 300);
     B.Vector3.LerpToRef(turn.from, turn.to, 1 - (1 - t) ** 3, camera.rotation);
@@ -1062,6 +1127,13 @@ function frame() {
   }
   room.locate?.();
   room.tick(reduced.matches ? 0 : now / 1000);
+  room.arms.visible(!overhead);
+  if (!overhead) {
+    const action = room.arms.tick(dt, engine.getAspectRatio(camera), oldX !== p.x || oldZ !== p.z,
+      reduced.matches, gestureTarget);
+    if (action) deliverGesture(action);
+    else if (action === null) feedback('目标已改变 · 未发送');
+  }
   scene.render();
   // Static hit volumes: re-pick only when the view, signal or pointer changes.
   const key = [p.x, p.y, p.z, camera.rotation.x, camera.rotation.y, hover, !!turn, lastPath].join('/');

@@ -13866,7 +13866,8 @@ fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let rows = list_rows(
         conn,
         "SELECT id,task_id,sender_member_id,recipient_member_id,group_name,intent,correlation_id,\
-         payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms, \
+         CASE WHEN sender_member_id='owner:' || swarm_id THEN json_remove(payload_json,'$.mergedKeys') \
+              ELSE payload_json END,priority,idempotency_key,status,created_at_ms,expires_at_ms, \
          CASE WHEN sender_member_id='owner:' || swarm_id THEN CASE \
            WHEN status='processed' AND EXISTS (SELECT 1 FROM messages reply \
              WHERE reply.swarm_id=messages.swarm_id AND reply.recipient_member_id=messages.sender_member_id \

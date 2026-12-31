@@ -13,31 +13,46 @@ pub(super) fn queue(tx: &Transaction<'_>, params: &Value, now: i64) -> Result<(V
     let swarm = req_str(p, "swarmId")?;
     let member = req_str(p, "recipientMemberId")?;
     let kind = req_str(p, "kind")?;
-    let text = req_str(p, "text")?;
     let key = req_str(p, "idempotencyKey")?;
+    let feedback = match kind {
+        "reward" => Some("【HQ 奖励】送你一瓶金鸿特饮饮料！工作做得好，感谢你的投入，建议继续保持当前方法。"),
+        "warning" => Some("【HQ 警告】请检查任务目标和验收要求，反思偏差及其原因，明确给出纠正措施。请在当前任务范围内回复。"),
+        _ => None,
+    };
+    let text = match feedback {
+        Some(_) if p.contains_key("text") => return Err(invalid("HQ feedback uses fixed text")),
+        Some(text) => text,
+        None => req_str(p, "text")?,
+    };
     let task = match p.get("taskId") {
         None | Some(Value::Null) => None,
         _ => Some(req_str(p, "taskId")?),
     };
     let (intent, priority) = match kind {
         "chat" => ("notification", 0),
+        "reward" | "warning" if task.is_some() => ("notification", 0),
         "supplement" if task.is_some() => ("request", 1),
         "steer" if task.is_some() => ("request", 2),
-        _ => return Err(invalid("expected chat or a task-scoped supplement or steer")),
+        _ => return Err(invalid("expected chat or task-scoped reward, warning, supplement or steer")),
     };
     if text.len() > 4096 || key.len() > 128 {
         return Err(invalid("direct message or key too long"));
     }
     validate_member_in_swarm(tx, swarm, member)?;
     let sender = owner(swarm);
-    let payload = json!({"kind":kind,"text":text}).to_string();
-    let existing: Option<(String, bool)> = tx.query_row(
-        "SELECT id, sender_member_id IS ?3 AND recipient_member_id IS ?4 AND task_id IS ?5 AND payload_json=?6
-         FROM messages WHERE swarm_id=?1 AND idempotency_key=?2",
-        params![swarm,key,sender,member,task,payload], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(internal)?;
-    if let Some((id, same)) = existing {
+    let mut payload = json!({"kind":kind,"text":text});
+    // Merged impacts retain their own retry keys even after consumption or restart.
+    let existing: Option<(String, bool, Option<i64>)> = tx.query_row(
+        "SELECT id, sender_member_id IS ?3 AND recipient_member_id IS ?4 AND task_id IS ?5
+             AND json_remove(payload_json,'$.count','$.mergedKeys')=?6, json_extract(payload_json,'$.count')
+         FROM messages WHERE swarm_id=?1 AND (idempotency_key=?2 OR
+             (sender_member_id=?3 AND EXISTS (SELECT 1 FROM json_each(payload_json,'$.mergedKeys') WHERE value=?2)))",
+        params![swarm,key,sender,member,task,payload.to_string()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(internal)?;
+    if let Some((id, same, count)) = existing {
         if !same { return Err(conflict("message key already used")); }
-        return Ok((json!({"messageId":id,"duplicate":true}), vec![]));
+        let mut result = json!({"messageId":id,"duplicate":true});
+        if let Some(n) = count { result["count"] = json!(n); }
+        return Ok((result, vec![]));
     }
     if !matches!(swarm_state(tx, swarm)?.0.as_str(), "created"|"running"|"paused") {
         return Err(conflict("swarm is closed"));
@@ -46,7 +61,39 @@ pub(super) fn queue(tx: &Transaction<'_>, params: &Value, now: i64) -> Result<(V
         let assigned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE swarm_id=?1 AND id=?2 AND assignee_member_id=?3 AND (status IN ('assigned','in_progress') OR (status='paused' AND ?4!='steer')))", params![swarm,task,member,kind], |r| r.get(0)).map_err(internal)?;
         if !assigned { return Err(conflict("task is not assigned to this recipient")); }
     }
-    enqueue(tx, swarm, member, task, kind, intent, priority, key, &payload, now)
+    if feedback.is_some() {
+        validate_broker_lease(tx, &json!({}), swarm, member, task, now)?;
+        let online: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM swarm_members WHERE swarm_id=?1 AND id=?2
+             AND status NOT IN ('paused','stopped') AND last_heartbeat_ms BETWEEN ?3 AND ?4)",
+            params![swarm,member,now-30_000,now], |r| r.get(0)).map_err(internal)?;
+        if !online { return Err(conflict("HQ recipient offline")); }
+        // Single Engine writer: merge only while queued. Never transfer an earlier
+        // delivery/read/reply receipt to a new gesture.
+        let merged: Option<(String, i64)> = tx.query_row(
+            "UPDATE messages SET payload_json=json_set(payload_json,
+                 '$.mergedKeys[#]',?7,'$.count',json_extract(payload_json,'$.count')+1)
+             WHERE id=(SELECT id FROM messages WHERE swarm_id=?1 AND sender_member_id=?2
+                 AND recipient_member_id=?3 AND task_id=?4 AND status='queued'
+                 AND json_extract(payload_json,'$.kind')=?5 AND created_at_ms BETWEEN ?6 AND ?8
+                 ORDER BY created_at_ms DESC,rowid DESC LIMIT 1)
+             RETURNING id,json_extract(payload_json,'$.count')",
+            params![swarm,sender,member,task,kind,now-3000,key,now], |r| Ok((r.get(0)?,r.get(1)?)))
+            .optional().map_err(internal)?;
+        if let Some((id,count)) = merged {
+            let event = NewEvent::new("message.merged", json!({"swarmId":swarm,"taskId":task,
+                "senderMemberId":sender,"recipientMemberId":member,"messageId":id,"kind":kind,"count":count}));
+            return Ok((json!({"messageId":id,"duplicate":false,"count":count}), vec![event]));
+        }
+        payload["count"] = json!(1);
+        payload["mergedKeys"] = json!([]);
+    }
+    let (mut result, mut events) = enqueue(tx, swarm, member, task, kind, intent, priority, key, &payload.to_string(), now)?;
+    if feedback.is_some() {
+        result["count"] = json!(1);
+        events[0].payload["count"] = json!(1);
+    }
+    Ok((result, events))
 }
 
 pub(super) fn enqueue(tx: &Transaction<'_>, swarm: &str, member: &str, task: Option<&str>, kind: &str, intent: &str, priority: i64, key: &str, payload: &str, now: i64) -> Result<(Value, Vec<NewEvent>), RpcError> {
@@ -68,7 +115,8 @@ pub(crate) fn inject(conn: &Connection, swarm: &str, member: &str, task: &str, k
     let ids = snapshot.map(|s| parse_json(&s)["directIds"].to_string());
     // The worker's local history lacks proxy-injected mail. Fill spare slots with
     // recent supplements, keeping fresh mail first and approved ID order stable.
-    let rows = list_rows(conn, "SELECT m.id,m.payload_json FROM messages m
+    // Keep approval snapshots byte-stable when the UI merges another impact.
+    let rows = list_rows(conn, "SELECT m.id,json_remove(m.payload_json,'$.count','$.mergedKeys') FROM messages m
         LEFT JOIN json_each(?5) snapshot ON snapshot.value=m.id
         WHERE m.swarm_id=?1 AND m.recipient_member_id=?2 AND m.sender_member_id=?3
         AND (m.task_id IS NULL OR m.task_id=?4 OR json_extract(m.payload_json,'$.threadId') IS NOT NULL)
@@ -92,10 +140,10 @@ pub(crate) fn inject(conn: &Connection, swarm: &str, member: &str, task: &str, k
     Ok(rows.iter().filter_map(|row|row["messageId"].as_str().map(str::to_owned)).collect())
 }
 
-fn delivered(tx: &Transaction<'_>, ids: &[String], swarm: &str, member: &str, action: &str, events: &mut Vec<NewEvent>) -> Result<(), StoreError> {
+fn delivered(tx: &Transaction<'_>, ids: &[String], swarm: &str, member: &str, task: &str, action: &str, events: &mut Vec<NewEvent>) -> Result<(), StoreError> {
     for id in ids {
         if tx.execute("UPDATE messages SET status='delivered' WHERE id=?1 AND status='queued'",[id])? == 1 {
-            events.push(NewEvent::new("message.delivered",json!({"swarmId":swarm,"recipientMemberId":member,"messageId":id,"actionId":action})));
+            events.push(NewEvent::new("message.delivered",json!({"swarmId":swarm,"taskId":task,"recipientMemberId":member,"messageId":id,"actionId":action})));
         }
     }
     Ok(())
@@ -128,11 +176,11 @@ pub(crate) fn consumed(tx: &Transaction<'_>, meta: &crate::engine::ModelJobMeta,
     let member = &meta.member_id;
     let fence = json!({"leaseId":meta.lease_id,"fencingToken":meta.fencing_token});
     if validate_broker_lease(tx,&fence,swarm,member,Some(&meta.task_id),now).is_err() { return Ok(()); }
-    delivered(tx,&meta.direct_ids,swarm,member,&meta.action_id,events)?;
+    delivered(tx,&meta.direct_ids,swarm,member,&meta.task_id,&meta.action_id,events)?;
     let Some(text) = assistant(sse) else { return Ok(()); };
     for id in &meta.direct_ids {
         if tx.execute("UPDATE messages SET status='processed' WHERE id=?1 AND status='delivered'",[id])? == 1 {
-            events.push(NewEvent::new("message.read",json!({"swarmId":swarm,"recipientMemberId":member,"messageId":id,"actionId":meta.action_id})));
+            events.push(NewEvent::new("message.read",json!({"swarmId":swarm,"taskId":meta.task_id,"recipientMemberId":member,"messageId":id,"actionId":meta.action_id})));
         }
         let prefix = format!("TANGO_REPLY {id} ");
         let Some(answer) = text.lines().filter_map(|l|l.strip_prefix(&prefix)).map(str::trim).find(|s|!s.is_empty() && s.len()<=4096) else { continue; };

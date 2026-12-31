@@ -147,7 +147,14 @@
         left: 50%;
         transform: translateX(-50%);
       }
+      #gesture:not(:empty) {
+        position: fixed;
+        top: 56%; left: 50%; transform: translateX(-50%);
+        pointer-events: none; background: var(--glass);
+        padding: 6px 12px; border-radius: 8px; overflow-wrap: anywhere;
+      }
       #reticle {
+        transform: translate(-50%, -50%);
         top: 50%;
         width: 8px;
         height: 8px;
@@ -703,7 +710,7 @@
         <span>● 工作中</span><span>● 等待</span><span>● 离线</span><span>▲ 你</span>
       </div>
     </aside>
-    <div id="reticle"></div>
+    <div id="reticle"></div><div id="gesture" role="status"></div>
     <button id="notice" hidden></button><button id="aim"></button>
     <div id="error" role="alert"></div>
     <footer>
