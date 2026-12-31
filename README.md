@@ -156,6 +156,7 @@ can embed.
 - **[docs/reference.md](docs/reference.md)** — the complete reference: every CLI flag and
   subcommand, tool, config key, hook event, serve command and frame, env var and key action.
 - **[docs/gateways.md](docs/gateways.md)** — gateway keys, live catalogs, pricing tiers.
+- **[产品方向与后续开发路线](docs/product-direction.md)** — durable priorities and product decisions; a roadmap, not a feature claim. This is the first place to reload direction after long or compacted sessions.
 - **[Release workflow](docs/release-workflow.md)** — build locally, prepare versions and check all three lockfiles.
 - **`docs/releases/`** — release notes; `AGENTS.md` — what agents working on this repo must know.
 
