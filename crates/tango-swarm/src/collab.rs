@@ -122,6 +122,8 @@ pub fn is_read_method(method: &str) -> bool {
             | "coordinator.status"
             | "approval.list"
             | "budget.status"
+            | "cost.attribution"
+            | "resource.cleanupCheck"
             | "audit.query"
             | "audit.export"
             | "deliverable.list"
@@ -744,6 +746,8 @@ pub fn query(
         "delegation.lineage" => delegation_lineage(conn, params),
         "resource.status" => resource_status(conn, params),
         "resource.quotas" => resource_quotas(conn),
+        "cost.attribution" => cost_attribution(conn, params),
+        "resource.cleanupCheck" => resource_cleanup_check(conn, root, params),
         "archive.list" => {
             let archives = crate::archive::list_archives(root)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, format!("archive list: {e}")))?;
@@ -8292,6 +8296,152 @@ fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError
     }))
 }
 
+fn cost_attribution(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let (budget, ledger_spent): (f64, f64) = conn.query_row(
+        "SELECT budget_cny,spent_cny FROM swarms WHERE id=?1", params![swarm_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional().map_err(internal)?
+      .ok_or_else(|| not_found("swarm not found"))?;
+    let member_names: HashMap<String, (String,String)> = {
+        let mut stmt = conn.prepare("SELECT id,name,role FROM swarm_members WHERE swarm_id=?1").map_err(internal)?;
+        let mapped = stmt.query_map(params![swarm_id], |r| Ok((r.get::<_,String>(0)?,(r.get::<_,String>(1)?,r.get::<_,String>(2)?))))
+            .map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        mapped.into_iter().collect()
+    };
+    let mut by_member: HashMap<String, (f64,i64)> = HashMap::new();
+    let mut by_model: HashMap<String, (f64,i64)> = HashMap::new();
+    let mut by_task: HashMap<String, (f64,i64)> = HashMap::new();
+    let mut total = 0.0;
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(json_extract(payload_json,'$.taskId'),''), \
+                COALESCE(json_extract(payload_json,'$.memberId'),''), \
+                COALESCE(json_extract(payload_json,'$.model'), CASE WHEN json_extract(payload_json,'$.kind')='model' THEN 'unreported-model' ELSE COALESCE(json_extract(payload_json,'$.kind'),'unknown') END), \
+                SUM(CAST(json_extract(payload_json,'$.amountCny') AS REAL)), COUNT(*) \
+         FROM events WHERE kind='cost.recorded' AND swarm_id=?1 GROUP BY 1,2,3",
+    ).map_err(internal)?;
+    let aggregated = stmt.query_map(params![swarm_id], |r| Ok((
+        r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+        r.get::<_,f64>(3)?, r.get::<_,i64>(4)?,
+    ))).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+    for (task, member, model, amount, count) in aggregated {
+        total += amount;
+        let em = by_member.entry(member).or_insert((0.0,0)); em.0 += amount; em.1 += count;
+        let eo = by_model.entry(model).or_insert((0.0,0)); eo.0 += amount; eo.1 += count;
+        if !task.is_empty() { let et = by_task.entry(task).or_insert((0.0,0)); et.0 += amount; et.1 += count; }
+    }
+    let member_rows: Vec<Value> = by_member.into_iter().map(|(id,(amount,count))| {
+        let (name,role)=member_names.get(&id).cloned().unwrap_or(("".into(),"".into()));
+        json!({"memberId":id,"name":name,"role":role,"amountCny":amount,"charges":count})
+    }).collect();
+    let model_rows: Vec<Value> = by_model.into_iter().map(|(model,(amount,count))| json!({
+        "model":model,"amountCny":amount,"charges":count
+    })).collect();
+    let task_rows: Vec<Value> = by_task.into_iter().map(|(id,(amount,count))| json!({
+        "taskId":id,"amountCny":amount,"charges":count
+    })).collect();
+    let trend: Vec<Value> = {
+        let mut stmt = conn.prepare(
+            "SELECT CAST(occurred_at_ms/3600000 AS INTEGER)*3600000 AS bucket, \
+                    SUM(CAST(json_extract(payload_json,'$.amountCny') AS REAL)), COUNT(*) \
+             FROM events WHERE kind='cost.recorded' AND swarm_id=?1 \
+             GROUP BY bucket ORDER BY bucket DESC LIMIT 48",
+        ).map_err(internal)?;
+        let mut v = stmt.query_map(params![swarm_id], |r| Ok(json!({
+            "bucketStartMs":r.get::<_,i64>(0)?,"amountCny":r.get::<_,f64>(1)?,"charges":r.get::<_,i64>(2)?
+        }))).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        v.reverse(); v
+    };
+    let alerts: Vec<Value> = {
+        let mut stmt = conn.prepare(
+            "SELECT occurred_at_ms,payload_json FROM events WHERE kind='cost.alert' AND swarm_id=?1 \
+             ORDER BY seq DESC LIMIT 10",
+        ).map_err(internal)?;
+        let v = stmt.query_map(params![swarm_id], |r| {
+            let at: i64 = r.get(0)?;
+            let raw: String = r.get(1)?;
+            Ok(json!({"atMs":at,"payload":serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null)}))
+        }).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        v
+    };
+    Ok(json!({
+        "swarmId":swarm_id,"budgetCny":budget,"budgetUnlimited":budget<=0.0,
+        "ledgerSpentCny":ledger_spent,"attributedSpentCny":total,
+        "attributionNote":"sums recorded cost.recorded events; ledger may include legacy/direct adjustments not present in event history",
+        "byTask":task_rows,"byMember":member_rows,"byModel":model_rows,
+        "hourlyTrend":trend,"costAlerts":alerts,
+    }))
+}
+
+fn resource_cleanup_check(conn: &Connection, root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    conn.query_row("SELECT 1 FROM swarms WHERE id=?1", params![swarm_id], |_| Ok(()))
+        .optional().map_err(internal)?.ok_or_else(|| not_found("swarm not found"))?;
+    let active_leases: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'", params![swarm_id], |r| r.get(0),
+    ).map_err(internal)?;
+    let active_writers: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM task_writers WHERE swarm_id=?1 AND ended_at_ms IS NULL", params![swarm_id], |r| r.get(0),
+    ).map_err(internal)?;
+    let active_processes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM supervised_processes p JOIN swarm_members m ON m.id=p.owner_id \
+         WHERE m.swarm_id=?1 AND p.owner_kind='swarm_member' AND p.state IN ('starting','running')",
+        params![swarm_id], |r| r.get(0),
+    ).map_err(internal)?;
+    let tasks = {
+        let mut stmt = conn.prepare(
+            "SELECT id,title,status,worktree_path FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms",
+        ).map_err(internal)?;
+        let mapped = stmt.query_map(params![swarm_id], |r| Ok((
+            r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,Option<String>>(3)?,
+        ))).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        mapped
+    };
+    let mut protected = Vec::new();
+    let mut reclaimable = Vec::new();
+    for (id,title,status,path) in tasks {
+        let writer: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM task_writers WHERE task_id=?1 AND ended_at_ms IS NULL", params![id], |r| r.get(0),
+        ).map_err(internal)?;
+        let Some(path) = path else { continue };
+        if writer > 0 || !matches!(status.as_str(), "completed" | "cancelled") {
+            protected.push(json!({"taskId":id,"title":title,"status":status,"reason":if writer>0 {"active_writer"} else {"unfinished_task"},"worktree":path}));
+            continue;
+        }
+        let worktree = if std::path::Path::new(&path).is_absolute() { std::path::PathBuf::from(&path) } else { root.path().join(&path) };
+        let dirty = match std::process::Command::new("git").arg("-C").arg(&worktree).args(["status","--porcelain"]).output() {
+            Ok(out) if out.status.success() => !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+            _ => true,
+        };
+        if dirty {
+            protected.push(json!({"taskId":id,"title":title,"status":status,"reason":"uncommitted_changes_or_missing_worktree","worktree":path}));
+        } else {
+            reclaimable.push(json!({"taskId":id,"title":title,"worktree":path}));
+        }
+    }
+    let log_bytes = fn_dir_size(&root.path().join("logs"));
+    let protected_ok = active_leases == 0 && active_writers == 0 && active_processes == 0 && protected.iter().all(|p| p["reason"] == "unfinished_task");
+    Ok(json!({
+        "swarmId":swarm_id,"checkedAtMs":crate::util::now_ms(),
+        "activeLeases":active_leases,"activeWriters":active_writers,"activeProcesses":active_processes,
+        "safeToReclaimCleanWorktrees":protected_ok,"reclaimableWorktrees":reclaimable,
+        "protectedWorktrees":protected,"logBytes":log_bytes,
+        "actions": if active_writers>0 {json!(["stop or safely end active writers before cleanup"])} else if active_leases>0 {json!(["wait for active leases to finish before cleanup"])} else {json!([])}
+    }))
+}
+
+fn fn_dir_size(dir: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() { total += fn_dir_size(&entry.path()); } else { total += meta.len(); }
+    }
+    total
+}
+
 fn archive_error(error: String, default_code: ErrorCode) -> RpcError {
     let lower = error.to_lowercase();
     if lower.contains("not found") || lower.contains("no such file") {
@@ -15186,6 +15336,32 @@ mod exhausted_retry_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn cost_attribution_groups_task_member_model_and_hour() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-attr", 3);
+        let member = add_member(&tx, &root, "sw-attr", "coder");
+        tx.execute(
+            "INSERT INTO events(event_id,occurred_at_ms,kind,swarm_id,payload_json) VALUES \
+             ('e1',3600000,'cost.recorded','sw-attr',?1), \
+             ('e2',3700000,'cost.recorded','sw-attr',?2)",
+            params![
+                json!({"swarmId":"sw-attr","memberId":member,"taskId":"t1","model":"strong","amountCny":1.5}).to_string(),
+                json!({"swarmId":"sw-attr","memberId":member,"taskId":"t2","model":"cheap","amountCny":0.5}).to_string()
+            ],
+        ).unwrap();
+        let attr = query(&tx, &root, "cost.attribution", &json!({"swarmId":"sw-attr"})).unwrap();
+        assert_eq!(attr["attributedSpentCny"], 2.0);
+        assert_eq!(attr["byModel"].as_array().unwrap().len(), 2);
+        assert_eq!(attr["byTask"].as_array().unwrap().len(), 2);
+        assert_eq!(attr["byMember"].as_array().unwrap().len(), 1);
+        assert_eq!(attr["hourlyTrend"][0]["amountCny"], 2.0);
+        let check = query(&tx, &root, "resource.cleanupCheck", &json!({"swarmId":"sw-attr"})).unwrap();
+        assert_eq!(check["safeToReclaimCleanWorktrees"], true);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

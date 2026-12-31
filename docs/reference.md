@@ -1726,7 +1726,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
 `team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
 Read methods: `swarm.get|list|goalHistory|define`,
-`resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
+`resource.status`, `resource.cleanupCheck`, `cost.attribution`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query|export`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `worker.diagnose`, `template.list|get`,
 `archive.list|get|export`, `team.list|get`, `team.profile|profile.diff`,
