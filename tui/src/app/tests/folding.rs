@@ -50,9 +50,9 @@ fn a_run_of_tool_calls_folds_into_one_summary_row_under_the_turn_header() {
         app.turn_started = None;
         turn_ends(&mut app, &mut serve, 35);
         let shown = texts(&app);
-        assert_eq!(shown.len(), 6, "{shown:?}");
+        assert_eq!(shown.len(), 7, "{shown:?}");
         assert_eq!(
-            shown[5], "",
+            shown[6], "",
             "a run summary that ends the chat gets an empty row under it"
         );
         app.push("Done.", Tone::Text);
@@ -74,8 +74,9 @@ fn a_run_of_tool_calls_folds_into_one_summary_row_under_the_turn_header() {
             shown[2]
         );
         assert_eq!(shown[3], "Opening it now.", "the reply's text stays");
+        assert_eq!(shown[4], "[Copy]", "the finished reply gets a Copy button");
         assert_eq!(
-            shown[4],
+            shown[5],
             "🔧 Used 1 tool, searched 1 time, and ran 1 command ✓"
         );
         assert!(
@@ -501,6 +502,7 @@ fn restored_history_folds_its_runs_but_has_no_turn_header() {
                 "❯ q".to_string(),
                 "🔧 Used 1 tool and ran 1 command ✓".to_string(),
                 "done".to_string(),
+                "[Copy]".to_string(),
                 "── resumed ──".to_string()
             ]
         );

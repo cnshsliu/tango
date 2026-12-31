@@ -809,6 +809,11 @@ sent history — prompts and sent slash commands alike (left out: exits and cont
 a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`); the unsent draft is stashed and
 returns with ↓ past the newest.
 
+After each assistant reply the chat shows a `[Copy]` button under it. A click copies that
+reply's original text to the clipboard (the same path as `/clipboard`) and confirms with a
+toast. A reply that was only reasoning has no button. `/copy` still copies the last or
+Nth-last reply.
+
 ### The session manager (the `/resume` panel and `tango sessions`)
 
 The panel is served by the `sessions` command on the index (`~/.tango/sessions/.index.json`,

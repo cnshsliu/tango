@@ -41,7 +41,8 @@ impl App {
         if self.background_reconcile_id.is_some() && s.trim() == "…" {
             return;
         }
-        self.assistant_replies.push(s.trim_end().to_string());
+        let reply = s.trim_end().to_string();
+        self.assistant_replies.push(reply.clone());
         self.reply_seq += 1;
         if self.assistant_replies.len() > 20 {
             self.assistant_replies.remove(0);
@@ -318,6 +319,12 @@ impl App {
         // marks itself (`?choice`, `?suggest`, `?todos`). Inferring a task from trailing
         // punctuation was a guess, and it was wrong often enough to be noise — a closing
         // 要不要我顺手…？ is an offer, and a question about the work is a question, not a task.
+        if !reply.is_empty() {
+            self.push("[Copy]", Tone::Muted);
+            if let Some(line) = self.lines.last_mut() {
+                line.copy_text = Some(reply);
+            }
+        }
     }
 
     /// Keep a markdown table as `| cell | cell |` rows. Column widths depend on the
@@ -371,6 +378,7 @@ impl App {
                 frame: None,
                 wordmark: false,
                 fold: None,
+                copy_text: None,
             });
         }
     }
@@ -395,6 +403,7 @@ impl App {
             frame: None,
             wordmark: false,
             fold: None,
+            copy_text: None,
         });
     }
 
@@ -429,6 +438,7 @@ impl App {
             frame: None,
             wordmark: false,
             fold: None,
+            copy_text: None,
         });
     }
 

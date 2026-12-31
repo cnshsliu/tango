@@ -240,6 +240,7 @@ impl App {
             frame: None,
             wordmark: false,
             fold: Some(FoldRow::Turn),
+            copy_text: None,
         }
     }
 
@@ -267,6 +268,7 @@ impl App {
             frame: None,
             wordmark: false,
             fold: None,
+            copy_text: None,
         }
     }
 
@@ -370,6 +372,7 @@ impl App {
             frame: None,
             wordmark: false,
             fold: Some(FoldRow::Run),
+            copy_text: None,
         }
     }
 
@@ -827,6 +830,7 @@ impl App {
                     frame: line.frame.clone(),
                     wordmark: false,
                     fold: None,
+                    copy_text: line.copy_text.clone(),
                 })
             })
             .collect();
@@ -858,6 +862,7 @@ impl App {
                     frame: None,
                     wordmark: true,
                     fold: None,
+                    copy_text: None,
                 },
             );
         }

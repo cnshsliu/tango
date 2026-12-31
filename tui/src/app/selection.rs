@@ -458,6 +458,19 @@ impl App {
                 self.chat_last_click = None;
                 return;
             }
+            // the [Copy] button under a finished reply: one click copies that reply
+            if let Some((li, _, _)) = self.chat_line_hit(row, column, chat_y)
+                && let Some(text) = self.chat_lines().get(li).and_then(|l| l.copy_text.clone())
+            {
+                match self.copy_to_clipboard(&text) {
+                    Ok(()) => self.toast(tr!(
+                        "已复制助手回复" | "Copied the assistant reply"
+                    )),
+                    Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
+                }
+                self.chat_last_click = None;
+                return;
+            }
             let now = std::time::Instant::now();
             let double = self
                 .chat_last_click

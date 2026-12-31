@@ -719,6 +719,63 @@ fn short_thinking_shows_in_full_without_a_hint() {
 }
 
 #[test]
+fn copy_button_under_a_finished_reply_copies_that_reply() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::new();
+    let mut serve = Serve::mock();
+    app.stream = "hello **world**\nsecond line".into();
+    app.commit_stream();
+    assert_eq!(
+        app.lines.last().map(|l| l.text.as_str()),
+        Some("[Copy]"),
+        "the button sits under the finished reply"
+    );
+    assert_eq!(
+        app.lines.last().and_then(|l| l.copy_text.as_deref()),
+        Some("hello **world**\nsecond line"),
+        "the button copies the original reply, markdown included"
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|f| app.draw(f)).unwrap();
+    let g = app
+        .chat_rows
+        .iter()
+        .position(|r| r.text.contains("[Copy]"))
+        .expect("Copy is drawn");
+    let y = g as u16 - app.chat_scroll_offset as u16 + app.chat_area.y;
+    let x = app.chat_area.x + 1;
+    mouse(
+        &mut app,
+        &mut serve,
+        MouseEventKind::Down(MouseButton::Left),
+        x,
+        y,
+    );
+    mouse(
+        &mut app,
+        &mut serve,
+        MouseEventKind::Up(MouseButton::Left),
+        x,
+        y,
+    );
+    assert!(
+        app.toast.as_ref().is_some_and(|(t, _)| {
+            t.contains("已复制助手回复") || t.contains("Copied the assistant reply")
+        }),
+        "click confirms the copy: {:?}",
+        app.toast
+    );
+    // reasoning alone is not a reply: no button
+    let mut thinking = App::new();
+    thinking.thinking = "hmm".into();
+    thinking.commit_stream();
+    assert!(
+        thinking.lines.iter().all(|l| l.copy_text.is_none()),
+        "thinking-only commits get no Copy button"
+    );
+}
+
+#[test]
 fn clipboard_command_sets_and_persists_the_copy_path() {
     use crate::clipboard::{Mode, mode, set_mode};
     let mut app = App::new();

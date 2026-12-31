@@ -162,6 +162,8 @@ pub(super) struct ChatLine {
     pub(super) wordmark: bool,
     /// set on the rows chat_lines() adds for a fold (a turn's header, a run's summary)
     pub(super) fold: Option<FoldRow>,
+    /// the assistant reply a `[Copy]` button puts on the clipboard; None on every other line
+    pub(super) copy_text: Option<String>,
 }
 
 /// The content window of a *collapsed* inline sub-agent log panel, in rows (the frame adds
