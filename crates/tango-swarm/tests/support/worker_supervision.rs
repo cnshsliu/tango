@@ -285,6 +285,23 @@ fn native_supervision_restarts_unexpectedly_exited_agent_loop() {
 }
 
 #[test]
+fn runtime_status_reports_started_binary_identity() {
+    let t = TestRoot::new("identity-upgrade");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let status = c.request("runtime.status", json!({})).unwrap();
+    assert!(status["executable"].as_str().is_some_and(|p| !p.is_empty()), "{status}");
+    assert_eq!(status["binarySha256"].as_str().map(str::len), Some(64), "{status}");
+    assert!(status["executableModifiedAtMs"].as_u64().is_some());
+    assert_eq!(status["runtimeVersion"], env!("CARGO_PKG_VERSION"));
+    let _ = c.request("runtime.shutdown", json!({"graceMs":200}));
+    drop(c);
+    let _ = srv.wait();
+}
+
+#[test]
 fn worker_diagnose_checks_real_process_heartbeat_and_launch_action() {
     let t = TestRoot::new("diagnose-worker");
     let root = SwarmRoot::at(t.path.join("runtime"));

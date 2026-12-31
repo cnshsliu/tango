@@ -895,7 +895,17 @@ fn run_upgrade_status(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
     };
     match read_state(&root) {
         Ok(Some(state)) => {
-            print_json(&state.to_json(), json_output);
+            let mut value = state.to_json();
+            let live = Client::connect_local(&root)
+                .ok()
+                .and_then(|client| client.request("runtime.status", json!({})).ok());
+            let verified = live.as_ref().is_some_and(|status| {
+                status["runtimeVersion"] == json!(state.target_runtime_version)
+                    && status["binarySha256"].as_str().is_some_and(|digest| digest.len() == 64)
+            });
+            value["runningRuntime"] = live.unwrap_or(Value::Null);
+            value["verifiedRunningTarget"] = json!(verified);
+            print_json(&value, json_output);
             EXIT_OK
         }
         Ok(None) => {

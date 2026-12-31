@@ -74,6 +74,10 @@ pub struct SharedState {
     pub started_at_ms: i64,
     pub started_instant: Instant,
     pub pid: u32,
+    /// Identity of the binary actually started (cached before upgrades may replace the path).
+    pub executable: Option<String>,
+    pub binary_sha256: Option<String>,
+    pub executable_modified_at_ms: Option<u64>,
     pub draining: AtomicBool,
     /// Requests accepted for the Engine and not yet completed (used by drain).
     /// A request is counted when the connection reader enqueues it, so requests
@@ -109,6 +113,16 @@ impl SharedState {
         started_instant: Instant,
         pid: u32,
     ) -> Self {
+        let (executable, binary_sha256, executable_modified_at_ms) = match std::env::current_exe() {
+            Ok(path) => {
+                let digest = std::fs::read(&path).ok().map(|bytes| crate::objects::sha256_hex(&bytes));
+                let modified = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+                (Some(path.display().to_string()), digest, modified)
+            }
+            Err(_) => (None, None, None),
+        };
         Self {
             runtime_id,
             runtime_version,
@@ -117,6 +131,9 @@ impl SharedState {
             started_at_ms,
             started_instant,
             pid,
+            executable,
+            binary_sha256,
+            executable_modified_at_ms,
             draining: AtomicBool::new(false),
             active_requests: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
@@ -5450,6 +5467,9 @@ impl EngineCore {
             "runtimeId": self.shared.runtime_id,
             "pid": self.shared.pid,
             "runtimeVersion": self.shared.runtime_version,
+            "executable": self.shared.executable,
+            "binarySha256": self.shared.binary_sha256,
+            "executableModifiedAtMs": self.shared.executable_modified_at_ms,
             "protocolVersion": self.shared.protocol_version,
             "schemaVersion": self.shared.schema_version,
             "startedAtMs": self.shared.started_at_ms,

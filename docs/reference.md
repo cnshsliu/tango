@@ -1671,7 +1671,7 @@ Tokens compare in constant time. Before `hello`, any other frame (including unkn
 `CANCELLED`, `INTERNAL`. Request ids are unique per connection while in flight; duplicate
 concurrent ids get `INVALID_REQUEST`.
 
-v1 methods: `runtime.status` (`{state,runtimeId,pid,runtimeVersion,protocolVersion,schemaVersion,startedAtMs,uptimeMs,lastEventSeq,activeSubscriptions,activeProcesses,lastBackup,disk:{objects,bytes}}`),
+v1 methods: `runtime.status` (`{state,runtimeId,pid,runtimeVersion,executable,binarySha256,executableModifiedAtMs,protocolVersion,schemaVersion,startedAtMs,uptimeMs,lastEventSeq,activeSubscriptions,activeProcesses,lastBackup,disk:{objects,bytes}}`; executable identity is captured from the actually started binary, not re-read from a replaced path),
 `events.subscribe` (`{afterSeq?:u64,kinds?:[string]}` → `{subscriptionId,replayThroughSeq}`),
 `events.unsubscribe` (`{subscriptionId}` → `{}`), `backup.create` (`{kind?:"manual"|"auto"}` →
 `{backupId,objectCount,databaseBytes}`), `backup.list`, `backup.verify` (`{backupId}` →
@@ -2516,8 +2516,10 @@ without touching live state; `restore --shadow … --activate` refuses to run wh
 `runtime.lock`, re-validates the shadow, preserves the replaced live directory as
 `restore/replaced-*`, migrates if needed and emits `restore.activated`. `runtime.prepareUpgrade {targetVersion?,graceMs?}` with active work and `graceMs > 0` enters an
 upgrade drain: all running/created Swarms move to `pause_requested` with the grace deadline, new
-dispatch is blocked while active leases/writers converge to safe points (timeouts revoke leases
-and resume cancelled Swarms on drain timeout), then a checkpoint event is recorded and a verified
+dispatch is blocked while active leases/writers converge to safe points; if the grace deadline
+expires while work or an active writer remains, the upgrade is abandoned and paused Swarms are
+cancelled/resumed without switching binaries or interrupting the writer. Only after zero active
+leases, writers, supervised processes and backups does a checkpoint event get recorded and a verified
 `beforeUpgrade` backup + `upgrade.json` phase `prepared` are written before exit 75. With no
 grace, `upgrade prepare` requires an idle runtime. The next boot checks protocol compatibility
 before touching the database, runs migrations transactionally with a snapshot rollback on failure
@@ -2529,7 +2531,7 @@ epoch, revokes prior active leases (`lease.invalidated_on_restart`, `runtime.epo
 re-dispatches affected tasks with new fencing tokens; stale leases are rejected with a conflict.
 Idle auto-adopt probes `upgradeBinary`/current executable when enabled, records
 `upgrade.adopted_idle`, prepares the upgrade and exits 75 for the replacement binary to boot.
-`upgrade rollback` restores the pre-upgrade backup offline. The Runtime supervises child process trees cross-platform (Unix `setsid` process
+`upgrade status --json` includes live `runningRuntime` (when reachable) and `verifiedRunningTarget`, which requires the actual running Runtime version to equal the upgrade state's target and exposes the started binary's SHA-256 for identity verification. `upgrade rollback` restores the pre-upgrade backup offline. The Runtime supervises child process trees cross-platform (Unix `setsid` process
 groups, Windows Job Objects with `KILL_ON_JOB_CLOSE`), journals process lifecycle events through
 the Engine, kills remaining trees during drain, and marks crashed `starting`/`running` rows
 `unknown` with `process.recovered_orphaned` on next start.
