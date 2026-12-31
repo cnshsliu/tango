@@ -38,6 +38,65 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn sustained_upstream_block_preserves_attempt_and_recovers_after_cooldown() {
+    let t = TestRoot::new("infra-retry");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm = c.request("swarm.create", json!({
+        "goal":"infra retry","autoTeam":false,"autonomy":"guarded","budgetCny":10
+    })).unwrap()["swarmId"].clone();
+    c.request("member.add", json!({
+        "swarmId":swarm,"role":"implementer","name":"coder","capabilities":["code"]
+    })).unwrap();
+    let task = c.request("task.create", json!({
+        "swarmId":swarm,"title":"work","requiredCapabilities":["code"]
+    })).unwrap()["taskId"].clone();
+    let first = c.request("task.get", json!({"taskId":task})).unwrap();
+    let lease = &first["leases"][0];
+    assert_eq!(first["task"]["attempt"], 1);
+
+    // Workers cannot use arbitrary reasons to dodge ordinary task failures.
+    let rejected = c.request("task.infrastructureFailure", json!({
+        "leaseId":lease["leaseId"],"fencingToken":lease["fencingToken"],"reasonCode":"unhappy"
+    })).unwrap_err();
+    assert!(rejected.message.contains("infrastructure"), "{rejected:?}");
+
+    let blocked = c.request("task.infrastructureFailure", json!({
+        "leaseId":lease["leaseId"],"fencingToken":lease["fencingToken"],
+        "reasonCode":"model_upstream_unavailable"
+    })).unwrap();
+    assert_eq!(blocked["autoRetry"], true, "{blocked}");
+    assert_eq!(blocked["infrastructureFailures"], 1);
+    assert_eq!(blocked["attemptPreserved"], true);
+    let paused = c.request("task.get", json!({"taskId":task})).unwrap();
+    assert_eq!(paused["task"]["status"], "paused");
+    assert_eq!(paused["task"]["attempt"], 0, "outage must not consume an attempt");
+    assert!(paused["task"]["leaseId"].is_null());
+    assert_eq!(c.request("swarm.get", json!({"swarmId":swarm})).unwrap()["swarm"]["state"], "running",
+        "one provider block must not pause the whole project");
+    let audit = c.request("audit.query", json!({"swarmId":swarm,"limit":200})).unwrap();
+    assert!(audit["events"].as_array().unwrap().iter().any(|e| e["kind"]=="task.infrastructure_blocked"));
+
+    // Due cooldown returns the SAME attempt number under a fresh fenced lease.
+    assert!(wait_until(|| {
+        let now = c.request("task.get", json!({"taskId":task})).unwrap();
+        now["task"]["status"] == "assigned"
+            && now["task"]["leaseId"].as_str().is_some()
+            && now["task"]["leaseId"] != lease["leaseId"]
+    }, Duration::from_secs(9)), "task was not retried after the cooldown");
+    let next = c.request("task.get", json!({"taskId":task})).unwrap();
+    assert_eq!(next["task"]["attempt"], 1, "the preserved attempt is reused");
+    let newest = next["leases"].as_array().unwrap().last().unwrap();
+    assert!(newest["fencingToken"].as_i64().unwrap() > lease["fencingToken"].as_i64().unwrap());
+    let audit = c.request("audit.query", json!({"swarmId":swarm,"limit":200})).unwrap();
+    assert!(audit["events"].as_array().unwrap().iter().any(|e| {
+        e["kind"]=="task.infrastructure_retrying" && e["payload"]["infrastructureFailures"]==1
+    }));
+}
+
+#[test]
 fn pause_waits_for_the_supervised_writer_tree_before_releasing_the_workspace() {
     let t = TestRoot::new("pause-writer");
     let root = SwarmRoot::at(t.path.join("runtime"));

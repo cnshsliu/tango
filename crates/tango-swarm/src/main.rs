@@ -1816,6 +1816,8 @@ fn run_worker_invocation(
             }
         }
     } else {
+        let upstream_unavailable = relay_error.as_deref()
+            .is_some_and(|error| error.contains("(model_upstream_unavailable)"));
         let reason = match &relay_error {
             Some(error) => format!("model relay failed: {error} (exit {exit_code})"),
             None => format!(
@@ -1823,6 +1825,30 @@ fn run_worker_invocation(
                 truncate_text(stderr.trim(), 500)
             ),
         };
+        // Release the workspace grant before reporting a provider block so the last
+        // blocked writer can move the project into an explicit upstream pause.
+        if upstream_unavailable {
+            writer_registration.end();
+            let reported = client.request(
+                "task.infrastructureFailure",
+                json!({
+                    "leaseId": lease_id,
+                    "fencingToken": fencing_token,
+                    "reasonCode": "model_upstream_unavailable"
+                }),
+            );
+            print_json(
+                &json!({
+                    "taskId": task_id,
+                    "status": "blocked_upstream",
+                    "reason": reason,
+                    "reported": reported.is_ok(),
+                    "stderr": truncate_text(&stderr, 2000),
+                }),
+                true,
+            );
+            return EXIT_ERROR;
+        }
         let _ = client.request(
             "task.fail",
             json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),

@@ -1714,7 +1714,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
-`task.create|dispatch|progress|complete|fail|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`task.create|dispatch|progress|complete|fail|infrastructureFailure|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`,
 `deliverable.add`, `acceptance.evaluate`, `message.direct|discuss|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
@@ -2464,7 +2464,7 @@ token, Swarm/ancestor state, and the configured `modelProxy` URL plus `secret_re
 `allowedHosts`. It records an Action Ledger `model.request` intent (`risk: "idempotent_write"`,
 policy/approval gates apply), injects the secret header only inside the Runtime process, rewrites
 the upstream model to `modelProxy.model`, buffers the upstream SSE response up to
-`modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. If the proxy exhausts its bounded retries on a transient gateway status, the native stdio relay keeps the same child turn waiting and retries the model request up to 3 more rounds with 2 s, 5 s and 10 s cooldown; every round uses a fresh idempotency key on the same authorized route and does not start another agent turn or consume a task attempt. After all rounds, failure is recorded as `model_upstream_unavailable`. Prompt text,
+`modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. If the proxy exhausts its bounded retries on a transient gateway status, the native stdio relay keeps the same child turn waiting and retries the model request up to 3 more rounds with 2 s, 5 s and 10 s cooldown; every round uses a fresh idempotency key on the same authorized route and does not start another agent turn or consume a task attempt. After all rounds, the worker reports `task.infrastructureFailure` with that safe reason code instead of an ordinary task failure: the lease ends, the provisional attempt row is removed and `tasks.attempt` is restored, so no normal attempt is consumed. `task.infrastructure_blocked` records the count and next time; the task is paused while the Swarm stays running. Automatic cooldown retries occur after 5 s, 15 s, 45 s, 120 s and 300 s (same preserved attempt number, new fencing token). On the sixth consecutive block the task remains uncharged and, once no active lease or writer exists, the Swarm pauses with `pauseReason: "upstream_unavailable"` and an explicit reason/hint; `swarm.resume` requeues it after the provider is fixed. Successful completion, ordinary failure, manual `task.retry` or review approval clears the infrastructure state. Prompt text,
 raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
 or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
 Model proxy 429/502/503/504 responses are retried up to 3 total attempts by default with bounded Retry-After

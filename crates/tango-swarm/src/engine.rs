@@ -3082,11 +3082,21 @@ impl EngineCore {
                                                 &mut events,
                                             ) {
                                                 Ok(()) => {
-                                                    count = events
-                                                        .iter()
-                                                        .filter(|e| e.kind == "lease.expired")
-                                                        .count();
-                                                    Ok(((), events))
+                                                    match crate::collab::sweep_infrastructure_blocks(tx, now, &mut events) {
+                                                        Ok(()) => {
+                                                            count = events
+                                                                .iter()
+                                                                .filter(|e| e.kind == "lease.expired")
+                                                                .count();
+                                                            Ok(((), events))
+                                                        }
+                                                        Err(error) => {
+                                                            rpc_error = Some(error);
+                                                            Err(StoreError::Invalid(
+                                                                "infrastructure retry sweep rejected".into(),
+                                                            ))
+                                                        }
+                                                    }
                                                 }
                                                 Err(error) => {
                                                     rpc_error = Some(error);

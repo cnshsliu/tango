@@ -199,6 +199,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.progress"
             | "task.complete"
             | "task.fail"
+            | "task.infrastructureFailure"
             | "task.review"
             | "task.release"
             | "task.takeover"
@@ -688,6 +689,7 @@ pub fn handle(
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
         "task.fail" => fail_task(tx, params, now_ms),
+        "task.infrastructureFailure" => infrastructure_failure(tx, params, now_ms),
         "task.review" => review_task(tx, params, now_ms),
         "task.release" => release_task(tx, params, now_ms),
         "task.takeover" => takeover_task(tx, params, now_ms),
@@ -5416,6 +5418,7 @@ fn finish_attempt(tx: &Transaction<'_>, lease: &ActiveLease, now_ms: i64, human:
         "SELECT EXISTS(SELECT 1 FROM human_handoffs WHERE task_id=?1 AND outcome IS NOT NULL
          AND json_extract(package_json,'$.attempt')=?2)", params![lease.task_id,lease.attempt], |r|r.get::<_,bool>(0),
     ).map_err(internal)?;
+    clear_infra_state(tx, &lease.task_id)?;
     let final_status = if risk == "low" && !human_work {
         tx.execute(
             "UPDATE tasks SET status='completed', lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
@@ -5502,6 +5505,254 @@ fn finish_attempt(tx: &Transaction<'_>, lease: &ActiveLease, now_ms: i64, human:
     ))
 }
 
+const INFRA_KEY_PREFIX: &str = "infra_block:";
+const MAX_INFRA_FAILURES: i64 = 5;
+
+fn infra_retry_delay_ms(failures: i64) -> Option<i64> {
+    match failures {
+        1 => Some(5_000),
+        2 => Some(15_000),
+        3 => Some(45_000),
+        4 => Some(120_000),
+        5 => Some(300_000),
+        _ => None,
+    }
+}
+
+fn clear_infra_state(tx: &Transaction<'_>, task_id: &str) -> Result<(), RpcError> {
+    tx.execute(
+        "DELETE FROM runtime_meta WHERE key=?1",
+        params![format!("{INFRA_KEY_PREFIX}{task_id}")],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn store_infra_state(tx: &Transaction<'_>, task_id: &str, state: &Value) -> Result<(), RpcError> {
+    tx.execute(
+        "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![format!("{INFRA_KEY_PREFIX}{task_id}"), state.to_string()],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn upstream_pause_detail(swarm_id: &str, task_id: &str, failures: i64, now_ms: i64) -> Value {
+    json!({
+        "swarmId": swarm_id,
+        "reason": "upstream_unavailable",
+        "source": "scheduler",
+        "requestedBy": "runtime",
+        "atMs": now_ms,
+        "taskId": task_id,
+        "infrastructureFailures": failures,
+        "blockedReason": format!("模型上游持续不可用，已完成 {failures} 次基础设施重试；任务尝试次数未消耗"),
+        "actionRequired": "swarm.resume",
+        "hint": "确认模型路由已恢复后执行 swarm resume；管理员可通过切换可使用路由并重启 Runtime 处理。",
+    })
+}
+
+/// Sustained provider outage returns the lease without charging a normal task attempt.
+/// A bounded number of automatic cooldown rounds preserves progress; after that the
+/// task stays blocked and (once no other writer is active) the project pauses explicitly.
+fn infrastructure_failure(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let token = object.get("fencingToken").and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let reason_code = opt_str(object, "reasonCode").unwrap_or("model_upstream_unavailable");
+    if !matches!(reason_code, "model_upstream_unavailable" | "upstream_unavailable") {
+        return Err(invalid("unsupported infrastructure failure reason"));
+    }
+    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let attempt: i64 = tx.query_row(
+        "SELECT attempt FROM tasks WHERE id=?1", params![lease.task_id], |r| r.get(0),
+    ).map_err(internal)?;
+    end_lease(tx, &lease.lease_id, "released", now_ms)?;
+    // This dispatch never became a real task attempt. Keep the audit in events and
+    // infrastructure state, remove its provisional assignment row, and restore the budget.
+    let provisional = tx.execute(
+        "DELETE FROM task_attempts WHERE task_id=?1 AND attempt=?2 AND ended_at_ms IS NULL",
+        params![lease.task_id, attempt],
+    ).map_err(tx_err)? as i64;
+    // A continuation reuses an existing attempt and has no provisional row: leave
+    // that already-counted attempt unchanged either way.
+    tx.execute(
+        "UPDATE tasks SET status='paused', lease_id=NULL, assignee_member_id=NULL, \
+         attempt=CASE WHEN ?3 > 0 AND attempt>0 THEN attempt-1 ELSE attempt END, \
+         updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.task_id, provisional],
+    ).map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.member_id],
+    ).map_err(tx_err)?;
+    let raw: Option<String> = tx.query_row(
+        "SELECT value FROM runtime_meta WHERE key=?1",
+        params![format!("{INFRA_KEY_PREFIX}{}", lease.task_id)],
+        |r| r.get(0),
+    ).optional().map_err(internal)?;
+    let previous = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap_or(Value::Null);
+    let failures = previous["failures"].as_i64().unwrap_or(0) + 1;
+    let retry_at = infra_retry_delay_ms(failures).map(|d| now_ms + d);
+    let mut state = json!({
+        "taskId": lease.task_id,
+        "swarmId": lease.swarm_id,
+        "memberId": lease.member_id,
+        "failures": failures,
+        "reasonCode": reason_code,
+        "lastLeaseId": lease.lease_id,
+        "lastFailureAtMs": now_ms,
+        "retryAtMs": retry_at,
+        "pauseNotified": false,
+    });
+    let mut events = vec![NewEvent::new(
+        "task.infrastructure_blocked",
+        json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "memberId": lease.member_id,
+            "leaseId": lease.lease_id,
+            "reason": reason_code,
+            "infrastructureFailures": failures,
+            "maxInfrastructureFailures": MAX_INFRA_FAILURES,
+            "preservedAttempt": attempt.saturating_sub(i64::from(provisional > 0)),
+            "autoRetry": retry_at.is_some(),
+            "nextRetryAtMs": retry_at,
+        }),
+    )];
+    let mut swarm_paused = false;
+    if retry_at.is_none() {
+        let active_leases: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![lease.swarm_id], |r| r.get(0),
+        ).map_err(internal)?;
+        let changed = tx.execute(
+            "UPDATE swarms SET state='paused', pause_requested_at_ms=NULL, \
+             pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2 AND state='running'",
+            params![now_ms, lease.swarm_id],
+        ).map_err(tx_err)?;
+        if active_leases == 0 && changed > 0
+            && !active_writers(tx, &lease.swarm_id)? && !supervised_writers(tx, &lease.swarm_id)?
+        {
+            let detail = upstream_pause_detail(&lease.swarm_id, &lease.task_id, failures, now_ms);
+            store_swarm_pause_detail(tx, &lease.swarm_id, &detail)?;
+            events.push(NewEvent::new("swarm.paused", detail));
+            state["pauseNotified"] = json!(true);
+            swarm_paused = true;
+        } else if changed > 0 {
+            // Leave a concurrent writer alone; restore running until the last one exits.
+            tx.execute(
+                "UPDATE swarms SET state='running', updated_at_ms=?1 WHERE id=?2 AND state='paused'",
+                params![now_ms, lease.swarm_id],
+            ).map_err(tx_err)?;
+        }
+    }
+    store_infra_state(tx, &lease.task_id, &state)?;
+    Ok((
+        json!({
+            "taskId": lease.task_id,
+            "status": "paused",
+            "reason": reason_code,
+            "infrastructureFailures": failures,
+            "autoRetry": retry_at.is_some(),
+            "nextRetryAtMs": retry_at,
+            "attemptPreserved": true,
+            "swarmPaused": swarm_paused,
+        }),
+        events,
+    ))
+}
+
+/// Periodic cooldown recovery for infrastructure-blocked tasks. Does not issue any
+/// model request itself; it only returns due tasks to dispatch under the normal
+/// capability, worker-heartbeat and lease rules.
+pub(crate) fn sweep_infrastructure_blocks(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let keys: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT key FROM runtime_meta WHERE key LIKE 'infra_block:%' ORDER BY key",
+        ).map_err(internal)?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(internal)?
+            .collect::<Result<Vec<String>, _>>().map_err(internal)?;
+        rows
+    };
+    for key in keys {
+        let raw: Option<String> = tx.query_row(
+            "SELECT value FROM runtime_meta WHERE key=?1", params![key], |r| r.get(0),
+        ).optional().map_err(internal)?;
+        let Some(mut state) = raw.and_then(|v| serde_json::from_str::<Value>(&v).ok()) else { continue };
+        let Some(task_id) = state["taskId"].as_str().map(str::to_string) else { continue };
+        let Some(swarm_id) = state["swarmId"].as_str().map(str::to_string) else { continue };
+        let task: Option<(String, Option<String>)> = tx.query_row(
+            "SELECT status, pause_requested_at_ms FROM tasks WHERE id=?1",
+            params![task_id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(internal)?;
+        let Some((status, cooperative_pause)) = task else {
+            clear_infra_state(tx, &task_id)?;
+            continue;
+        };
+        if matches!(status.as_str(), "completed" | "cancelled" | "failed") {
+            clear_infra_state(tx, &task_id)?;
+            continue;
+        }
+        let due = state["retryAtMs"].as_i64();
+        if let Some(retry_at) = due {
+            if status != "paused" || cooperative_pause.is_some() || retry_at > now_ms {
+                continue;
+            }
+            let swarm_state: String = tx.query_row(
+                "SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0),
+            ).map_err(internal)?;
+            if swarm_state != "running" { continue; }
+            tx.execute(
+                "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2 AND status='paused'",
+                params![now_ms, task_id],
+            ).map_err(tx_err)?;
+            events.push(NewEvent::new("task.infrastructure_retrying", json!({
+                "swarmId": swarm_id, "taskId": task_id,
+                "infrastructureFailures": state["failures"],
+                "reason": state["reasonCode"],
+            })));
+            schedule_swarm(tx, &swarm_id, now_ms, events)?;
+            continue;
+        }
+        // Permanently blocked task: explicitly pause the remaining project once no
+        // active writer/lease could be disturbed. Resume requeues this paused task.
+        if status != "paused" || state["pauseNotified"].as_bool() == Some(true) { continue; }
+        let swarm: Option<(String,)> = tx.query_row(
+            "SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| Ok((r.get(0)?,)),
+        ).optional().map_err(internal)?;
+        if swarm.map(|s| s.0).as_deref() != Some("running") { continue; }
+        let active_leases: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id], |r| r.get(0),
+        ).map_err(internal)?;
+        if active_leases > 0 || active_writers(tx, &swarm_id)? || supervised_writers(tx, &swarm_id)? {
+            continue;
+        }
+        let failures = state["failures"].as_i64().unwrap_or(MAX_INFRA_FAILURES);
+        let detail = upstream_pause_detail(&swarm_id, &task_id, failures, now_ms);
+        tx.execute(
+            "UPDATE swarms SET state='paused', pause_requested_at_ms=NULL, \
+             pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2 AND state='running'",
+            params![now_ms, swarm_id],
+        ).map_err(tx_err)?;
+        store_swarm_pause_detail(tx, &swarm_id, &detail)?;
+        events.push(NewEvent::new("swarm.paused", detail));
+        state["pauseNotified"] = json!(true);
+        store_infra_state(tx, &task_id, &state)?;
+    }
+    Ok(())
+}
+
 fn fail_task(
     tx: &Transaction<'_>,
     params: &Value,
@@ -5515,6 +5766,7 @@ fn fail_task(
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
     let reason = opt_str(object, "reason").unwrap_or("worker reported failure");
     let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    clear_infra_state(tx, &lease.task_id)?;
     let max_attempts: i64 = tx
         .query_row(
             "SELECT COALESCE(t.max_attempts, s.max_attempts) FROM tasks t JOIN swarms s ON s.id=t.swarm_id WHERE t.id=?1",
@@ -5688,6 +5940,7 @@ fn review_task(
         )?;
     }
     if approved {
+        clear_infra_state(tx, task_id)?;
         tx.execute(
             "UPDATE tasks SET status='completed', review_passed=1, reviewed_by=?1, updated_at_ms=?2 WHERE id=?3",
             params![reviewer_id, now_ms, task_id],
@@ -6962,6 +7215,8 @@ fn retry_task(
             return Err(conflict("cannot resume swarm while active leases remain"));
         }
     }
+    // A manual retry after a provider outage gets a fresh infrastructure budget too.
+    clear_infra_state(tx, task_id)?;
     // Safety checks passed; mutate atomically. Historical attempts and leases stay intact.
     let new_max = effective_max + 1;
     tx.execute(
@@ -14791,6 +15046,59 @@ mod exhausted_retry_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn infrastructure_outage_reuses_attempts_and_pauses_explicitly_only_at_cap() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        let swarm_id = "sw-infra";
+        seed_swarm(&tx, swarm_id, 3);
+        add_member(&tx, &root, swarm_id, "coder");
+        let task = create_task(&tx, &root, swarm_id, "finish work", json!({}), 2000);
+        let mut now = 3000i64;
+        for failure in 1..=MAX_INFRA_FAILURES + 1 {
+            let detail = task_detail(&tx, &task);
+            let lease = detail["task"]["leaseId"].as_str().unwrap().to_string();
+            let token = detail["leases"].as_array().unwrap().iter()
+                .rev().find(|l| l["leaseId"] == lease.as_str()).unwrap()["fencingToken"].as_i64().unwrap();
+            let result = write(&tx, &root, "task.infrastructureFailure", json!({
+                "leaseId": lease, "fencingToken": token,
+                "reasonCode": "model_upstream_unavailable"
+            }), now).unwrap().0;
+            assert_eq!(result["infrastructureFailures"], failure);
+            assert_eq!(result["attemptPreserved"], true);
+            let after = task_detail(&tx, &task);
+            assert_eq!(after["task"]["attempt"], 0, "normal attempt budget untouched");
+            assert_eq!(after["task"]["status"], "paused");
+            if failure <= MAX_INFRA_FAILURES {
+                assert_eq!(result["autoRetry"], true);
+                assert_eq!(tx.query_row("SELECT state FROM swarms WHERE id=?1", [swarm_id], |r| r.get::<_,String>(0)).unwrap(), "running");
+                let delay = infra_retry_delay_ms(failure).unwrap();
+                let mut events = Vec::new();
+                sweep_infrastructure_blocks(&tx, now + delay - 1, &mut events).unwrap();
+                assert_eq!(task_detail(&tx, &task)["task"]["status"], "paused", "not before cooldown");
+                sweep_infrastructure_blocks(&tx, now + delay, &mut events).unwrap();
+                assert!(events.iter().any(|e| e.kind == "task.infrastructure_retrying"));
+                let next = task_detail(&tx, &task);
+                assert_eq!(next["task"]["status"], "assigned");
+                assert_eq!(next["task"]["attempt"], 1);
+                now += delay + 10;
+            } else {
+                assert_eq!(result["autoRetry"], false);
+                assert_eq!(result["swarmPaused"], true);
+                let swarm = query(&tx, &root, "swarm.get", &json!({"swarmId":swarm_id})).unwrap();
+                assert_eq!(swarm["swarm"]["state"], "paused");
+                assert_eq!(swarm["swarm"]["pauseReason"], "upstream_unavailable");
+                let resumed = write(&tx, &root, "swarm.resume", json!({"swarmId":swarm_id}), now + 1).unwrap().0;
+                assert_eq!(resumed["state"], "running");
+                let after_resume = task_detail(&tx, &task);
+                assert_eq!(after_resume["task"]["status"], "assigned");
+                assert_eq!(after_resume["task"]["attempt"], 1, "resume still preserves attempts");
+            }
+        }
+        drop(tx);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
