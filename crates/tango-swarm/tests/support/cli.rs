@@ -58,13 +58,21 @@ fn daemon_loads_only_the_selected_route_from_its_own_config() {
         "swarmId":id, "reload":reload, "model":"not-trusted"
     }));
     let proxy = json!({"model":"own","url":"https://example.org/v1/chat/completions","secretName":"ref-a"});
+    let task_proxy = json!({"model":"task-model","url":"https://example.org/v1/chat/completions","secretName":"ref-a","inputPriceCnyPerMillionTokens":2,"outputPriceCnyPerMillionTokens":10});
     std::fs::write(home.join("config.json"), json!({"swarm":{"modelProxy":{
-        "routes":{"sw-a":proxy,"sw-b":proxy}
+        "routes":{"sw-a":proxy,"sw-b":proxy},"taskRoutes":{"t-a":task_proxy}
     }}}).to_string()).unwrap();
     assert!(route("sw-a", false).is_err());
     let a = route("sw-a", true).unwrap();
     assert_eq!(a["model"], "own");
     assert_eq!(a["explicit"], true);
+    assert_eq!(a["routeScope"], "swarm");
+    let task_route = client.request("model.route", json!({
+        "swarmId":"sw-a","taskId":"t-a","reload":true,"model":"ignored"
+    })).unwrap();
+    assert_eq!(task_route["model"], "task-model");
+    assert_eq!(task_route["routeScope"], "task");
+    assert_eq!(task_route["explicit"], true);
     assert!(route("sw-b", false).is_err());
     assert!(route("sw-unknown", true).is_err());
     let mut changed = proxy.clone();

@@ -1601,8 +1601,9 @@ Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HO
 
 **Several models in one Runtime.** Create each project without `--launch`, then register a
 separate Secret Broker reference per full Swarm ID (`secret.register` with `swarmId` and
-`allowedHosts`). Add complete entries under `swarm.modelProxy.routes` in the Runtime's
-`config.json`, replacing the illustrative IDs with those returned by `swarm create`:
+`allowedHosts`). Add complete entries under `swarm.modelProxy.routes` (keyed by full Swarm ID)
+or `swarm.modelProxy.taskRoutes` (keyed by full task ID, operator-approved carve-out for that task
+inside its Swarm) in the Runtime's `config.json`, replacing the illustrative IDs with those returned by `swarm create`. A task route takes precedence over its Swarm route; the worker still only sends its own task ID and cannot choose host, model, secret or price. Both maps use independent complete configs and are bound by the same secret swarm scope/allowedHosts checks. For example:
 
 ```json
 {"swarm":{"modelProxy":{"routes":{
@@ -1612,9 +1613,8 @@ separate Secret Broker reference per full Swarm ID (`secret.register` with `swar
 ```
 
 Run `swarm launch <swarmId>` for each. This loads just that explicit route from the daemon's
-own file without restarting siblings. Local IPC `model.route {swarmId, reload?}` reports the
-selected model, host, reference name and `explicit` flag; `reload:true` loads a new explicit
-entry or verifies the existing one. Changes to an active route (including the legacy default)
+own file without restarting siblings. Local IPC `model.route {swarmId, taskId?, reload?}` reports the
+selected model, host, reference name, `routeScope` (`task`/`swarm`/`default`) and `explicit` flag; with a task ID an operator-approved task route wins over the Swarm route. `reload:true` loads a new explicit entry or verifies the existing one for the selected scope (task or swarm). Changes to an active route (including the legacy default)
 require a restart after draining, preserving admission windows and in-flight prices. Revoke
 its secret to cut off new access immediately. Only exact IDs
 match; no nesting, inheritance, worker-selected upstreams or fallback on authorization failure.

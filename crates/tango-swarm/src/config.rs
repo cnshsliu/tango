@@ -18,6 +18,10 @@ pub struct ModelProxyConfig {
     /// Independent, complete routes keyed by exact Swarm ID. No recursive routing.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub routes: std::collections::BTreeMap<String, ModelProxyConfig>,
+    /// Explicit operator-approved model route per full task ID; takes precedence
+    /// over its Swarm route. Workers cannot select a model or route.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub task_routes: std::collections::BTreeMap<String, ModelProxyConfig>,
     /// OpenAI-compatible chat-completions endpoint.
     pub url: String,
     /// Secret Broker reference name resolved inside the Runtime only.
@@ -47,6 +51,7 @@ impl Default for ModelProxyConfig {
     fn default() -> Self {
         Self {
             routes: Default::default(),
+            task_routes: Default::default(),
             url: String::new(),
             secret_name: String::new(),
             model: String::new(),
@@ -217,13 +222,21 @@ impl SwarmConfig {
         if let Some(proxy) = &self.model_proxy {
             for (id, route) in &proxy.routes {
                 if !id.starts_with("sw-") || id.len() <= 3 || id.chars().any(|c| c.is_whitespace() || c.is_control())
-                    || !route.routes.is_empty()
+                    || !route.routes.is_empty() || !route.task_routes.is_empty()
                 {
                     return Err(ConfigError::Invalid("modelProxy.routes requires full swarm IDs and non-nested routes".into()));
                 }
                 self.validate_proxy(route).map_err(|e| ConfigError::Invalid(format!("modelProxy.routes.{id}: {e}")))?;
             }
-            if proxy.routes.is_empty() || !proxy.url.is_empty() || !proxy.secret_name.is_empty() || !proxy.model.is_empty() {
+            for (id, route) in &proxy.task_routes {
+                if !id.starts_with("t-") || id.len() <= 2 || id.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || !route.routes.is_empty() || !route.task_routes.is_empty()
+                {
+                    return Err(ConfigError::Invalid("modelProxy.taskRoutes requires full task IDs and non-nested routes".into()));
+                }
+                self.validate_proxy(route).map_err(|e| ConfigError::Invalid(format!("modelProxy.taskRoutes.{id}: {e}")))?;
+            }
+            if (proxy.routes.is_empty() && proxy.task_routes.is_empty()) || !proxy.url.is_empty() || !proxy.secret_name.is_empty() || !proxy.model.is_empty() {
                 self.validate_proxy(proxy)?;
             }
         }

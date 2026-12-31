@@ -359,6 +359,10 @@ fn proxy_routes_are_independent_and_validated_even_without_a_default() {
         SwarmConfig::load_from_home(&home)
     };
     load(&proxy).unwrap();
+    load(&json!({"taskRoutes":{"t-one":route}})).unwrap();
+    assert!(load(&json!({"taskRoutes":{"sw-one":route}})).is_err());
+    assert!(load(&json!({"taskRoutes":{"t-one":{"model":"missing"}}})).is_err());
+    assert!(load(&json!({"routes":{"sw-b":{"model":"x","url":"https://b.example/x","secretName":"k","taskRoutes":{"t-nested":route}}}})).is_err());
     for bad in [json!({"model":"missing"}), json!({"routes":{"sw-b":route}})] {
         assert!(load(&json!({"routes":{"sw-a":bad}})).is_err());
     }

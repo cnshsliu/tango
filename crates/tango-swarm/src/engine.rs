@@ -794,6 +794,7 @@ impl Engine {
         let mut model_routes = HashMap::new();
         if let Some(mut proxy) = model_proxy {
             let mut routes = std::mem::take(&mut proxy.routes);
+            routes.extend(std::mem::take(&mut proxy.task_routes));
             if !proxy.url.is_empty() {
                 routes.insert(String::new(), proxy);
             }
@@ -4722,32 +4723,48 @@ impl EngineCore {
     fn model_route(&mut self, params: &Value) -> Result<Value, RpcError> {
         let id = params["swarmId"].as_str().filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_request("swarmId required"))?;
+        let task_id = params["taskId"].as_str().filter(|s| !s.is_empty());
         if params["reload"] == true {
             let cfg = crate::config::SwarmConfig::load_from_home(&crate::paths::tango_home())
                 .map_err(|e| RpcError::invalid_request(e.to_string()))?;
             let mut default = cfg.model_proxy.unwrap_or_default();
-            let route = std::mem::take(&mut default.routes).remove(id);
-            // Add new projects live, but never reset a running guard, silently
-            // change prices or fall back after removal of an explicit route.
-            let current = self.model_routes.get(id).map(|(p, _)| p);
+            let selection_key = task_id.unwrap_or(id);
+            let route = if task_id.is_some() {
+                std::mem::take(&mut default.task_routes).remove(selection_key)
+            } else {
+                std::mem::take(&mut default.routes).remove(selection_key)
+            };
+            // Add new explicit routes live, but never reset a running guard,
+            // silently change prices, or remove a route into fallback.
+            let current = self.model_routes.get(selection_key).map(|(p, _)| p);
+            let unchanged_default = task_id.is_some() || current.is_some()
+                || self.model_routes.get("").map(|(p, _)| p) == (!default.url.is_empty()).then_some(&default);
             if let (None, Some(new)) = (current, route.as_ref()) {
                 if new.max_response_bytes >= self.max_frame_bytes {
                     return Err(RpcError::invalid_request("route exceeds running maxFrameBytes"));
                 }
                 let guard = new.upstream_guard().map_err(|e| RpcError::invalid_request(e.to_string()))?;
-                self.model_routes.insert(id.to_owned(), (new.clone(), Arc::new(guard)));
-            } else if current != route.as_ref() || (current.is_none()
-                && self.model_routes.get("").map(|(p, _)| p) != (!default.url.is_empty()).then_some(&default)) {
+                self.model_routes.insert(selection_key.to_owned(), (new.clone(), Arc::new(guard)));
+            } else if current != route.as_ref() || !unchanged_default {
                 return Err(RpcError::new(ErrorCode::Conflict,
                     "active model route changed; restart after draining to apply changes"));
             }
         }
-        let explicit = self.model_routes.get(id);
-        let (p, _) = explicit.or_else(|| self.model_routes.get(""))
-            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "no modelProxy route for swarm"))?;
+        let explicit_task = task_id.and_then(|tid| self.model_routes.get(tid).map(|r| (tid, r)));
+        let explicit_swarm = self.model_routes.get(id).map(|r| (id, r));
+        let selected = explicit_task.or(explicit_swarm);
+        let (scope, p) = match selected {
+            Some((key, (config, _))) => (
+                if key.starts_with("t-") { "task" } else { "swarm" },
+                config,
+            ),
+            None => ("default", self.model_routes.get("")
+                .map(|r| &r.0)
+                .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "no modelProxy route for swarm"))?),
+        };
         let target = crate::broker::parse_http_url(&p.url).map_err(RpcError::invalid_request)?;
-        Ok(json!({"swarmId":id, "explicit":explicit.is_some(), "model":p.model,
-            "host":target.host_header, "secretName":p.secret_name}))
+        Ok(json!({"swarmId":id, "taskId":task_id, "routeScope":scope, "explicit":scope != "default",
+            "model":p.model, "host":target.host_header, "secretName":p.secret_name}))
     }
 
     fn start_model_request(
@@ -4813,7 +4830,10 @@ impl EngineCore {
         let mut normalized_body = request
             .normalized_body()
             .map_err(|error| RpcError::invalid_request(format!("invalid model body: {error}")))?;
-        let explicit_route = self.model_routes.get(&swarm_id);
+        // Operator-approved task route takes precedence over its Swarm route.
+        // The caller supplies only taskId; it can never choose a model or host.
+        let explicit_route = self.model_routes.get(&task_id)
+            .or_else(|| self.model_routes.get(&swarm_id));
         let scoped_only = explicit_route.is_some();
         let Some((config, guard)) = explicit_route.or_else(|| self.model_routes.get("")).cloned() else {
             return Err(RpcError::new(
