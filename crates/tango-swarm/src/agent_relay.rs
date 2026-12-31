@@ -40,6 +40,10 @@ pub const MAX_EVIDENCE_BYTES: usize = 64 * 1024;
 pub const MAX_STDERR_BYTES: usize = 8 * 1024;
 /// Per-exchange RPC timeout for `model.request`.
 pub const RELAY_TIMEOUT: Duration = Duration::from_secs(195);
+/// Transparent recovery rounds after the Runtime's own bounded proxy retries.
+/// The child keeps waiting for the same model call; no new turn or task
+/// attempt starts, so a provider outage cannot spend task attempts.
+const TRANSIENT_MODEL_RETRIES: u64 = 3;
 /// How long a relay waits for an operator to approve a model request.
 pub const APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -178,6 +182,18 @@ fn wait_for_model_approval(
             return false;
         }
         std::thread::sleep(APPROVAL_POLL_INTERVAL);
+    }
+}
+
+fn transient_model_status(status: i64) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn transient_backoff_ms(round: u64) -> u64 {
+    match round {
+        1 => 2_000,
+        2 => 5_000,
+        _ => 10_000,
     }
 }
 
@@ -346,63 +362,73 @@ pub fn run_relay_child(
                     send_generic_error(&mut stdin);
                     break;
                 }
-                let params = json!({
-                    "swarmId": ids.swarm_id,
-                    "memberId": ids.member_id,
-                    "taskId": ids.task_id,
-                    "leaseId": ids.lease_id,
-                    "fencingToken": ids.fencing_token,
-                    "memberSessionToken": ids.session_token,
-                    "idempotencyKey": format!("model-{}-{}", ids.task_id, tango_swarm::util::uuid_v4()),
-                    "body": body,
-                });
-                if lost() {
-                    relay_error = Some(GENERIC_ERROR.to_string());
-                    break;
-                }
-                let mut result =
-                    client.request_with_timeout("model.request", params.clone(), RELAY_TIMEOUT);
-                loop {
-                    let Some(approval_id) = result.as_ref().err().and_then(pending_approval_id)
-                    else {
-                        break;
-                    };
-                    if lost()
-                        || !wait_for_model_approval(client, ids.swarm_id, &approval_id, &lost)
-                        || lost()
-                    {
-                        relay_error = Some(GENERIC_ERROR.to_string());
-                        result = Err(RpcError::new(ErrorCode::Conflict, "approval unavailable"));
-                        break;
+                let mut transient_round = 0u64;
+                let streamed = loop {
+                    let params = json!({
+                        "swarmId": ids.swarm_id,
+                        "memberId": ids.member_id,
+                        "taskId": ids.task_id,
+                        "leaseId": ids.lease_id,
+                        "fencingToken": ids.fencing_token,
+                        "memberSessionToken": ids.session_token,
+                        // Each recovery attempt is independently auditable; a repeated key
+                        // could replay the first failed Action Ledger entry instead.
+                        "idempotencyKey": format!("model-{}-{}", ids.task_id, tango_swarm::util::uuid_v4()),
+                        "body": body,
+                    });
+                    if lost() {
+                        break None;
                     }
-                    result =
+                    let mut result =
                         client.request_with_timeout("model.request", params.clone(), RELAY_TIMEOUT);
-                }
-                if lost() {
-                    relay_error = Some(GENERIC_ERROR.to_string());
-                    break;
-                }
-                let streamed = match result {
-                    Ok(value) => {
-                        let status = value.get("status").and_then(Value::as_i64);
-                        let sse = value
-                            .get("body")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        match (status, sse) {
-                            (Some(200), Some(sse)) => Some(sse),
-                            _ => None,
+                    loop {
+                        let Some(approval_id) = result.as_ref().err().and_then(pending_approval_id)
+                        else {
+                            break;
+                        };
+                        if lost()
+                            || !wait_for_model_approval(client, ids.swarm_id, &approval_id, &lost)
+                            || lost()
+                        {
+                            result = Err(RpcError::new(ErrorCode::Conflict, "approval unavailable"));
+                            break;
                         }
+                        result = client.request_with_timeout("model.request", params.clone(), RELAY_TIMEOUT);
                     }
-                    Err(error) => {
-                        relay_error = Some(relay_rpc_error(&error));
-                        send_generic_error(&mut stdin);
-                        break;
+                    if lost() {
+                        break None;
+                    }
+                    match result {
+                        Ok(value) => {
+                            let status = value.get("status").and_then(Value::as_i64);
+                            let sse = value.get("body").and_then(Value::as_str).map(str::to_string);
+                            if status == Some(200) && sse.is_some() {
+                                break sse;
+                            }
+                            if status.is_some_and(transient_model_status)
+                                && transient_round < TRANSIENT_MODEL_RETRIES
+                            {
+                                transient_round += 1;
+                                std::thread::sleep(Duration::from_millis(transient_backoff_ms(transient_round)));
+                                continue;
+                            }
+                            relay_error = Some(if status.is_some_and(transient_model_status) {
+                                format!("{GENERIC_ERROR} (model_upstream_unavailable)")
+                            } else {
+                                GENERIC_ERROR.to_string()
+                            });
+                            break None;
+                        }
+                        Err(error) => {
+                            relay_error = Some(relay_rpc_error(&error));
+                            break None;
+                        }
                     }
                 };
                 let Some(sse) = streamed else {
-                    // A non-200 or malformed success envelope has no extra safe detail to keep.
-                    relay_error = Some(GENERIC_ERROR.to_string());
+                    if relay_error.is_none() {
+                        relay_error = Some(GENERIC_ERROR.to_string());
+                    }
                     send_generic_error(&mut stdin);
                     break;
                 };
@@ -546,6 +572,21 @@ mod tests {
         if std::env::var_os("PATH").is_some() {
             assert!(envs.contains_key(&OsString::from("PATH")));
         }
+    }
+
+    #[test]
+    fn transient_model_retries_are_bounded_and_only_cover_gateway_failures() {
+        for status in [429, 502, 503, 504] {
+            assert!(transient_model_status(status), "{status}");
+        }
+        for status in [400, 401, 403, 404, 422, 500] {
+            assert!(!transient_model_status(status), "{status}");
+        }
+        let delays: Vec<u64> = (1..=TRANSIENT_MODEL_RETRIES)
+            .map(transient_backoff_ms)
+            .collect();
+        assert_eq!(delays, vec![2_000, 5_000, 10_000]);
+        assert!(TRANSIENT_MODEL_RETRIES >= 1 && TRANSIENT_MODEL_RETRIES <= 5);
     }
 
     #[test]

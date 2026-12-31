@@ -2464,7 +2464,7 @@ token, Swarm/ancestor state, and the configured `modelProxy` URL plus `secret_re
 `allowedHosts`. It records an Action Ledger `model.request` intent (`risk: "idempotent_write"`,
 policy/approval gates apply), injects the secret header only inside the Runtime process, rewrites
 the upstream model to `modelProxy.model`, buffers the upstream SSE response up to
-`modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. Prompt text,
+`modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. If the proxy exhausts its bounded retries on a transient gateway status, the native stdio relay keeps the same child turn waiting and retries the model request up to 3 more rounds with 2 s, 5 s and 10 s cooldown; every round uses a fresh idempotency key on the same authorized route and does not start another agent turn or consume a task attempt. After all rounds, failure is recorded as `model_upstream_unavailable`. Prompt text,
 raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
 or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
 Model proxy 429/502/503/504 responses are retried up to 3 total attempts by default with bounded Retry-After
