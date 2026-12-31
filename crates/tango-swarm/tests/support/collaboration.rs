@@ -502,6 +502,32 @@ fn independent_review_and_acceptance_gate_swarm_completion() {
     )
     .unwrap();
 
+    // A reviewer cannot call acceptance satisfied while structured checks say failed/unverified.
+    let unverified = c
+        .request(
+            "agent.call",
+            json!({
+                "memberSessionToken": reviewer_token,
+                "swarmId": swarm_id,
+                "memberId": reviewer,
+                "action": "acceptance_evaluate",
+                "params": {
+                    "criterionId": "c1",
+                    "status": "satisfied",
+                    "evidence": {
+                        "deliverableId": current_deliverable,
+                        "verificationChecks": [
+                            {"name": "unit", "passed": true},
+                            {"name": "browser", "passed": false, "status": "unverified"}
+                        ]
+                    },
+                },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(unverified.code, tango_swarm::protocol::ErrorCode::Conflict, "{unverified:?}");
+    assert!(unverified.message.contains("failed or unverified"), "{unverified:?}");
+
     // Independent reviewer authority with current-artifact evidence satisfies the global criterion.
     let satisfied = c
         .request(

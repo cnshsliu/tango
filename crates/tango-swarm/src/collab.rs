@@ -9158,6 +9158,39 @@ fn validate_acceptance_artifact_binding(
     Ok(())
 }
 
+/// Structured evidence may not be marked "satisfied" while carrying failed or
+/// unverified verification checks. String summaries like `tests: "pass"` remain
+/// compatible; explicit check objects and booleans are enforced.
+fn failed_or_unverified_evidence(value: &Value, path: &str) -> Option<String> {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                let p = format!("{path}.{key}");
+                if matches!(key.as_str(), "verified" | "passed" | "ok" | "success") && item == &Value::Bool(false) {
+                    return Some(p);
+                }
+                if matches!(key.as_str(), "unverified" | "blocked" | "skipped") && item == &Value::Bool(true) {
+                    return Some(p);
+                }
+                if matches!(key.as_str(), "status" | "result" | "verdict" | "outcome") {
+                    if let Some(word) = item.as_str() {
+                        if matches!(word.to_ascii_lowercase().as_str(),
+                            "failed" | "failure" | "error" | "unverified" | "notrun" | "not_run" | "blocked" | "pending")
+                        {
+                            return Some(p);
+                        }
+                    }
+                }
+                if let Some(found) = failed_or_unverified_evidence(item, &p) { return Some(found); }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().enumerate()
+            .find_map(|(i, item)| failed_or_unverified_evidence(item, &format!("{path}[{i}]"))),
+        _ => None,
+    }
+}
+
 fn evaluate_acceptance(
     tx: &Transaction<'_>,
     params: &Value,
@@ -9305,6 +9338,13 @@ fn evaluate_acceptance(
             return Err(invalid(
                 "acceptance evaluation requires non-empty evidence bound to the current artifact",
             ));
+        }
+        if status == "satisfied" && strict_evidence {
+            if let Some(path) = failed_or_unverified_evidence(&evidence, "evidence") {
+                return Err(conflict(format!(
+                    "cannot mark criterion satisfied: verification evidence is failed or unverified at {path}"
+                )));
+            }
         }
         if strict_evidence || evaluated_is_user || member.is_some() {
             // For trusted user calls without artifact references we retain compatibility with
