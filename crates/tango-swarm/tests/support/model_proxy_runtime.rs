@@ -768,6 +768,44 @@ fn model_request_retries_429_twice_with_bounded_backoff_then_succeeds() {
     std::env::remove_var(&var);
 }
 
+#[test]
+fn model_request_retries_transient_gateway_errors_on_the_same_target() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sse = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"gateway-recovered\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let provider = serve_responses(listener, vec![
+        (502, "bad gateway".into(), None),
+        (504, "gateway timeout".into(), None),
+        (200, sse.into(), None),
+    ]);
+    let var = format!("TANGO_TEST_MODEL_GATEWAY_KEY_{}", std::process::id());
+    std::env::set_var(&var, "gateway-test-secret");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-gateway-retry");
+    register_secret(&fx.client, &fx, port, &var);
+    let result = fx.client.request("model.request", model_params(&fx,
+        json!({"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"recover"}]})
+    )).unwrap();
+    assert_eq!(result["status"], 200, "{result}");
+    assert!(result["body"].as_str().unwrap().contains("gateway-recovered"), "{result}");
+    assert_eq!(provider.join().unwrap(), 3, "same target retried twice then succeeded");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs":200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
 // --- Guard-backed direct proxy tests (039 bounded concurrency + rate limit) ---
 
 use tango_swarm::model_proxy::{

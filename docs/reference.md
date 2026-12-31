@@ -1920,7 +1920,7 @@ session for the process (`TANGO_MEMBER_TOKEN`/`TANGO_MEMBER_SESSION_ID`) and rev
 
 **Resource admission.** `resource.setQuota {cpuCores?,memoryMb?,gpuCount?,changedBy?,reason?}` sets persistent local reservation ceilings (0 disables a dimension). `resource.quotas` shows reserved and available units. `task.create` accepts `cpu` (default 1), `memoryMb` and `gpu` (default 0). These are scheduler reservations, not OS usage limits. Remote reservations use the node ledger instead.
 
-`modelProxy` also accepts `maxConcurrent` (4), `rateWindowMs` (0 disables), `rateBurst` (1), `maxRetries` (2), `retryBaseDelayMs` (50), and `retryMaxDelayMs` (5000). Each explicit route has its own admission and retry guard; Swarms using the default share a guard. Each attempt including retries consumes admission. HTTP 429/503 retries stay on the configured target.
+`modelProxy` also accepts `maxConcurrent` (4), `rateWindowMs` (0 disables), `rateBurst` (1), `maxRetries` (2), `retryBaseDelayMs` (1000), and `retryMaxDelayMs` (30000). Each explicit route has its own admission and retry guard; Swarms using the default share a guard. Each attempt including retries consumes admission. HTTP 429/502/503/504 responses retry on the same configured target and credential with bounded backoff (default 1 s then 2 s); other errors fail closed without changing model or host.
 
 **Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
 updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately
@@ -2467,7 +2467,7 @@ the upstream model to `modelProxy.model`, buffers the upstream SSE response up t
 `modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. Prompt text,
 raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
 or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
-Model proxy 429/503 responses are retried up to 3 total attempts with bounded Retry-After
+Model proxy 429/502/503/504 responses are retried up to 3 total attempts by default with bounded Retry-After
 backoff (tested with two 429s followed by 200 SSE success); a single configured upstream only — no
 unapproved host/model failover — and exhausted/non-2xx responses are passed to the caller as
 failure.

@@ -58,8 +58,8 @@ impl Default for ModelProxyConfig {
             rate_window_ms: 0,
             rate_burst: 1,
             max_retries: 2,
-            retry_base_delay_ms: 50,
-            retry_max_delay_ms: 5_000,
+            retry_base_delay_ms: crate::model_proxy::DEFAULT_RETRY_BASE_DELAY_MS,
+            retry_max_delay_ms: crate::model_proxy::DEFAULT_RETRY_MAX_DELAY_MS,
             input_price_cny_per_million_tokens: 0.0,
             output_price_cny_per_million_tokens: 0.0,
         }

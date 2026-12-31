@@ -54,9 +54,9 @@ pub const MAX_RATE_WINDOW_MS: u64 = 3_600_000;
 /// Default spacing between admission tokens when a rate window is configured.
 pub const DEFAULT_RATE_BURST: u64 = 1;
 /// Default floor for computed retry backoff.
-pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 50;
+pub const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 1_000;
 /// Default cap for computed retry backoff.
-pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 5_000;
+pub const DEFAULT_RETRY_MAX_DELAY_MS: u64 = 30_000;
 /// Upper bound for the configured retry backoff floor.
 pub const MAX_RETRY_BASE_DELAY_MS: u64 = 60_000;
 /// Upper bound for the configured retry backoff cap.
@@ -64,7 +64,7 @@ pub const MAX_RETRY_MAX_DELAY_MS: u64 = 300_000;
 /// Upper bound for an upstream `Retry-After` honored by the backoff policy.
 pub const MAX_RETRY_AFTER_MS: u64 = 60_000;
 /// Statuses the bounded backoff retries; every other status is returned as-is.
-const RETRYABLE_STATUSES: [u16; 2] = [429, 503];
+const RETRYABLE_STATUSES: [u16; 4] = [429, 502, 503, 504];
 /// How long one upstream attempt may queue for admission before failing with
 /// [`ProxyErrorKind::RateLimited`]. Bounds the wait so a saturated guard can
 /// never hold a request indefinitely.
@@ -81,7 +81,7 @@ pub enum ProxyErrorKind {
     Cancelled,
     Worker,
     /// The request exhausted its bounded retry budget while the upstream kept
-    /// answering with a retryable status (429/503).
+    /// answering with a retryable status (429/502/503/504).
     RetriesExhausted,
     /// A rate/concurrency guard rejected the request without contacting the
     /// upstream (currently unused by the built-in policy, which waits).
@@ -995,7 +995,7 @@ pub struct UpstreamRetryPolicy {
     pub max_delay_ms: u64,
     /// Upper bound honored from an upstream `Retry-After` header.
     pub max_retry_after_ms: u64,
-    /// Statuses that are retried (default: 429 and 503).
+    /// Statuses that are retried (default: 429, 502, 503, 504).
     pub retryable_statuses: Vec<u16>,
 }
 
@@ -1352,7 +1352,7 @@ where
 /// `max_response_bytes`) and returned on success.
 ///
 /// Retries: when the target carries an [`UpstreamGuard`] and the upstream
-/// answers with a retryable status (429/503 by default), the request is
+/// answers with a retryable status (429/502/503/504 by default), the request is
 /// replayed under the guard's bounded retry policy — at most `maxRetries`
 /// retries, each sleeping a computed backoff (`Retry-After` honored but
 /// capped). Retries never switch endpoint, credential, or model, and never
@@ -1960,8 +1960,11 @@ mod tests {
             policy.decide(429, policy.max_retries + 1, None),
             RetryDecision::GiveUp
         );
+        for gateway in [502u16, 504] {
+            assert!(matches!(policy.decide(gateway, 1, None), RetryDecision::Retry { .. }), "{gateway}");
+        }
         // Non-retryable statuses are never retried.
-        for status in [200u16, 400, 401, 403, 404, 500, 502] {
+        for status in [200u16, 400, 401, 403, 404, 500] {
             assert_eq!(
                 policy.decide(status, 1, None),
                 RetryDecision::GiveUp,
