@@ -2132,7 +2132,7 @@ returns `{threadId,version,recipientCount,duplicate}`. Use the current `swarm.ge
 `broadcast` snapshots all non-stopped members (1–32); `meeting` requires `memberIds` (2–8 distinct
 non-stopped members). Both accept an optional same-project `taskId` as topic, not assignment.
 `decision` requires `threadId,expectedVersion` instead and appends to that original audience,
-goal and task. No approval, task change or acceptance is implied. The first post is v1; max v16.
+goal and task; it additionally accepts an optional active-swarm `ownerMemberId` and up to 16 non-empty `conditions` (each ≤512 bytes), validates them, returns them in the response, and stores both in the durable message payload/event for follow-through. No approval, task change or acceptance is implied. The first post is v1; max v16.
 Each post stores one owner message per recipient, atomically with `message.discussion` and send
 events. Group `message.list` owner rows by `payload.threadId` and `payload.version`; use their
 individual receipts and correlated replies below. A goal change expires pending discussion mail.

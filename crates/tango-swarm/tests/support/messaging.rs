@@ -92,7 +92,17 @@ fn discussion_freezes_audience_and_versions_owner_decisions() {
     decision["idempotencyKey"] = json!("revise");
     assert!(post(decision.clone()).is_err());
     decision["expectedVersion"] = json!(2);
-    assert_eq!(post(decision).unwrap()["version"],3);
+    decision["ownerMemberId"] = a.clone();
+    decision["conditions"] = json!(["run smoke tests before merge", "report residual risks"]);
+    let decided = post(decision.clone()).unwrap();
+    assert_eq!(decided["version"],3);
+    assert_eq!(decided["decisionOwnerMemberId"], a);
+    assert_eq!(decided["conditions"].as_array().unwrap().len(), 2);
+    let mut bad_owner = decision.clone();
+    bad_owner["idempotencyKey"] = json!("bad-owner");
+    bad_owner["expectedVersion"] = json!(3);
+    bad_owner["ownerMemberId"] = json!("foreign");
+    assert!(post(bad_owner).is_err());
     c.request("runtime.shutdown",json!({"graceMs":200})).unwrap();
     srv.wait().unwrap();
     let srv = start();

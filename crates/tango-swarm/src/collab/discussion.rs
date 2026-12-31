@@ -19,7 +19,7 @@ pub(super) fn post(
             "swarmId" | "goalVersion" | "kind" | "text" | "idempotencyKey" => (),
             "taskId" if kind != "decision" => (),
             "memberIds" if kind == "meeting" => (),
-            "threadId" | "expectedVersion" if kind == "decision" => (),
+            "threadId" | "expectedVersion" | "ownerMemberId" | "conditions" if kind == "decision" => (),
             _ => {
                 return Err(RpcError::new(
                     ErrorCode::Forbidden,
@@ -106,11 +106,36 @@ pub(super) fn post(
     if count != recipients.len() as i64 {
         return Err(invalid("invalid discussion audience"));
     }
+    let mut decision_owner: Option<String> = None;
+    let mut conditions: Vec<String> = Vec::new();
+    if kind == "decision" {
+        decision_owner = opt_str(p, "ownerMemberId").map(str::to_string);
+        if let Some(owner) = &decision_owner {
+            let valid: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM swarm_members WHERE swarm_id=?1 AND id=?2 AND status!='stopped')",
+                params![swarm, owner], |r| r.get(0),
+            ).map_err(internal)?;
+            if !valid { return Err(invalid("decision owner must be an active member of this swarm")); }
+        }
+        if let Some(value) = p.get("conditions") {
+            let list = value.as_array().ok_or_else(|| invalid("conditions must be an array of strings"))?;
+            if list.len() > 16 { return Err(invalid("at most 16 decision conditions")); }
+            for item in list {
+                let text = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("each decision condition must be a non-empty string"))?;
+                if text.len() > 512 { return Err(invalid("decision condition too long")); }
+                conditions.push(text.to_string());
+            }
+        }
+    }
     tx.execute("INSERT INTO discussion_posts(swarm_id,thread_id,version,goal_version,task_id,request_json,audience_json,idempotency_key,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![swarm,thread,version,goal,task,request,audience,key,now]).map_err(tx_err)?;
-    let payload=json!({"threadId":thread,"version":version,"goalVersion":goal,"taskId":task,"kind":kind,"text":text}).to_string();
+    let payload=json!({"threadId":thread,"version":version,"goalVersion":goal,"taskId":task,"kind":kind,"text":text,
+        "ownerMemberId":decision_owner,"conditions":conditions}).to_string();
     let mut events = vec![NewEvent::new(
         "message.discussion",
-        json!({"swarmId":swarm,"taskId":task,"threadId":thread,"version":version,"goalVersion":goal,"kind":kind,"owner":direct::owner(swarm),"memberIds":recipients}),
+        json!({"swarmId":swarm,"taskId":task,"threadId":thread,"version":version,"goalVersion":goal,"kind":kind,
+            "owner":direct::owner(swarm),"memberIds":recipients,
+            "decisionOwnerMemberId":decision_owner,"conditions":conditions}),
     )];
     // The post owns idempotency. Use opaque transport keys so a client cannot
     // pre-claim a future revision's predictable per-recipient key.
@@ -130,7 +155,8 @@ pub(super) fn post(
         events.extend(mail);
     }
     Ok((
-        json!({"threadId":thread,"version":version,"recipientCount":count,"duplicate":false}),
+        json!({"threadId":thread,"version":version,"recipientCount":count,"duplicate":false,
+            "decisionOwnerMemberId":decision_owner,"conditions":conditions}),
         events,
     ))
 }
