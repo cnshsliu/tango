@@ -44,7 +44,7 @@ pub struct RestartRequest {
 
 pub struct App {
     theme: Theme,
-    /// transient confirmation ("已复制 …") drawn over the chat's top-right corner, never a chat line
+    /// transient confirmation ("已复制 …") drawn in the centre of the screen, never a chat line
     toast: Option<(String, std::time::Instant)>,
     /// a finished chat selection and the rect of its "发送到输入框" affordance: one click
     /// quotes the text into the input box; any key or other click dismisses it

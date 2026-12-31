@@ -735,28 +735,6 @@ impl App {
             );
             self.prompt_header = Some((area, back));
         }
-        // toast: top-right of the chat, one row below the prompt header (which owns row 0
-        // while scrolled back), so neither covers the other
-        let toast_row = u16::from(self.prompt_header.is_some());
-        let success = self.theme.style(Tone::Success);
-        if let Some(text) = self.live_toast()
-            && chat_a.height > toast_row
-            && chat_a.width > 4
-        {
-            // clip_to_width pads to the full width: trim so the toast hugs the right edge
-            let label = clip_to_width(&format!(" ✓ {text}"), chat_a.width as usize - 3)
-                .trim_end()
-                .to_string()
-                + " ";
-            let w = display_width(&label) as u16;
-            let area = Rect {
-                x: chat_a.x + chat_a.width.saturating_sub(w + 1),
-                y: chat_a.y + toast_row,
-                width: w,
-                height: 1,
-            };
-            f.render_widget(Paragraph::new(label).style(success.reversed()), area);
-        }
         // the selection's "发送到输入框" label, right where the drag ended
         if let Some((_, rect)) = &self.sel_send {
             let label = format!("[ {} ]", t("发送到输入框", "Send to input"));
@@ -2768,6 +2746,29 @@ impl App {
         // set apart whatever the terminal's own background is
         if let Some(keep) = self.modal_rect {
             crate::dialog::dim_outside(f, keep, self.theme);
+        }
+        // Transient confirmations sit in the middle of the screen, above scrims and
+        // panels, so they are not mistaken for a chat row or hidden at the corner.
+        let success = self.theme.style(Tone::Success);
+        let toast_text = self.live_toast().map(str::to_string);
+        if let Some(text) = toast_text
+            && area.width > 4
+            && area.height > 0
+        {
+            let raw = format!(" ✓ {text} ");
+            let width = display_width(&raw);
+            let label = clip_to_width(&raw, width.min(area.width as usize));
+            let w = display_width(&label).min(area.width as usize) as u16;
+            let toast_area = Rect {
+                x: area.x + (area.width - w) / 2,
+                y: area.y + area.height / 2,
+                width: w,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(label).style(success.reversed()),
+                toast_area,
+            );
         }
     }
 }

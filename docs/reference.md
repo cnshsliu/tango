@@ -811,7 +811,7 @@ returns with ↓ past the newest.
 
 After each assistant reply the chat shows a `[Copy]` button under it. A click copies that
 reply's original text to the clipboard (the same path as `/clipboard`) and confirms with a
-toast. A reply that was only reasoning has no button. `/copy` still copies the last or
+toast centred on the screen for two seconds (above dialogs and scrims). A reply that was only reasoning has no button. `/copy` still copies the last or
 Nth-last reply.
 
 ### The session manager (the `/resume` panel and `tango sessions`)

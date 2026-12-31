@@ -184,28 +184,45 @@ fn copy_confirmation_is_a_toast_not_a_chat_line_and_expires() {
     let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
     term.draw(|f| app.draw(f)).unwrap();
     // wide chars occupy two cells (the second is blank): compare the symbols without spaces
-    let row0: String = (0..60)
-        .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
-        .collect();
+    let row = |term: &Terminal<TestBackend>, y: u16| -> String {
+        (0..60)
+            .map(|x| term.backend().buffer()[(x, y)].symbol().to_string())
+            .collect()
+    };
+    let center: String = row(&term, 10);
     assert!(
-        row0.starts_with("      "),
-        "right-aligned, not at the left: {row0:?}"
+        center.replace(' ', "").contains("✓已复制66个字符到剪贴板"),
+        "centered vertically and horizontally: {center:?}"
     );
-    assert!(
-        row0.replace(' ', "").ends_with("✓已复制66个字符到剪贴板"),
-        "top-right: {row0:?}"
-    );
+    let x = center.chars().take_while(|c| *c == ' ').count();
+    let raw = " ✓ 已复制66个字符到剪贴板 ";
+    let w = display_width(raw);
+    assert_eq!(x, (60 - w) / 2, "screen-centred, not right-aligned: {center:?}");
+    assert!(!row(&term, 0).contains("已复制"), "not in the top-right corner");
     // expired: gone on the next draw
     app.toast = Some((
         "old".into(),
         std::time::Instant::now() - std::time::Duration::from_millis(TOAST_MS as u64 + 10),
     ));
     term.draw(|f| app.draw(f)).unwrap();
-    let row0: String = (0..60)
-        .map(|x| term.backend().buffer()[(x, 0)].symbol().to_string())
+    assert!(app.lines.iter().all(|l| !l.text.contains("old")) && app.toast.is_none());
+    assert!(!row(&term, 10).contains("old"));
+}
+
+#[test]
+fn a_long_toast_is_clipped_inside_a_narrow_terminal() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut app = App::new();
+    app.toast("这是一条非常长的复制提示，用于验证窄终端不会越界绘制");
+    let mut term = Terminal::new(TestBackend::new(20, 8)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let row: String = (0..20)
+        .map(|x| term.backend().buffer()[(x, 4)].symbol().to_string())
         .collect();
-    assert!(!row0.contains("old"));
-    assert!(app.toast.is_none());
+    assert!(
+        row.trim_start().starts_with('✓') && row.trim_end().ends_with('…'),
+        "clipped toast stays within the narrow screen: {row:?}"
+    );
 }
 
 #[test]

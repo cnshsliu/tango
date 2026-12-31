@@ -2163,6 +2163,8 @@ fn background_center_panel_screenshot() {
         "started":true,"completed":true,"batch":["process:a"]
     }}), &mut serve);
     shot("background-result-summary", &mut app);
+    app.toast("已复制助手回复");
+    shot("copy-toast-centred", &mut app);
 }
 
 #[test]
