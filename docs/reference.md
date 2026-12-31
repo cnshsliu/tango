@@ -2267,7 +2267,7 @@ late in the lease lifetime therefore extends a still-valid lease instead of lett
 model request cross its old expiry; an already-expired, revoked, or paused lease still fails closed
 before the child starts. The startup response must name the same `leaseId` and a future
 `expiresAtMs`; an empty response, missing/mismatched identity, or non-extending expiry is rejected
-instead of being mistaken for a successful renewal.
+instead of being mistaken for a successful renewal. Native supervision also watches trusted local `swarm launch` implementer/tester `agent-loop` processes: if one exits unexpectedly while its project remains running, the Runtime records `member.worker_auto_restart` and respawns it under the same supervisor with a fresh process/fenced identity, without replaying arbitrary commands or historical exits from before this Runtime started. It allows at most 3 automatic restarts per member in a rolling 10-minute window; beyond that it stops restarting and emits `member.worker_restart_exhausted` asking for human review and relaunch. Intentional stops and paused projects are never restarted.
 
 In the interactive Swarm TUI press `h` for the selected project's owner console. Use bare
 one-based numbers from the displayed member (M), task (T) and owner post (P) lists:

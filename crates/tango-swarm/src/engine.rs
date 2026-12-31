@@ -647,6 +647,90 @@ fn resumable_workers(tx: &Transaction<'_>, root: &SwarmRoot, sid: &str) -> Resul
     Ok(workers)
 }
 
+/// Native supervision: a trusted local `swarm launch` agent-loop that exits
+/// unexpectedly while its project is still running is re-spawned under the same
+/// supervisor rules, bounded per member to prevent crash loops. Only processes
+/// that exited after this Runtime started qualify; historical rows never replay.
+#[allow(clippy::type_complexity)]
+fn auto_restart_candidates(
+    tx: &Transaction<'_>,
+    root_path: &std::path::Path,
+    now_ms: i64,
+    started_at_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<Vec<(String, String, std::path::PathBuf, Vec<String>, std::path::PathBuf)>, StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT p.id,m.swarm_id,m.id,p.spec_json,s.template_id,m.role,m.node_id,m.status \
+         FROM supervised_processes p JOIN swarm_members m ON m.id=p.owner_id
+         JOIN swarms s ON s.id=m.swarm_id
+         WHERE p.owner_kind='swarm_member' AND p.state IN ('exited','failed')
+           AND p.ended_at_ms IS NOT NULL AND p.ended_at_ms >= ?1
+           AND s.state IN ('running','created')
+           AND m.status!='stopped' AND m.role IN ('implementer','tester') AND m.node_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM runtime_meta r WHERE r.key='worker_restart_seen:' || p.id)
+           AND NOT EXISTS(SELECT 1 FROM supervised_processes newer
+             WHERE newer.owner_kind=p.owner_kind AND newer.owner_id=p.owner_id AND newer.rowid>p.rowid)
+           AND NOT EXISTS(SELECT 1 FROM supervised_processes active
+             WHERE active.owner_kind=p.owner_kind AND active.owner_id=p.owner_id
+               AND active.state IN ('starting','running'))",
+    )?;
+    let rows = stmt.query_map(params![started_at_ms], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, String>(7)?))
+    })?.collect::<Result<Vec<_>, _>>()?;
+    let exe = std::env::current_exe().ok();
+    let mut restarts = Vec::new();
+    for (process_id, swarm_id, member_id, raw, template, role, node, _member_status) in rows {
+        tx.execute("INSERT OR IGNORE INTO runtime_meta(key,value) VALUES(?1,?2)",
+            params![format!("worker_restart_seen:{process_id}"), "1"])?;
+        if template.as_deref() != Some("software-delivery") || !matches!(role.as_str(), "implementer"|"tester") || node.is_some() {
+            continue;
+        }
+        let Ok(spec) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(program) = spec["args"][9].as_str() else { continue };
+        let program_path = std::path::Path::new(program);
+        let tango_name = format!("tango{}", std::env::consts::EXE_SUFFIX);
+        if !program_path.is_absolute() || program_path.file_name() != Some(tango_name.as_ref()) {
+            continue;
+        }
+        let args = json!(["worker","agent-loop","--root",root_path,"--swarm",swarm_id,"--member",member_id,"--program",program]);
+        let spec_program: Option<std::path::PathBuf> = spec["program"].as_str().map(std::path::PathBuf::from);
+        let spec_cwd: Option<std::path::PathBuf> = spec["cwd"].as_str().map(std::path::PathBuf::from);
+        if !exe.as_ref().is_some_and(|path| spec_program.as_ref() == Some(path))
+            || spec["args"] != args || spec_cwd.as_deref() != Some(root_path)
+        {
+            continue;
+        }
+        let count_key = format!("worker_restart_count:{member_id}");
+        let previous: Option<String> = tx.query_row(
+            "SELECT value FROM runtime_meta WHERE key=?1", params![count_key], |r| r.get(0),
+        ).optional()?;
+        let prev = previous.and_then(|v| serde_json::from_str::<Value>(&v).ok()).unwrap_or(Value::Null);
+        let window_start = prev["windowStartMs"].as_i64().filter(|w| now_ms.saturating_sub(*w) < 600_000).unwrap_or(now_ms);
+        let count = if window_start == now_ms { 1 } else { prev["count"].as_i64().unwrap_or(0) + 1 };
+        let state = json!({"count": count, "windowStartMs": window_start});
+        tx.execute(
+            "INSERT INTO runtime_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![count_key, state.to_string()],
+        )?;
+        if count > 3 {
+            events.push(NewEvent::new("member.worker_restart_exhausted", json!({
+                "swarmId": swarm_id, "memberId": member_id, "processId": process_id,
+                "restartsInWindow": count - 1, "windowMs": 600_000,
+                "reason": "worker exited repeatedly; automatic restart stopped, review logs and relaunch",
+            })));
+            continue;
+        }
+        events.push(NewEvent::new("member.worker_auto_restart", json!({
+            "swarmId": swarm_id, "memberId": member_id, "previousProcessId": process_id,
+            "restartInWindow": count, "maxRestarts": 3,
+        })));
+        restarts.push((swarm_id, member_id, spec_program.unwrap(), args.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect(), root_path.to_path_buf()));
+    }
+    Ok(restarts)
+}
+
 fn clear_worker_binding(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::Result<()> {
     // A delayed exit/stop must never clear the replacement's identity or heartbeat.
     tx.execute(
@@ -709,6 +793,7 @@ impl Engine {
                     risk_policy,
                     model_routes,
                     model_reservations: Vec::new(),
+                    started_at_ms: now_ms(),
                     max_frame_bytes,
                     engine_tx,
                     next_job_id: 0,
@@ -1031,6 +1116,7 @@ struct EngineCore {
     // The empty key is the optional legacy route. Exact routes never fall back on failure.
     model_routes: HashMap<String, (crate::config::ModelProxyConfig, Arc<crate::model_proxy::UpstreamGuard>)>,
     model_reservations: Vec<ModelReservation>,
+    started_at_ms: i64,
     max_frame_bytes: usize,
     engine_tx: Sender<EngineMsg>,
     next_job_id: u64,
@@ -3061,6 +3147,9 @@ impl EngineCore {
         let now = now_ms();
         let mut rpc_error: Option<RpcError> = None;
         let mut count = 0usize;
+        let root_path = self.root.path().to_path_buf();
+        let started_at = self.started_at_ms;
+        let mut worker_restarts: Vec<(String, String, PathBuf, Vec<String>, PathBuf)> = Vec::new();
         let result = self
             .store_mut()
             .write_tx_with_events(Actor::runtime(), now, |tx| {
@@ -3083,13 +3172,17 @@ impl EngineCore {
                                             ) {
                                                 Ok(()) => {
                                                     match crate::collab::sweep_infrastructure_blocks(tx, now, &mut events) {
-                                                        Ok(()) => {
-                                                            count = events
-                                                                .iter()
-                                                                .filter(|e| e.kind == "lease.expired")
-                                                                .count();
-                                                            Ok(((), events))
-                                                        }
+                                                        Ok(()) => match auto_restart_candidates(tx, &root_path, now, started_at, &mut events) {
+                                                            Ok(candidates) => {
+                                                                worker_restarts = candidates;
+                                                                count = events
+                                                                    .iter()
+                                                                    .filter(|e| e.kind == "lease.expired")
+                                                                    .count();
+                                                                Ok(((), events))
+                                                            }
+                                                            Err(error) => Err(StoreError::Invalid(format!("worker restart sweep: {error}"))),
+                                                        },
                                                         Err(error) => {
                                                             rpc_error = Some(error);
                                                             Err(StoreError::Invalid(
@@ -3132,6 +3225,11 @@ impl EngineCore {
         match result {
             Ok((_, records)) => {
                 self.broadcast(&records);
+                for (swarm_id, member_id, program, args, cwd) in worker_restarts {
+                    if let Err(error) = self.start_supervision_spawn(swarm_id, member_id, program, args, cwd) {
+                        self.log.warn("member.worker_auto_restart_failed", json!({ "error": error }));
+                    }
+                }
                 self.enforce_pause_deadlines()?;
                 Ok(count)
             }
@@ -3576,6 +3674,60 @@ impl EngineCore {
                 format!("collaboration failed: {error}"),
             )),
         }
+    }
+
+    fn start_supervision_spawn(
+        &mut self,
+        swarm_id: String,
+        member_id: String,
+        program_path: PathBuf,
+        args: Vec<String>,
+        cwd: PathBuf,
+    ) -> Result<(), String> {
+        let supervisor = self.supervisor.clone().ok_or("process supervisor unavailable")?;
+        let mut env = Vec::new();
+        for key in [
+            "PATH","HOME","USER","LOGNAME","TMPDIR","TEMP","TMP","LANG","LC_ALL","SYSTEMROOT",
+            "WINDIR","COMSPEC","PATHEXT","USERPROFILE","LOCALAPPDATA","APPDATA","HOMEDRIVE",
+            "HOMEPATH","SYSTEMDRIVE","PROGRAMDATA","PROGRAMFILES",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_string(), value));
+            }
+        }
+        let spec = crate::supervisor::ProcessSpec {
+            program: program_path,
+            args,
+            cwd,
+            env,
+            log_dir: self.root.path().join("logs").join("workers"),
+        };
+        if !self.shared.try_start_request() {
+            return Err("runtime is draining".into());
+        }
+        self.shared.mutation_started();
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        self.pending_jobs.insert(job_id, PendingJob {
+            conn_id: None, conn: None, request_id: None, cancel: None,
+            backup: false, mutating: true,
+        });
+        let tx = self.engine_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("swarm-worker-respawn-{job_id}"))
+            .spawn(move || {
+                let result = supervisor.spawn("swarm_member", &member_id, spec)
+                    .map_err(|error| RpcError::new(ErrorCode::Internal, format!("worker spawn failed: {error}")));
+                let outcome = JobOutcome::SpawnWorker { swarm_id, member_id, result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawned {
+            self.pending_jobs.remove(&job_id);
+            self.shared.mutation_finished();
+            self.shared.request_finished();
+            return Err(format!("failed to start worker respawn thread: {error}"));
+        }
+        Ok(())
     }
 
     fn start_worker_spawn(

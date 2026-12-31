@@ -246,6 +246,44 @@ fn resume_restarts_only_the_managed_agent_loop_after_pause() {
     assert!(member()["processId"].is_null());
 }
 
+#[cfg(unix)]
+#[test]
+fn native_supervision_restarts_unexpectedly_exited_agent_loop() {
+    let t = TestRoot::new("auto-restart-agent");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let c = tango_swarm::client::ensure_runtime_with_binary(
+        &root, &SwarmConfig::default(), Some(&t.config_home()), Path::new(bin()),
+    ).unwrap();
+    struct Shutdown<'a>(&'a Client);
+    impl Drop for Shutdown<'_> {
+        fn drop(&mut self) { let _ = self.0.request("runtime.shutdown", json!({"graceMs":500})); }
+    }
+    let _guard = Shutdown(&c);
+    let created = c.request("swarm.create", json!({"goal":"auto restart fixture", "templateId":"software-delivery", "autoPlan":false})).unwrap();
+    let id = &created["swarmId"];
+    let mid = &created["template"]["members"][0]["memberId"];
+    let query = json!({"swarmId":id});
+    let member = || c.request("worker.list", query.clone()).unwrap()["workers"].as_array().unwrap()
+        .iter().find(|m| m["memberId"] == *mid).unwrap().clone();
+    let program = t.path.join(format!("tango{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(bin(), &program).unwrap();
+    let first = c.request("worker.spawn", json!({"swarmId":id,"memberId":mid,
+        "args":["worker","agent-loop","--root",root.path(),"--swarm",id,"--member",mid,"--program",program]})).unwrap();
+    assert!(wait_until(|| member()["lastHeartbeatMs"].is_number(), Duration::from_secs(5)));
+    let pid = first["pid"].as_i64().unwrap() as i32;
+    let rc = unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert_eq!(rc, 0, "kill fixture agent loop");
+    assert!(wait_until(|| {
+        let m = member();
+        m["processId"].is_string() && m["processId"] != first["processId"] && m["lastHeartbeatMs"].is_number()
+    }, Duration::from_secs(7)), "native supervision did not restart worker: {}", member());
+    let audit = c.request("audit.query", json!({"swarmId":id,"limit":200})).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "member.worker_auto_restart"
+        && e["payload"]["previousProcessId"] == first["processId"]), "{events:?}");
+    c.request("worker.stop", json!({"memberId":mid})).unwrap();
+}
+
 #[test]
 fn runtime_spawns_supervises_and_stops_worker_loop_process() {
     let t = TestRoot::new("worker-sup");
