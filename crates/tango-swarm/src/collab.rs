@@ -12706,8 +12706,36 @@ fn request_approval(
             return Err(not_found("swarm not found"));
         }
     }
-    let subject = object.get("subject").cloned().unwrap_or_else(|| json!({}));
+    let mut subject = object.get("subject").cloned().unwrap_or_else(|| json!({}));
     let requested_by = opt_str(object, "requestedBy").unwrap_or("user");
+    let grant_type: String = opt_str(object, "grantType")
+        .or_else(|| subject["grantType"].as_str())
+        .unwrap_or("one-time").to_string();
+    if !matches!(grant_type.as_str(), "one-time" | "standing") {
+        return Err(invalid("grantType must be \"one-time\" or \"standing\""));
+    }
+    let scope: String = opt_str(object, "scope")
+        .or_else(|| subject["scope"].as_str())
+        .or_else(|| subject["url"].as_str())
+        .or_else(|| subject["target"].as_str())
+        .unwrap_or(kind).to_string();
+    let why: String = opt_str(object, "reason")
+        .or_else(|| subject["reason"].as_str())
+        .unwrap_or("not specified by requester").to_string();
+    let impact: String = opt_str(object, "impact")
+        .or_else(|| subject["impact"].as_str())
+        .unwrap_or("仅限 subject 中描述的单次动作；不自动授予其他主机、文件或成员权限").to_string();
+    let brief = json!({
+        "scope": scope,
+        "why": why,
+        "impact": impact,
+        "grantType": grant_type,
+        "authorityNote": "此为审批说明与审计标签，不替代 Runtime 的成员 grant、Secret Broker allowedHosts 与沙箱校验。",
+    });
+    if let Some(map) = subject.as_object_mut() {
+        map.insert("decisionBrief".into(), brief.clone());
+        map.insert("grantType".into(), json!(grant_type));
+    }
     let id = format!("ap-{}", uuid_v4());
     tx.execute(
         "INSERT INTO approvals(id,swarm_id,task_id,kind,requested_by,subject_json,status,created_at_ms) \
@@ -12750,17 +12778,20 @@ fn decide_approval(
         .ok_or_else(|| invalid("approved must be a boolean"))?;
     let decided_by = req_str(object, "decidedBy")?;
     let reason = opt_str(object, "reason").unwrap_or("");
-    let row: Option<(Option<String>, Option<String>, String)> = tx
+    let row: Option<(Option<String>, Option<String>, String, String)> = tx
         .query_row(
-            "SELECT swarm_id,task_id,status FROM approvals WHERE id=?1",
+            "SELECT swarm_id,task_id,status,subject_json FROM approvals WHERE id=?1",
             params![approval_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(internal)?;
-    let Some((swarm_id, task_id, status)) = row else {
+    let Some((swarm_id, task_id, status, subject_json)) = row else {
         return Err(not_found("approval not found"));
     };
+    let subject: Value = serde_json::from_str(&subject_json).unwrap_or(Value::Null);
+    let decision_brief = subject["decisionBrief"].clone();
+    let grant_type = subject["grantType"].as_str().unwrap_or("one-time").to_string();
     if status != "pending" {
         return Err(conflict(format!("approval is already {status}")));
     }
@@ -12803,10 +12834,12 @@ fn decide_approval(
             "approved": approved,
             "decidedBy": decided_by,
             "reason": reason,
+            "grantType": grant_type,
+            "decisionBrief": decision_brief,
         }),
     )];
     Ok((
-        json!({ "approvalId": approval_id, "status": new_status }),
+        json!({"approvalId": approval_id, "status": new_status, "grantType": grant_type}),
         events,
     ))
 }
@@ -15336,6 +15369,34 @@ mod exhausted_retry_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn approval_explains_scope_reason_impact_and_grant_duration() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-appr", 3);
+        let requested = write(&tx, &root, "approval.request", json!({
+            "kind":"broker.http","swarmId":"sw-appr",
+            "subject":{"url":"https://api.example.com/v1/items"},
+            "scope":"https://api.example.com/v1/items only",
+            "reason":"read issue status for the task",
+            "impact":"GET request to this URL; no other host",
+            "grantType":"standing"
+        }), 1000).unwrap();
+        assert_eq!(requested.1[0].payload["subject"]["decisionBrief"]["scope"], "https://api.example.com/v1/items only");
+        assert_eq!(requested.1[0].payload["subject"]["decisionBrief"]["grantType"], "standing");
+        let id = requested.0["approvalId"].as_str().unwrap();
+        let decided = write(&tx, &root, "approval.decide", json!({
+            "approvalId":id,"approved":true,"decidedBy":"user","reason":"verified"
+        }), 1100).unwrap();
+        assert_eq!(decided.0["grantType"], "standing");
+        assert_eq!(decided.1[0].payload["decisionBrief"]["why"], "read issue status for the task");
+        assert_eq!(decided.1[0].payload["grantType"], "standing");
+        assert!(write(&tx, &root, "approval.request", json!({
+            "kind":"broker.http","swarmId":"sw-appr","grantType":"forever"
+        }), 1200).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
