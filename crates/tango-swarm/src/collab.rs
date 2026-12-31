@@ -110,6 +110,7 @@ pub fn is_read_method(method: &str) -> bool {
         method,
         "swarm.get"
             | "swarm.list"
+            | "swarm.finishPreview"
             | "swarm.goalHistory"
             | "swarm.define"
             | "resource.status"
@@ -741,6 +742,7 @@ pub fn query(
         "swarm.get" => get_swarm(conn, params),
         "swarm.list" => list_swarms(conn),
         "swarm.goalHistory" => goal_history(conn, params),
+        "swarm.finishPreview" => swarm_finish_preview(conn, params),
         "swarm.define" => define_swarm(root, params),
         "delegation.list" => list_delegations(conn, params),
         "delegation.lineage" => delegation_lineage(conn, params),
@@ -939,6 +941,84 @@ fn resolve_plan_mode(
 /// Unified creation preview shared by natural-language, wizard and declarative-file entry points.
 /// It never mutates Runtime state; callers turn the returned definition into `swarm.create` once
 /// required confirmations (autonomy, budgetCny, reviewable acceptance) are supplied.
+/// Read-only "how close is this project to done?" view combining tasks,
+/// acceptance, approvals, active work and integration queue. It never closes
+/// anything or fabricates readiness; every remaining blocker is actionable.
+fn swarm_finish_preview(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let swarm = conn.query_row(
+        "SELECT state,goal,budget_cny,spent_cny FROM swarms WHERE id=?1",
+        params![swarm_id], |r| Ok((
+            r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,f64>(2)?,
+            r.get::<_,f64>(3)?,
+        )),
+    ).optional().map_err(internal)?.ok_or_else(|| not_found("swarm not found"))?;
+    let (state, goal, budget, spent) = swarm;
+    let pause_reason: Option<String> = load_swarm_pause_detail(conn, swarm_id)?
+        .and_then(|d| d["reason"].as_str().map(str::to_string));
+    let task_rows: Vec<(String,String,String,i64)> = {
+        let mut stmt = conn.prepare("SELECT id,title,status,attempt FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms,id").map_err(internal)?;
+        let mapped = stmt.query_map(params![swarm_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+            .map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        mapped
+    };
+    let incomplete: Vec<Value> = task_rows.iter().filter(|(_,_,status,_)| status != "completed" && status != "cancelled")
+        .map(|(id,title,status,attempt)| json!({"taskId":id,"title":title,"status":status,"attempt":attempt})).collect();
+    let blocked_tasks: Vec<Value> = task_rows.iter().filter(|(_,_,status,_)| matches!(status.as_str(), "paused"|"blocked"|"failed"))
+        .map(|(id,title,status,attempt)| json!({"taskId":id,"title":title,"status":status,"attempt":attempt})).collect();
+    let acceptance: Vec<Value> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.criterion_id,c.status,c.updated_by,c.updated_at_ms FROM acceptance_states c \
+             JOIN swarms s ON s.id=c.swarm_id WHERE c.swarm_id=?1",
+        ).map_err(internal)?;
+        let mapped = stmt.query_map(params![swarm_id], |r| Ok(json!({
+            "criterionId":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?,
+            "evaluatedBy":r.get::<_,Option<String>>(2)?,"updatedAtMs":r.get::<_,i64>(3)?
+        }))).map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        mapped
+    };
+    let pending_acceptance = acceptance.iter().filter(|a| a["status"] == "pending").count();
+    let unsatisfied_acceptance: Vec<Value> = acceptance.iter().filter(|a| a["status"] != "satisfied").cloned().collect();
+    let pending_approvals: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM approvals WHERE swarm_id=?1 AND status='pending' ORDER BY created_at_ms").map_err(internal)?;
+        let mapped = stmt.query_map(params![swarm_id], |r| r.get::<_,String>(0))
+            .map_err(internal)?.collect::<Result<Vec<_>,_>>().map_err(internal)?;
+        mapped
+    };
+    let count = |sql: &str| -> i64 { conn.query_row(sql, params![swarm_id], |r| r.get(0)).unwrap_or(0) };
+    let active_leases = count("SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'");
+    let active_writers = count("SELECT COUNT(*) FROM task_writers WHERE swarm_id=?1 AND ended_at_ms IS NULL");
+    let active_processes = count("SELECT COUNT(*) FROM supervised_processes p JOIN swarm_members m ON m.id=p.owner_id WHERE m.swarm_id=?1 AND p.owner_kind='swarm_member' AND p.state IN ('starting','running')");
+    let queued_integration = count("SELECT COUNT(*) FROM integration_queue WHERE swarm_id=?1 AND status IN ('queued','integrating')");
+    let mut next_actions: Vec<String> = Vec::new();
+    if state == "paused" || state == "pause_requested" {
+        next_actions.push(format!("resolve pause ({}), then swarm resume", pause_reason.unwrap_or_else(|| "unspecified".into())));
+    }
+    if !pending_approvals.is_empty() { next_actions.push(format!("approval.list and decide {} pending approval(s)", pending_approvals.len())); }
+    if active_leases > 0 || active_writers > 0 { next_actions.push(format!("wait for active work: leases={active_leases}, writers={active_writers}")); }
+    else if !incomplete.is_empty() {
+        next_actions.push("continue tasks; launch missing workers or task.retry blocked/failed tasks after fixing cause".into());
+    }
+    if queued_integration > 0 { next_actions.push(format!("process {queued_integration} queued integration delivery item(s)")); }
+    if pending_acceptance > 0 { next_actions.push(format!("independent reviewer must evaluate {pending_acceptance} pending acceptance criterion/criteria with real evidence")); }
+    if !unsatisfied_acceptance.is_empty() && pending_acceptance == 0 { next_actions.push("resolve failed/blocked acceptance criteria with evidence-backed rework".into()); }
+    let ready_to_deliver = matches!(state.as_str(), "running" | "completed")
+        && incomplete.is_empty() && unsatisfied_acceptance.is_empty()
+        && pending_approvals.is_empty() && active_leases == 0 && active_writers == 0
+        && queued_integration == 0;
+    if ready_to_deliver && state == "running" { next_actions.push("all tasks and acceptance are complete; confirm integration delivery and archive".into()); }
+    Ok(json!({
+        "swarmId":swarm_id,"state":state,"goal":goal,"budgetCny":budget,"budgetUnlimited":budget<=0.0,"spentCny":spent,
+        "readyToDeliver":ready_to_deliver,"incompleteTasks":incomplete,"blockedTasks":blocked_tasks,
+        "acceptance":acceptance,"pendingAcceptance":pending_acceptance,"unsatisfiedAcceptance":unsatisfied_acceptance,
+        "pendingApprovalIds":pending_approvals,"activeLeases":active_leases,"activeWriters":active_writers,
+        "activeProcesses":active_processes,"queuedIntegration":queued_integration,
+        "nextActions":next_actions,
+        "note":"read-only preview; never auto-completes tasks or evaluates acceptance",
+    }))
+}
+
 fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let goal = req_str(object, "goal")?;
@@ -1106,6 +1186,21 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
         "warnings": warnings,
         "autonomyOptions": ["guarded", "autonomous", "supervised"],
         "suggestedBudgetCny": suggested_budget,
+        "budgetProposal": {
+            "suggestedCny": suggested_budget,
+            "source": if object.get("budgetCny").is_some() { "explicitInput" }
+                      else if template.is_some() { "templateSuggestion" } else { "runtimeDefault" },
+            "confirmed": budget_cny.is_some(),
+            "hardCap": budget_cny.is_some_and(|b| b > 0.0),
+            "unlimitedIfZero": true,
+            "note": "预览不会创建项目；预算必须由调用者明确确认，0 表示无上限，软提醒不等于硬上限",
+        },
+        "permissionBoundary": {
+            "granted": false,
+            "authority": "创建预览不授予任何权限；创建后仍须显式 member.grant / Secret Broker 最小范围与允许主机 / 沙箱校验",
+            "requestedDirsNotGranted": object.get("allowedDirs").cloned().unwrap_or(Value::Null),
+            "requestedToolsNotGranted": object.get("allowedTools").cloned().unwrap_or(Value::Null),
+        },
         "template": template.as_ref().map(crate::templates::template_json),
         "planPreview": planned.iter().map(planned_task_json).collect::<Vec<_>>(),
     }))
@@ -15369,6 +15464,31 @@ mod exhausted_retry_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn define_previews_budget_source_and_finish_preview_lists_real_blockers() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        let preview = query(&tx, &root, "swarm.define", &json!({"goal":"one sentence delivery"})).unwrap();
+        assert_eq!(preview["budgetProposal"]["source"], "templateSuggestion");
+        assert_eq!(preview["budgetProposal"]["confirmed"], false);
+        assert_eq!(preview["permissionBoundary"]["granted"], false);
+        assert!(preview["missingConfirmations"].as_array().unwrap().iter().any(|v| v=="budgetCny"));
+        let explicit = query(&tx, &root, "swarm.define", &json!({
+            "goal":"one sentence delivery","budgetCny":0,"autonomy":"guarded"
+        })).unwrap();
+        assert_eq!(explicit["budgetProposal"]["source"], "explicitInput");
+        assert_eq!(explicit["budgetProposal"]["unlimitedIfZero"], true);
+        assert_eq!(explicit["budgetProposal"]["hardCap"], false);
+        seed_swarm(&tx, "sw-preview", 3);
+        add_member(&tx, &root, "sw-preview", "coder");
+        create_task(&tx, &root, "sw-preview", "work", json!({}), 1000);
+        let finish = query(&tx, &root, "swarm.finishPreview", &json!({"swarmId":"sw-preview"})).unwrap();
+        assert_eq!(finish["readyToDeliver"], false);
+        assert_eq!(finish["incompleteTasks"].as_array().unwrap().len(), 1);
+        assert!(!finish["nextActions"].as_array().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

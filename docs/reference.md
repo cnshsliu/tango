@@ -1726,7 +1726,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `model.request`, `model.route` (IPC configuration lookup/refresh),
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
 `team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
-Read methods: `swarm.get|list|goalHistory|define`,
+Read methods: `swarm.get|list|finishPreview|goalHistory|define`,
 `resource.status`, `resource.cleanupCheck`, `cost.attribution`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query|export`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `worker.diagnose`, `template.list|get`,
@@ -1822,7 +1822,7 @@ budgetCny?, acceptance?, tasks?, mode?, projectRoot?, baseRef?, allowedDirs?, al
 read-only preview shared by natural language, interactive wizard and declarative file entry
 points: it matches/recommends a template, lists its roles, normalizes/suggests acceptance criteria
 (warning when inferred), previews planned tasks, reports `suggestedBudgetCny`,
-`missingConfirmations` (e.g. `autonomy`, `budgetCny`) and warnings (e.g. no template matched),
+`missingConfirmations` (e.g. `autonomy`, `budgetCny`), `budgetProposal` naming the source (`explicitInput`/`templateSuggestion`/`runtimeDefault`), confirmation state, hard-cap vs unlimited-zero semantics, `permissionBoundary` declaring that preview grants no permissions and echoes requested dirs/tools only as not granted, and warnings (e.g. no template matched),
 and returns a `definition` object ready to pass to `swarm.create` after explicit choices. It
 never creates or mutates a Swarm. `tango-swarm-runtime swarm define --goal <text> [--template
 <id|auto>] [--project <dir>] [--base-ref <ref>] [--autonomy <mode>] [--budget <cny>]
@@ -1837,6 +1837,12 @@ configuration, requires an explicit autonomy choice, asks for the hard budget (E
 suggestion), then calls the same `swarm.create` RPC. All three paths record `creationSource`
 (`natural`/`wizard`/`file`/`cli`/`api`) in the `swarm.created` audit event and produce equivalent
 Swarm definitions/events once autonomy and budget are fixed.
+
+`swarm.finishPreview {swarmId}` is a read-only end-of-project checklist: it lists incomplete and
+blocked tasks, acceptance states, pending approval IDs, active leases/writers/processes and queued
+integration items, derives concrete `nextActions`, and reports `readyToDeliver` only when all
+non-cancelled tasks and required acceptance are satisfied with no active work, approvals or queued
+integration. It never auto-completes tasks or evaluates acceptance.
 
 Completed Swarms are archived automatically by maintenance into
 `<root>/archives/<swarmId>.json` (`swarm.archived` event); archive documents keep goal/acceptance
