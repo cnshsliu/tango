@@ -15,7 +15,10 @@ pub struct RiskPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelProxyConfig {
-    /// Sole upstream OpenAI-compatible chat-completions endpoint.
+    /// Independent, complete routes keyed by exact Swarm ID. No recursive routing.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub routes: std::collections::BTreeMap<String, ModelProxyConfig>,
+    /// OpenAI-compatible chat-completions endpoint.
     pub url: String,
     /// Secret Broker reference name resolved inside the Runtime only.
     pub secret_name: String,
@@ -43,6 +46,7 @@ pub struct ModelProxyConfig {
 impl Default for ModelProxyConfig {
     fn default() -> Self {
         Self {
+            routes: Default::default(),
             url: String::new(),
             secret_name: String::new(),
             model: String::new(),
@@ -211,6 +215,22 @@ impl SwarmConfig {
             ));
         }
         if let Some(proxy) = &self.model_proxy {
+            for (id, route) in &proxy.routes {
+                if !id.starts_with("sw-") || id.len() <= 3 || id.chars().any(|c| c.is_whitespace() || c.is_control())
+                    || !route.routes.is_empty()
+                {
+                    return Err(ConfigError::Invalid("modelProxy.routes requires full swarm IDs and non-nested routes".into()));
+                }
+                self.validate_proxy(route).map_err(|e| ConfigError::Invalid(format!("modelProxy.routes.{id}: {e}")))?;
+            }
+            if proxy.routes.is_empty() || !proxy.url.is_empty() || !proxy.secret_name.is_empty() || !proxy.model.is_empty() {
+                self.validate_proxy(proxy)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_proxy(&self, proxy: &ModelProxyConfig) -> Result<(), ConfigError> {
             proxy.upstream_guard()?;
             if proxy.url.trim().is_empty() {
                 return Err(ConfigError::Invalid(
@@ -275,7 +295,6 @@ impl SwarmConfig {
                     )));
                 }
             }
-        }
         Ok(())
     }
 

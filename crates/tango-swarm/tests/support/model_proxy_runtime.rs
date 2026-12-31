@@ -3,8 +3,9 @@ use common::TestRoot;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tango_swarm::client::Client;
 use tango_swarm::config::{ModelProxyConfig, RiskPolicy, SwarmConfig};
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
@@ -1450,4 +1451,726 @@ fn model_request_checks_task_budget_before_upstream() {
     let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
     srv.wait().unwrap();
     std::env::remove_var(&var);
+}
+
+// --- Multi-swarm routed model proxy (`swarm.modelProxy.routes`) ---
+
+fn model_proxy_from_json(value: Value) -> ModelProxyConfig {
+    serde_json::from_value(value).expect("swarm.modelProxy must parse, including nested routes")
+}
+
+struct EnvGuard(String);
+
+impl EnvGuard {
+    fn set(name: String, value: &str) -> Self {
+        std::env::set_var(&name, value);
+        Self(name)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        std::env::remove_var(&self.0);
+    }
+}
+
+struct RouteProject {
+    swarm_id: String,
+    member_id: String,
+    task_id: String,
+    lease_id: String,
+    token: i64,
+    session_token: String,
+}
+
+fn create_route_project(c: &Client, goal: &str, budget_cny: f64) -> RouteProject {
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": goal, "autonomy": "autonomous", "budgetCny": budget_cny}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "coder", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    RouteProject {
+        swarm_id,
+        member_id,
+        task_id: String::new(),
+        lease_id: String::new(),
+        token: 0,
+        session_token: String::new(),
+    }
+}
+
+fn refresh_route_project(c: &Client, project: &mut RouteProject) {
+    // Runtime restarts invalidate prior task leases; create a fresh assignment
+    // in the persisted Swarm/Member so the reopened config can serve requests.
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": project.swarm_id,
+                "title": "routed model task after reopen",
+                "requiredCapabilities": ["code"]
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .expect("task id")
+        .to_string();
+    let detail = c
+        .request("task.get", json!({"taskId": task_id}))
+        .unwrap();
+    let lease_id = detail["task"]["leaseId"]
+        .as_str()
+        .expect("active task lease after runtime restart")
+        .to_string();
+    let token = detail["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lease| lease["status"] == "active")
+        .expect("active lease entry")
+        ["fencingToken"]
+        .as_i64()
+        .expect("fencing token");
+    let session_token = c
+        .request(
+            "member.session.create",
+            json!({"swarmId": project.swarm_id, "memberId": project.member_id, "ttlMs": 120000}),
+        )
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    project.task_id = task_id;
+    project.lease_id = lease_id;
+    project.token = token;
+    project.session_token = session_token;
+}
+
+fn route_model_params(project: &RouteProject, body: Value) -> Value {
+    json!({
+        "swarmId": project.swarm_id,
+        "memberId": project.member_id,
+        "taskId": project.task_id,
+        "leaseId": project.lease_id,
+        "fencingToken": project.token,
+        "memberSessionToken": project.session_token,
+        "body": body
+    })
+}
+
+fn register_secret_for_hosts(
+    c: &Client,
+    swarm_id: Option<&str>,
+    name: &str,
+    hosts: &[String],
+    var: &str,
+) {
+    let mut params = json!({
+        "name": name,
+        "source": "environment",
+        "variable": var,
+        "allowedHosts": hosts,
+        "injectHeader": "Authorization",
+        "injectFormat": "Bearer {value}"
+    });
+    if let Some(swarm_id) = swarm_id {
+        params["swarmId"] = json!(swarm_id);
+    }
+    c.request("secret.register", params).unwrap();
+}
+
+fn register_route_secret(c: &Client, swarm_id: Option<&str>, name: &str, port: u16, var: &str) {
+    register_secret_for_hosts(
+        c,
+        swarm_id,
+        name,
+        &[format!("127.0.0.1:{port}")],
+        var,
+    );
+}
+
+struct HeldProvider {
+    port: u16,
+    captured: Arc<Mutex<Vec<String>>>,
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldProvider {
+    fn start(sse: &str) -> (Self, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<String>();
+        let response = sse_response(sse);
+        let captured_thread = Arc::clone(&captured);
+        let gate_thread = Arc::clone(&gate);
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let raw = read_request(&mut stream);
+                        captured_thread.lock().unwrap().push(raw.clone());
+                        let _ = tx.send(raw);
+                        let (lock, cvar) = &*gate_thread;
+                        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !*released
+                            && !stop_thread.load(Ordering::SeqCst)
+                            && Instant::now() < deadline
+                        {
+                            let (guard, _) = cvar
+                                .wait_timeout(released, Duration::from_millis(10))
+                                .unwrap_or_else(|p| p.into_inner());
+                            released = guard;
+                        }
+                        drop(released);
+                        if !stop_thread.load(Ordering::SeqCst) {
+                            let _ = stream.write_all(response.as_bytes());
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (
+            Self {
+                port,
+                captured,
+                gate,
+                stop,
+                handle: Some(handle),
+            },
+            rx,
+        )
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.gate;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+impl Drop for HeldProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_single_sse(
+    listener: TcpListener,
+    sse: &'static str,
+) -> std::thread::JoinHandle<Vec<String>> {
+    listener.set_nonblocking(true).unwrap();
+    let response = sse_response(sse);
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut raws = Vec::new();
+        while raws.is_empty() && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let raw = read_request(&mut stream);
+                    raws.push(raw);
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        raws
+    })
+}
+
+#[test]
+fn model_proxy_routes_dispatch_two_swarms_with_own_secret_model_price_concurrently() {
+    let pid = std::process::id();
+    let _env_a = EnvGuard::set(
+        format!("TANGO_TEST_MODEL_ROUTE_CONC_A_{pid}"),
+        "route-secret-alpha",
+    );
+    let _env_b = EnvGuard::set(
+        format!("TANGO_TEST_MODEL_ROUTE_CONC_B_{pid}"),
+        "route-secret-beta",
+    );
+    let _env_root = EnvGuard::set(
+        format!("TANGO_TEST_MODEL_ROUTE_CONC_ROOT_{pid}"),
+        "route-secret-root",
+    );
+    let root_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    root_listener.set_nonblocking(true).unwrap();
+    let root_port = root_listener.local_addr().unwrap().port();
+    let sse_a = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"alpha-upstream-ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let sse_b = concat!(
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"beta-upstream-ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (provider_a, arrivals_a) = HeldProvider::start(sse_a);
+    let (provider_b, arrivals_b) = HeldProvider::start(sse_b);
+
+    let t = TestRoot::new("model-proxy-routes-concurrent");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default()))
+        .unwrap();
+    let bootstrap = Client::connect_local(&root).unwrap();
+    let mut project_a = create_route_project(&bootstrap, "project alpha", 20.0);
+    let mut project_b = create_route_project(&bootstrap, "project beta", 20.0);
+    register_route_secret(
+        &bootstrap,
+        Some(&project_a.swarm_id),
+        "route-key-a",
+        provider_a.port,
+        &format!("TANGO_TEST_MODEL_ROUTE_CONC_A_{pid}"),
+    );
+    register_route_secret(
+        &bootstrap,
+        Some(&project_b.swarm_id),
+        "route-key-b",
+        provider_b.port,
+        &format!("TANGO_TEST_MODEL_ROUTE_CONC_B_{pid}"),
+    );
+    register_route_secret(
+        &bootstrap,
+        None,
+        "root-key",
+        root_port,
+        &format!("TANGO_TEST_MODEL_ROUTE_CONC_ROOT_{pid}"),
+    );
+
+    // Swarm IDs are generated by the runtime; persist the projects, then reopen
+    // the same runtime root with routes keyed by those exact full IDs.
+    bootstrap
+        .request("runtime.shutdown", json!({"graceMs": 300}))
+        .unwrap();
+    srv.wait().unwrap();
+    drop(bootstrap);
+
+    let mut routes = serde_json::Map::new();
+    routes.insert(
+        project_a.swarm_id.clone(),
+        json!({
+            "url": format!("http://127.0.0.1:{}/v1/chat/completions", provider_a.port),
+            "secretName": "route-key-a",
+            "model": "model-a",
+            "inputPriceCnyPerMillionTokens": 2.0,
+            "outputPriceCnyPerMillionTokens": 10.0,
+            "maxConcurrent": 1,
+            "maxRetries": 0,
+            "connectTimeoutMs": 1000,
+            "readTimeoutMs": 3000,
+            "writeTimeoutMs": 1000
+        }),
+    );
+    routes.insert(
+        project_b.swarm_id.clone(),
+        json!({
+            "url": format!("http://127.0.0.1:{}/v1/chat/completions", provider_b.port),
+            "secretName": "route-key-b",
+            "model": "model-b",
+            "inputPriceCnyPerMillionTokens": 100.0,
+            "outputPriceCnyPerMillionTokens": 200.0,
+            "maxConcurrent": 1,
+            "maxRetries": 0,
+            "connectTimeoutMs": 1000,
+            "readTimeoutMs": 3000,
+            "writeTimeoutMs": 1000
+        }),
+    );
+    let cfg = SwarmConfig {
+        model_proxy: Some(model_proxy_from_json(json!({
+            "url": format!("http://127.0.0.1:{root_port}/v1/chat/completions"),
+            "secretName": "root-key",
+            "model": "root-model",
+            "inputPriceCnyPerMillionTokens": 1000.0,
+            "outputPriceCnyPerMillionTokens": 1000.0,
+            "maxConcurrent": 1,
+            "maxRetries": 0,
+            "connectTimeoutMs": 1000,
+            "readTimeoutMs": 2000,
+            "writeTimeoutMs": 1000,
+            "routes": Value::Object(routes)
+        }))),
+        ..SwarmConfig::default()
+    };
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let client = Client::connect_local(&root).unwrap();
+    refresh_route_project(&client, &mut project_a);
+    refresh_route_project(&client, &mut project_b);
+
+    let body = json!({
+        "model": "swarm/runtime",
+        "stream": true,
+        "max_tokens": 1000,
+        "messages": [{"role": "user", "content": "routed concurrent prompt"}]
+    });
+    let params_a = route_model_params(&project_a, body.clone());
+    let params_b = route_model_params(&project_b, body);
+    let root_a = root.clone();
+    let root_b = root.clone();
+    let request_a = std::thread::spawn(move || {
+        Client::connect_local(&root_a)
+            .unwrap()
+            .request("model.request", params_a)
+    });
+    let request_b = std::thread::spawn(move || {
+        Client::connect_local(&root_b)
+            .unwrap()
+            .request("model.request", params_b)
+    });
+
+    let arrival_a = arrivals_a.recv_timeout(Duration::from_secs(4));
+    let arrival_b = arrivals_b.recv_timeout(Duration::from_secs(4));
+    let both_in_flight_before_release = arrival_a.is_ok() && arrival_b.is_ok();
+    // Always release so a regression that serializes the two routes fails fast
+    // instead of leaving upstream/request threads blocked.
+    provider_a.release();
+    provider_b.release();
+    let result_a = request_a.join().unwrap();
+    let result_b = request_b.join().unwrap();
+    let raw_a = provider_a.finish();
+    let raw_b = provider_b.finish();
+
+    assert!(
+        root_listener.accept().is_err(),
+        "routed requests must not fall back to the top-level modelProxy target"
+    );
+    assert!(
+        both_in_flight_before_release,
+        "both routed requests must reach their providers concurrently (each route owns its guard/limits): a={arrival_a:?}, b={arrival_b:?}"
+    );
+
+    let result_a = result_a.expect("route A model request succeeds");
+    let result_b = result_b.expect("route B model request succeeds");
+    assert_eq!(result_a["status"], 200, "{result_a}");
+    assert_eq!(result_b["status"], 200, "{result_b}");
+    assert!(
+        result_a["body"].as_str().unwrap().contains("alpha-upstream-ok"),
+        "{result_a}"
+    );
+    assert!(
+        result_b["body"].as_str().unwrap().contains("beta-upstream-ok"),
+        "{result_b}"
+    );
+    assert!(
+        !result_a["body"].as_str().unwrap().contains("beta-upstream-ok"),
+        "{result_a}"
+    );
+    assert!(
+        !result_b["body"].as_str().unwrap().contains("alpha-upstream-ok"),
+        "{result_b}"
+    );
+
+    assert_eq!(raw_a.len(), 1, "route A provider must see one upstream request");
+    assert_eq!(raw_b.len(), 1, "route B provider must see one upstream request");
+    let raw_a_text = raw_a[0].clone();
+    let raw_b_text = raw_b[0].clone();
+    let raw_a_lower = raw_a_text.to_ascii_lowercase();
+    let raw_b_lower = raw_b_text.to_ascii_lowercase();
+    assert!(
+        raw_a_lower.contains("authorization: bearer route-secret-alpha"),
+        "{raw_a_text}"
+    );
+    assert!(
+        raw_b_lower.contains("authorization: bearer route-secret-beta"),
+        "{raw_b_text}"
+    );
+    assert!(raw_a_text.contains("\"model\":\"model-a\""), "{raw_a_text}");
+    assert!(raw_b_text.contains("\"model\":\"model-b\""), "{raw_b_text}");
+    assert!(!raw_a_lower.contains("route-secret-beta"), "{raw_a_text}");
+    assert!(!raw_b_lower.contains("route-secret-alpha"), "{raw_b_text}");
+    assert!(!raw_a_text.contains("\"model\":\"model-b\""), "{raw_a_text}");
+    assert!(!raw_b_text.contains("\"model\":\"model-a\""), "{raw_b_text}");
+
+    // Each project is billed with its own route price: A = 0.007 CNY, B = 0.2 CNY.
+    let cost_a = 1000.0 * 2.0 / 1_000_000.0 + 500.0 * 10.0 / 1_000_000.0;
+    let cost_b = 1000.0 * 100.0 / 1_000_000.0 + 500.0 * 200.0 / 1_000_000.0;
+    let status_a = client
+        .request("budget.status", json!({"swarmId": project_a.swarm_id}))
+        .unwrap();
+    let status_b = client
+        .request("budget.status", json!({"swarmId": project_b.swarm_id}))
+        .unwrap();
+    assert!(
+        (status_a["spentCny"].as_f64().unwrap() - cost_a).abs() < 1e-9,
+        "{status_a}"
+    );
+    assert!(
+        (status_b["spentCny"].as_f64().unwrap() - cost_b).abs() < 1e-9,
+        "{status_b}"
+    );
+    for (project, expected_cost, expected_model) in [
+        (&project_a, cost_a, "model-a"),
+        (&project_b, cost_b, "model-b"),
+    ] {
+        let actions = client
+            .request("action.list", json!({"swarmId": project.swarm_id}))
+            .unwrap();
+        let action = &actions["actions"][0];
+        assert_eq!(action["result"]["inputTokens"], 1000, "{actions}");
+        assert_eq!(action["result"]["outputTokens"], 500, "{actions}");
+        assert!(
+            (action["result"]["costCny"].as_f64().unwrap() - expected_cost).abs() < 1e-9,
+            "{actions}"
+        );
+        let audit = client
+            .request(
+                "audit.query",
+                json!({"swarmId": project.swarm_id, "limit": 500}),
+            )
+            .unwrap();
+        let completed = audit["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "model.request_completed")
+            .expect("model.request_completed event");
+        assert_eq!(completed["payload"]["model"], expected_model, "{completed}");
+    }
+
+    client
+        .request("runtime.shutdown", json!({"graceMs": 300}))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn model_proxy_routes_reject_cross_swarm_secret_without_wrong_fallback() {
+    let pid = std::process::id();
+    let _env_a = EnvGuard::set(
+        format!("TANGO_TEST_MODEL_ROUTE_SCOPE_A_{pid}"),
+        "scope-secret-alpha",
+    );
+    let _env_root = EnvGuard::set(
+        format!("TANGO_TEST_MODEL_ROUTE_SCOPE_ROOT_{pid}"),
+        "scope-secret-root",
+    );
+    let listener_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener_a.set_nonblocking(true).unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let listener_b = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener_b.set_nonblocking(true).unwrap();
+    let port_b = listener_b.local_addr().unwrap().port();
+    let root_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    root_listener.set_nonblocking(true).unwrap();
+    let root_port = root_listener.local_addr().unwrap().port();
+
+    let t = TestRoot::new("model-proxy-routes-scope");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default()))
+        .unwrap();
+    let bootstrap = Client::connect_local(&root).unwrap();
+    let mut project_a = create_route_project(&bootstrap, "scope project alpha", 20.0);
+    let mut project_b = create_route_project(&bootstrap, "scope project beta", 20.0);
+    // Route A's secret is explicitly allowed on both loopback hosts so route B's
+    // rejection can only come from the Swarm authorization scope, not host policy.
+    register_secret_for_hosts(
+        &bootstrap,
+        Some(&project_a.swarm_id),
+        "route-key-a",
+        &[
+            format!("127.0.0.1:{port_a}"),
+            format!("127.0.0.1:{port_b}"),
+        ],
+        &format!("TANGO_TEST_MODEL_ROUTE_SCOPE_A_{pid}"),
+    );
+    register_route_secret(
+        &bootstrap,
+        None,
+        "root-key",
+        root_port,
+        &format!("TANGO_TEST_MODEL_ROUTE_SCOPE_ROOT_{pid}"),
+    );
+
+    bootstrap
+        .request("runtime.shutdown", json!({"graceMs": 300}))
+        .unwrap();
+    srv.wait().unwrap();
+    drop(bootstrap);
+
+    let mut routes = serde_json::Map::new();
+    routes.insert(
+        project_a.swarm_id.clone(),
+        json!({
+            "url": format!("http://127.0.0.1:{port_a}/v1/chat/completions"),
+            "secretName": "route-key-a",
+            "model": "model-a",
+            "inputPriceCnyPerMillionTokens": 2.0,
+            "outputPriceCnyPerMillionTokens": 10.0,
+            "maxConcurrent": 1,
+            "maxRetries": 0,
+            "connectTimeoutMs": 1000,
+            "readTimeoutMs": 1500,
+            "writeTimeoutMs": 1000
+        }),
+    );
+    routes.insert(
+        project_b.swarm_id.clone(),
+        json!({
+            "url": format!("http://127.0.0.1:{port_b}/v1/chat/completions"),
+            // Deliberately cross-wired to project A's swarm-scoped secret.
+            "secretName": "route-key-a",
+            "model": "model-b",
+            "inputPriceCnyPerMillionTokens": 5.0,
+            "outputPriceCnyPerMillionTokens": 5.0,
+            "maxConcurrent": 1,
+            "maxRetries": 0,
+            "connectTimeoutMs": 1000,
+            "readTimeoutMs": 1500,
+            "writeTimeoutMs": 1000
+        }),
+    );
+    let cfg = SwarmConfig {
+        model_proxy: Some(model_proxy_from_json(json!({
+            "url": format!("http://127.0.0.1:{root_port}/v1/chat/completions"),
+            "secretName": "root-key",
+            "model": "root-model",
+            "inputPriceCnyPerMillionTokens": 1000.0,
+            "outputPriceCnyPerMillionTokens": 1000.0,
+            "maxConcurrent": 1,
+            "maxRetries": 0,
+            "connectTimeoutMs": 1000,
+            "readTimeoutMs": 1500,
+            "writeTimeoutMs": 1000,
+            "routes": Value::Object(routes)
+        }))),
+        ..SwarmConfig::default()
+    };
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let client = Client::connect_local(&root).unwrap();
+    refresh_route_project(&client, &mut project_a);
+    refresh_route_project(&client, &mut project_b);
+    let body = json!({
+        "model": "swarm/runtime",
+        "stream": true,
+        "max_tokens": 1000,
+        "messages": [{"role": "user", "content": "cross-scope probe"}]
+    });
+
+    // Project B's route references A's secret: authorization must fail closed,
+    // contacting neither B's provider, A's route/provider, nor the top-level fallback.
+    let err = client
+        .request(
+            "model.request",
+            route_model_params(&project_b, body.clone()),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(
+        err.message.to_lowercase().contains("secret") || err.message.to_lowercase().contains("swarm"),
+        "{err:?}"
+    );
+    assert!(
+        listener_b.accept().is_err(),
+        "cross-swarm secret rejection must not contact route B upstream"
+    );
+    assert!(
+        listener_a.accept().is_err(),
+        "route B must not fall back to route A's target/config"
+    );
+    assert!(
+        root_listener.accept().is_err(),
+        "route B must not fall back to the top-level modelProxy target"
+    );
+
+    // Project A's own route still works and uses A's secret, model and provider.
+    let provider_a = serve_single_sse(
+        listener_a,
+        concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"scope-alpha-ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\n",
+            "data: [DONE]\n\n"
+        ),
+    );
+    let result_a = client
+        .request(
+            "model.request",
+            route_model_params(&project_a, body),
+        )
+        .unwrap();
+    assert_eq!(result_a["status"], 200, "{result_a}");
+    assert!(
+        result_a["body"].as_str().unwrap().contains("scope-alpha-ok"),
+        "{result_a}"
+    );
+    let raw_a = provider_a.join().unwrap();
+    assert_eq!(raw_a.len(), 1, "project A route must reach exactly one upstream");
+    let raw_a_text = &raw_a[0];
+    let raw_a_lower = raw_a_text.to_ascii_lowercase();
+    assert!(
+        raw_a_lower.contains("authorization: bearer scope-secret-alpha"),
+        "{raw_a_text}"
+    );
+    assert!(raw_a_text.contains("\"model\":\"model-a\""), "{raw_a_text}");
+    assert!(!raw_a_lower.contains("scope-secret-root"), "{raw_a_text}");
+    assert!(
+        listener_b.accept().is_err(),
+        "project A must never reach project B's provider"
+    );
+    assert!(
+        root_listener.accept().is_err(),
+        "project A must never reach the top-level fallback provider"
+    );
+
+    let cost_a = 1000.0 * 2.0 / 1_000_000.0 + 500.0 * 10.0 / 1_000_000.0;
+    let status_a = client
+        .request("budget.status", json!({"swarmId": project_a.swarm_id}))
+        .unwrap();
+    let status_b = client
+        .request("budget.status", json!({"swarmId": project_b.swarm_id}))
+        .unwrap();
+    assert!(
+        (status_a["spentCny"].as_f64().unwrap() - cost_a).abs() < 1e-9,
+        "{status_a}"
+    );
+    assert_eq!(status_b["spentCny"], 0.0, "{status_b}");
+
+    client
+        .request("runtime.shutdown", json!({"graceMs": 300}))
+        .unwrap();
+    srv.wait().unwrap();
 }

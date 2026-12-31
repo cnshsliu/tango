@@ -1589,10 +1589,34 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `globalMaxConcurrency` | 0 | Runtime-wide cap on active task leases across all Swarms (≤ 10000); 0 means unlimited. Global slots are filled by the fair-share maintenance scheduler (least-active Swarm first, then lower spend/older creation); queued tasks emit `task.dispatch_waiting` with the limiting reason |
 | `maxRecursionDepth` | 3 | Hard cap on Swarm-of-Swarms delegation depth (0..=16). A child at depth `parent + 1` beyond the cap is rejected regardless of template or Coordinator request |
 | `stallTimeoutMs` | 600000 | Lease progress-stall window (10..=86400000 ms). An active lease with renewals/heartbeats but no stage progress emits `task.stalled`, then `task.stalled_escalated` after a second window; real `task.progress` resets the clock and never treats heartbeat as progress |
-| `modelProxy` | unset | Optional sole upstream for native stdio-relay workers: `{url, secretName, model, connectTimeoutMs?, readTimeoutMs?, writeTimeoutMs?, maxResponseBytes?}`. `url` must be HTTPS or loopback HTTP, `secretName` names a `secret_refs` entry whose `allowedHosts` includes the URL host, and `model` is the provider model id written into requests; defaults 5000/180000/10000 ms and 524288 response bytes (must be below `maxFrameBytes`) |
+| `modelProxy` | unset | Default upstream and optional per-Swarm `routes` for native stdio-relay workers: `{url, secretName, model, connectTimeoutMs?, readTimeoutMs?, writeTimeoutMs?, maxResponseBytes?, routes?}`. `url` must be HTTPS or loopback HTTP, `secretName` names a `secret_refs` entry whose `allowedHosts` includes the URL host, and `model` is the provider model id written into requests; defaults 5000/180000/10000 ms and 524288 response bytes (must be below `maxFrameBytes`) |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
+
+**Several models in one Runtime.** Create each project without `--launch`, then register a
+separate Secret Broker reference per full Swarm ID (`secret.register` with `swarmId` and
+`allowedHosts`). Add complete entries under `swarm.modelProxy.routes` in the Runtime's
+`config.json`, replacing the illustrative IDs with those returned by `swarm create`:
+
+```json
+{"swarm":{"modelProxy":{"routes":{
+  "sw-alpha":{"url":"https://a.example/v1/chat/completions","model":"model-a","secretName":"alpha-key","maxConcurrent":1,"inputPriceCnyPerMillionTokens":8.4,"outputPriceCnyPerMillionTokens":42},
+  "sw-beta":{"url":"https://b.example/v1/chat/completions","model":"model-b","secretName":"beta-key","maxConcurrent":1,"inputPriceCnyPerMillionTokens":2,"outputPriceCnyPerMillionTokens":10}
+}}}}
+```
+
+Run `swarm launch <swarmId>` for each. This loads just that explicit route from the daemon's
+own file without restarting siblings. Local IPC `model.route {swarmId, reload?}` reports the
+selected model, host, reference name and `explicit` flag; `reload:true` loads a new explicit
+entry or verifies the existing one. Changes to an active route (including the legacy default)
+require a restart after draining, preserving admission windows and in-flight prices. Revoke
+its secret to cut off new access immediately. Only exact IDs
+match; no nesting, inheritance, worker-selected upstreams or fallback on authorization failure.
+An explicit route requires its own Swarm-scoped reference, not an unscoped one. Without a
+legacy default, unmatched projects cannot run model requests. With one, unmatched projects
+continue to share it subject to the existing broker checks. Each entry needs its own rates
+for metering; omitted rates are **not** inherited.
 
 `swarm.modelProxy.inputPriceCnyPerMillionTokens` and `outputPriceCnyPerMillionTokens`
 are nonnegative CNY per million prompt and completion tokens. Both zero (default) leaves the
@@ -1691,7 +1715,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
-`model.request`,
+`model.request`, `model.route` (IPC configuration lookup/refresh),
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
 `team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
 Read methods: `swarm.get|list|goalHistory|define`,
@@ -1891,7 +1915,7 @@ session for the process (`TANGO_MEMBER_TOKEN`/`TANGO_MEMBER_SESSION_ID`) and rev
 
 **Resource admission.** `resource.setQuota {cpuCores?,memoryMb?,gpuCount?,changedBy?,reason?}` sets persistent local reservation ceilings (0 disables a dimension). `resource.quotas` shows reserved and available units. `task.create` accepts `cpu` (default 1), `memoryMb` and `gpu` (default 0). These are scheduler reservations, not OS usage limits. Remote reservations use the node ledger instead.
 
-`modelProxy` also accepts `maxConcurrent` (4), `rateWindowMs` (0 disables), `rateBurst` (1), `maxRetries` (2), `retryBaseDelayMs` (50), and `retryMaxDelayMs` (5000). All Swarms share one upstream guard; each attempt including retries consumes admission. HTTP 429/503 retries stay on the configured target.
+`modelProxy` also accepts `maxConcurrent` (4), `rateWindowMs` (0 disables), `rateBurst` (1), `maxRetries` (2), `retryBaseDelayMs` (50), and `retryMaxDelayMs` (5000). Each explicit route has its own admission and retry guard; Swarms using the default share a guard. Each attempt including retries consumes admission. HTTP 429/503 retries stay on the configured target.
 
 **Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
 updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately

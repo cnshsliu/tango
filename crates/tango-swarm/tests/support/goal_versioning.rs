@@ -622,13 +622,11 @@ fn goal_pause_uses_cooperative_task_pause_without_affecting_siblings() {
         .to_string();
     let d1 = c.request("task.get", json!({"taskId": t1})).unwrap();
     let d2 = c.request("task.get", json!({"taskId": t2})).unwrap();
-    let (paused_task, paused_detail, sibling, sibling_member, paused_member) =
-        if d1["task"]["assigneeMemberId"].as_str() == Some(m1.as_str()) {
-            (t1.as_str(), &d1, t2.as_str(), m2.as_str(), m1.as_str())
-        } else {
-            (t2.as_str(), &d2, t1.as_str(), m1.as_str(), m2.as_str())
-        };
-    let _ = paused_member;
+    // Either worker can receive the first task. Compare against the actual assignment.
+    let (paused_task, paused_detail, sibling) = (t1.as_str(), &d1, t2.as_str());
+    let sibling_member = d2["task"]["assigneeMemberId"].as_str().unwrap();
+    assert!(sibling_member == m1 || sibling_member == m2);
+    assert_ne!(d1["task"]["assigneeMemberId"], sibling_member);
     let lease_id = paused_detail["task"]["leaseId"].as_str().unwrap().to_string();
     let token = paused_detail["leases"][0]["fencingToken"].as_i64().unwrap();
     let writer = c

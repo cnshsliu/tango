@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
+use tango_swarm::config::{ModelProxyConfig, SwarmConfig};
 use tango_swarm::model_proxy::{
     authorize_request, proxy_sse, proxy_sse_with_callback, spawn_proxy_worker, ModelProxy,
     PendingProxy, ProviderTarget, ProxyError, ProxyErrorKind, ProxyJob, RequestData,
@@ -428,4 +429,94 @@ fn proxy_reports_upstream_connection_failures() {
     let request = sample_request(json!({"stream": true}));
     let err = proxy_sse(&request, &target, |_| Ok(())).unwrap_err();
     assert_eq!(err.kind, ProxyErrorKind::Upstream, "{err}");
+}
+
+#[test]
+fn model_proxy_config_routes_are_independent_complete_configs_and_validated() {
+    let proxy: ModelProxyConfig = serde_json::from_value(json!({
+        "url": "https://root.example.com/v1/chat/completions",
+        "secretName": "root-key",
+        "model": "root-model",
+        "inputPriceCnyPerMillionTokens": 99.0,
+        "outputPriceCnyPerMillionTokens": 98.0,
+        "routes": {
+            "sw-alpha": {
+                "url": "https://alpha.example.com/v1/chat/completions",
+                "secretName": "alpha-key",
+                "model": "alpha-model",
+                "inputPriceCnyPerMillionTokens": 2.0,
+                "outputPriceCnyPerMillionTokens": 10.0,
+                "maxConcurrent": 7
+            },
+            "sw-beta": {
+                "url": "https://beta.example.com/v1/chat/completions",
+                "secretName": "beta-key",
+                "model": "beta-model",
+                "readTimeoutMs": 1234
+            }
+        }
+    }))
+    .expect("swarm.modelProxy.routes must parse");
+    let rendered = serde_json::to_value(&proxy).unwrap();
+    assert_eq!(rendered["model"], "root-model");
+    assert_eq!(rendered["routes"]["sw-alpha"]["model"], "alpha-model");
+    assert_eq!(rendered["routes"]["sw-alpha"]["secretName"], "alpha-key");
+    assert_eq!(rendered["routes"]["sw-alpha"]["maxConcurrent"], 7);
+    assert_eq!(
+        rendered["routes"]["sw-alpha"]["inputPriceCnyPerMillionTokens"],
+        2.0
+    );
+    assert_eq!(rendered["routes"]["sw-beta"]["model"], "beta-model");
+    assert_eq!(rendered["routes"]["sw-beta"]["readTimeoutMs"], 1234);
+    // A route is an independent full config: omitted fields take struct defaults
+    // instead of inheriting the top-level proxy pricing/limits.
+    assert_eq!(
+        rendered["routes"]["sw-beta"]["inputPriceCnyPerMillionTokens"],
+        0.0
+    );
+    assert_eq!(
+        rendered["routes"]["sw-beta"]["outputPriceCnyPerMillionTokens"],
+        0.0
+    );
+    assert_eq!(
+        rendered["routes"]["sw-beta"]["maxConcurrent"],
+        ModelProxyConfig::default().max_concurrent
+    );
+    let cfg = SwarmConfig {
+        model_proxy: Some(proxy),
+        ..SwarmConfig::default()
+    };
+    cfg.validate()
+        .expect("valid routed model proxy config validates");
+
+    let invalid_routes = [
+        json!({"url": "http://remote.example.com/v1/chat/completions", "secretName": "bad-key", "model": "bad-model"}),
+        json!({"url": "https://bad.example.com/v1/chat/completions", "secretName": "", "model": "bad-model"}),
+        json!({"url": "https://bad.example.com/v1/chat/completions", "secretName": "bad-key", "model": " "}),
+        json!({"url": "https://bad.example.com/v1/chat/completions", "secretName": "bad-key", "model": "bad-model", "inputPriceCnyPerMillionTokens": -1.0}),
+        json!({"url": "https://bad.example.com/v1/chat/completions", "secretName": "bad-key", "model": "bad-model", "maxResponseBytes": 2_000_000}),
+        json!({"url": "https://bad.example.com/v1/chat/completions", "secretName": "bad-key", "model": "bad-model", "unknown": true}),
+    ];
+    for bad in invalid_routes {
+        let bad_rendered = bad.to_string();
+        let accepted = serde_json::from_value::<ModelProxyConfig>(json!({
+            "url": "https://root.example.com/v1/chat/completions",
+            "secretName": "root-key",
+            "model": "root-model",
+            "routes": {"sw-bad": bad}
+        }))
+        .map(|proxy| {
+            SwarmConfig {
+                model_proxy: Some(proxy),
+                ..SwarmConfig::default()
+            }
+            .validate()
+            .is_ok()
+        })
+        .unwrap_or(false);
+        assert!(
+            !accepted,
+            "invalid nested route must be rejected: {bad_rendered}"
+        );
+    }
 }

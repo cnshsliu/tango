@@ -872,6 +872,8 @@ or `/trust no` changes it and restarts the session's backend.
 
 ## Swarm Runtime (Phase 1 foundation and Phase 2 general work)
 
+To run multiple projects with different models in **one** Runtime, create them without `--launch`. Register a separate host-restricted secret reference scoped to each returned Swarm ID, then add a complete `swarm.modelProxy.routes` entry per ID (see [configuration example](reference.md#configuration-and-environment) in the reference under `modelProxy`). Run `swarm launch <id>` for each. Adding a route does not require stopping other workers. Use `rpc model.route --file -` with `{"swarmId":"sw-..."}` to inspect the active selection. No credential values are returned.
+
 For a Git project, `tango-swarm-runtime swarm create --template software-delivery --project <dir> --goal <text> --budget 50 --launch` opts into supervised agent execution. Set up `swarm.modelProxy`, pricing and its authorized secret first. For a new swarm-scoped reference, create without `--launch`, register the reference for that ID, then use `tango-swarm-runtime swarm launch <id>`. Creation alone only plans work: generated project members wait for a heartbeat before spending attempts. Check `swarm status <id>` for `pauseReason`, `blockedReason` and `pauseDetail`. After correcting the cause of retry exhaustion, use `rpc task.retry --file -` with `{"taskId":"...","reason":"..."}` and launch missing workers. This grants one attempt, not extra money or review approval. Arrange independent review before integration.
 
 The local Runtime now supports the Phase 1 single-machine orchestration and a Phase 2

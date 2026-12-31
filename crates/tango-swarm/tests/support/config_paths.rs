@@ -348,6 +348,26 @@ fn cli_usage_error_exits_2() {
 }
 
 #[test]
+fn proxy_routes_are_independent_and_validated_even_without_a_default() {
+    use serde_json::json;
+    let t = TestRoot::new("proxy-routes");
+    let home = t.config_home();
+    let route = json!({"url":"https://b.example/v1/chat/completions","secretName":"key-b","model":"b"});
+    let mut proxy = json!({"routes":{"sw-b":route}});
+    let load = |proxy: &serde_json::Value| {
+        write_config(&home, &json!({"swarm":{"modelProxy":proxy}}).to_string());
+        SwarmConfig::load_from_home(&home)
+    };
+    load(&proxy).unwrap();
+    for bad in [json!({"model":"missing"}), json!({"routes":{"sw-b":route}})] {
+        assert!(load(&json!({"routes":{"sw-a":bad}})).is_err());
+    }
+    assert!(load(&json!({"routes":{" ":route}})).is_err());
+    proxy["routes"]["sw-b"]["maxResponseBytes"] = json!(1);
+    assert!(load(&proxy).is_err());
+}
+
+#[test]
 fn model_proxy_config_parses_defaults_and_rejects_invalid_targets() {
     let t = TestRoot::new("model-proxy-config");
     let home = t.config_home();
