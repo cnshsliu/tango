@@ -27,7 +27,7 @@ pub const RECONCILE_MAX_ITEMS: usize = 12;
 /// The exact final sentence of `reconcile_prompt`. The model answers `…` (or nothing) when
 /// no user-facing note is needed; the TUI suppresses a final response of exactly `…`.
 pub const RECONCILE_CLOSING: &str =
-    "Evaluate whether follow-up work is needed. Reply … when no user-facing note is needed.";
+    "Evaluate whether follow-up work is needed. For work the user is waiting for, proactively report success, failure, or partial completion, key evidence, what remains running, and the next step (or say it is done). Group related results; distinguish process exit from verified delivery. Continue safe, authorized follow-up without waiting for another prompt; explain any blocker. Never restart intentionally stopped work. Reply … only for internal noise or outcomes already reported to the user.";
 
 /// The Background Center's two sources the serve owns: durable coordination (unread marks,
 /// completion policy, receipts) and the live `task` worker book shared with the task runner.
@@ -1597,7 +1597,9 @@ mod tests {
             text.trim_end().ends_with(RECONCILE_CLOSING),
             "ends with the exact closing sentence:\n{text}"
         );
-        assert!(RECONCILE_CLOSING.ends_with("Reply … when no user-facing note is needed."));
+        assert!(text.contains("success, failure, or partial completion"));
+        assert!(text.contains("next step"));
+        assert!(text.contains("already reported"));
         assert!(RECONCILE_CLOSING.starts_with("Evaluate whether follow-up work is needed."));
     }
 

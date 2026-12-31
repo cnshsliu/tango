@@ -20,6 +20,32 @@ fn bg_auto_reconcile_live_batch_once() {
 }
 
 #[test]
+fn bg_prediction_does_not_block_idle_completion_or_report_success_for_failure() {
+    let mut app = bg_armed_app();
+    let mut serve = Serve::mock();
+    app.show_predictions(vec!["What happened to the build?".into()]);
+    assert!(app.choices.as_ref().is_some_and(|c| c.predicted));
+    for (event, status) in [("started", "running"), ("finished", "failed")] {
+        let mut item = bg_item("process:build", "p8", "process", "cargo build", "/w", status);
+        item["onComplete"] = json!("continue");
+        app.frame(json!({"type":"background","event":event,"item":item,"pendingReconcile":true}), &mut serve);
+    }
+    live_finish(&mut app, &mut serve, "process:a", true);
+    app.handle(Event::Tick, &mut serve);
+    assert_eq!(bg_reconcile_count(&serve), 1);
+    assert!(app.choices.is_none());
+    let id = app.background_reconcile_id.unwrap();
+    app.frame(json!({"type":"result","id":id,"ok":true,"data":{
+        "started":true,"batch":["process:a","process:build"],"completed":true
+    }}), &mut serve);
+    let line = &app.lines[app.background_reconcile_line.unwrap()];
+    assert!(line.text.contains("p8") && (line.text.contains("失败") || line.text.contains("failed")), "{}", line.text);
+    assert!(!line.text.starts_with('✓'));
+    app.handle(Event::Tick, &mut serve);
+    assert_eq!(bg_reconcile_count(&serve), 1);
+}
+
+#[test]
 fn bg_auto_reconcile_waits_for_safe_input() {
     let mut app = App::new();
     let mut serve = Serve::mock();
@@ -170,6 +196,9 @@ fn bg_auto_reconcile_stops_retrying_a_failing_model() {
         3,
         "no endless automatic retry loop"
     );
+    live_finish(&mut app, &mut serve, "process:fresh", true);
+    app.handle(Event::Tick, &mut serve);
+    assert_eq!(bg_reconcile_count(&serve), 4, "new completion unblocks failed reconciliation");
 }
 
 #[test]

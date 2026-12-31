@@ -419,7 +419,11 @@ impl App {
             && matches!(item.status, BgStatus::Done | BgStatus::Failed)
         {
             self.background_reconcile_pending.insert(uid.clone());
-            // a fresh completion gets a fresh retry budget (a manual stop's wait_prompt stays)
+            // A fresh completion can recover an exhausted retry budget, but
+            // must never undo an explicit interrupt or a restart barrier.
+            if self.background_retry_attempts >= 3 {
+                self.background_wait_prompt = false;
+            }
             self.background_retry_attempts = 0;
             self.background_retry = None;
         }
@@ -736,7 +740,9 @@ impl App {
             && self.popup.is_none()
             && self.viewer.is_none()
             && self.prompt_menu.is_none()
-            && self.choices.is_none()
+            // Predicted replies are hints, not unanswered user decisions.
+            && self.choices.as_ref().is_none_or(|c| c.predicted)
+            && self.secret.is_none()
             && self.full_access.is_none()
             && self.modal_rect.is_none()
             && self.vim_command.is_none()
@@ -802,6 +808,14 @@ impl App {
         if self.background_retry.is_some_and(|at| std::time::Instant::now() < at) {
             return;
         }
+        if self.choices.as_ref().is_some_and(|c| c.predicted) {
+            self.choices = None;
+            self.choices_collapsed = false;
+        }
+        // Do not overwrite a previous batch's summary far back in the transcript.
+        if self.background_retry_attempts == 0 {
+            self.background_reconcile_line = None;
+        }
         let batch = std::mem::take(&mut self.background_reconcile_pending);
         let count = batch.len();
         let uids: Vec<Value> = batch.iter().map(|uid| json!(uid)).collect();
@@ -851,6 +865,7 @@ impl App {
                 }
                 "restart" => {
                     self.background_reconcile_pending.extend(batch);
+                    self.background_retry_attempts = 0;
                     self.background_wait_prompt = true;
                     self.background_retry = None;
                     let text = tr!(
@@ -877,19 +892,39 @@ impl App {
             self.background_retry = None;
             self.background_retry_attempts = 0;
             self.background_wait_prompt = false;
+            // A successful model turn is not evidence that the jobs succeeded.
+            let mut succeeded = 0;
+            let mut failed = Vec::new();
+            let mut other = 0;
+            for uid in &batch {
+                match self.background_items.get(uid) {
+                    Some(item) if item.status == BgStatus::Done => succeeded += 1,
+                    Some(item) if item.status == BgStatus::Failed => failed.push(item.id.as_str()),
+                    _ => other += 1,
+                }
+            }
             let running = self.background_running_count();
-            let text = if running > 0 {
-                tr!(
-                    "✓ 后台结果已处理 · 仍在运行 {running} 项"
-                        | "✓ Background results handled · {running} still running"
-                )
+            let mut text = tr!("后台结果已处理 · 成功 {succeeded}" | "Background results handled · {succeeded} succeeded");
+            if !failed.is_empty() {
+                let n = failed.len();
+                let ids = failed[..n.min(4)].join(", ");
+                text += &tr!(" · 失败 {n}（{ids}） · /tasks 查看日志" | " · {n} failed ({ids}) · /tasks for logs");
+            }
+            if other > 0 {
+                text += &tr!(" · 已停止或未知 {other}" | " · {other} stopped or unknown");
+            }
+            if running > 0 {
+                text += &tr!(" · 仍在运行 {running} 项" | " · {running} still running");
+            }
+            if failed.is_empty() && other == 0 {
+                self.set_background_status_line(format!("✓ {text}"), Tone::Success);
             } else {
-                tr!("✓ 后台结果已处理" | "✓ Background results handled")
-            };
-            self.set_background_status_line(text, Tone::Success);
+                self.set_background_status_line(format!("! {text}"), Tone::Warning);
+            }
         } else {
             self.background_reconcile_pending.extend(batch);
             if d["interrupted"] == json!(true) {
+                self.background_retry_attempts = 0;
                 self.background_wait_prompt = true;
                 self.background_retry = None;
                 let text = tr!(

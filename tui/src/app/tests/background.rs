@@ -2158,6 +2158,11 @@ fn background_center_panel_screenshot() {
             .any(|l| l.text.contains("正在处理") || l.text.contains("Processing"))
     );
     shot("background-center-reconcile", &mut app);
+    let id = app.background_reconcile_id.unwrap();
+    app.frame(json!({"type":"result","id":id,"ok":true,"data":{
+        "started":true,"completed":true,"batch":["process:a"]
+    }}), &mut serve);
+    shot("background-result-summary", &mut app);
 }
 
 #[test]

@@ -1238,7 +1238,7 @@ fn background_reconcile_starts_one_turn_with_the_batch_and_marks_it_handled_on_s
     for needle in ["gh run watch 9", "ALL GREEN", "Evaluate whether follow-up work is needed", "background_show"] {
         assert!(body.contains(needle), "missing {needle:?}: {body}");
     }
-    assert!(body.contains("Reply … when no user-facing note is needed."), "{body}");
+    assert!(body.contains("success, failure, or partial completion") && body.contains("next step"), "{body}");
     // the reconcile prompt is a user message with displayKind background and the display label
     let frames = s.frames("stream");
     let _ = frames;

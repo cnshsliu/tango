@@ -414,9 +414,11 @@ and never delays the badge, the panel or the notice. With `continue` (the defaul
 the ACP adapter and the desktop window each schedule serve's `background_reconcile` by
 themselves using the same handshake — no extra "continue" from you — and it runs ONE normal
 model turn with the finished work enumerated: command, status, timestamps, a bounded redacted
-result tail. The chat shows a status line while it runs and
-`✓ 后台结果已处理` (with the remaining running count, if any) when done; a reply of exactly `…`
-is suppressed so nothing noisy is printed. `notify` (e.g. a dev server's
+result tail. For work you're waiting on, Tango is asked to summarize the outcome, evidence,
+remaining work and next step, and to continue authorized work. The TUI shows counts of
+successful, failed and still-running jobs even if the model has no new information (`…`).
+Failures show a warning with job IDs; open `/tasks` for logs. Predicted replies step aside
+automatically; real choices, secret entry and drafts still take priority. `notify` (e.g. a dev server's
 `onComplete: "notify"`) only updates the Center and never starts a turn. Each client sends the
 batch only at its own safe boundary: after your first prompt in this serve, with no turn
 running and no queued prompt; the TUI additionally waits for an empty draft/image box and no
