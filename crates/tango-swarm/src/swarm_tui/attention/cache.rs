@@ -195,14 +195,12 @@ impl Cache {
         let key: FactKey = ("swarm.get", swarm.to_string(), String::new());
         let Some(detail) = self.facts.get(&key).map(|f| f.value.clone()) else { return };
         if detail["swarm"]["swarmId"].as_str().filter(|v| !v.is_empty()) != Some(swarm) { return };
-        let mut unfinished = false;
         let mut leased = Vec::new();
         for t in detail["tasks"].as_array().into_iter().flatten() {
             let Some(task_id) = t["taskId"].as_str().filter(|v| !v.is_empty()) else { continue };
             match t["status"].as_str() {
                 Some("completed" | "cancelled") => {}
                 _ => {
-                    unfinished = true;
                     if t["leaseId"].as_str().is_some_and(|v| !v.is_empty()) {
                         leased.push(task_id.to_string());
                     }
@@ -214,7 +212,7 @@ impl Cache {
         }
         // Only a settled delivery can need owner acceptance; skip the preview
         // read while work is still in flight.
-        if !unfinished && detail["swarm"]["state"].as_str() == Some("running") {
+        if attention::needs_finish_preview(&detail) {
             self.enqueue(("swarm.finishPreview", swarm.to_string(), String::new()), now);
         }
     }
@@ -225,6 +223,7 @@ impl Cache {
         let Some(list) = self.fresh(&list_key, now).cloned() else { return };
         let live: std::collections::BTreeSet<String> = list["swarms"].as_array()
             .into_iter().flatten()
+            .filter(|s| !TERMINAL.contains(&s["state"].as_str().unwrap_or_default()))
             .filter_map(|s| s["swarmId"].as_str().filter(|v| !v.is_empty()).map(str::to_string))
             .collect();
         self.facts.retain(|(_, swarm, _), _| swarm.is_empty() || live.contains(swarm));

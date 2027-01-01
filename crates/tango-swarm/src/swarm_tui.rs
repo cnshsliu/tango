@@ -20,10 +20,12 @@ use tango_swarm::client::{Client, StreamItem};
 
 mod attention;
 mod owner;
-// Attention cache is declared here (not inside `attention`) so Task 4 owns it
-// without overlapping the attention.rs workstream.
 #[path = "swarm_tui/attention/cache.rs"]
 mod cache;
+#[path = "swarm_tui/attention/view.rs"]
+mod view;
+#[path = "swarm_tui/attention/inspect.rs"]
+mod inspect;
 
 #[derive(Clone, Debug)]
 struct Wizard {
@@ -69,11 +71,26 @@ pub struct TuiData {
     pub view: usize,
     pub verbose: bool,
     pub status: String,
-    pub confirm: Option<(bool, String)>,
+    /// Staged human decision: approve/deny plus the pinned approval object,
+    /// never a bare id. The pin is revalidated against the current approval
+    /// list and the offline flag before anything is sent.
+    pub confirm: Option<(bool, Value)>,
     /// Last reconciled attention queue; `None` while the initial scan loads.
-    pub attention: Option<cache::Snapshot>,
+    attention: Option<cache::Snapshot>,
     /// The last worker pass could not reach the Runtime (stale data only).
     pub offline: bool,
+    /// Keyboard focus for the Attention queue, pinned by full key.
+    focus: view::Focus,
+    /// Approval detail opened with Enter; scrollable, Esc closes, `0` returns
+    /// to the Attention queue.
+    pub approval_detail: Option<Value>,
+    pub detail_scroll: usize,
+    /// Generation of the in-flight inspect request. Late replies from a
+    /// superseded or cancelled navigation are discarded.
+    pub inspecting: Option<u64>,
+    inspect_gen: u64,
+    /// Project the in-flight inspect will navigate to in the fresh snapshot.
+    expect_nav: Option<String>,
 }
 
 impl Default for TuiData {
@@ -91,12 +108,18 @@ impl Default for TuiData {
             last_event_seq: 0,
             task_index: 0,
             approval_index: 0,
-            view: 0,
+            view: 4,
             verbose: false,
             status: String::new(),
             confirm: None,
             attention: None,
             offline: false,
+            focus: view::Focus::default(),
+            approval_detail: None,
+            detail_scroll: 0,
+            inspecting: None,
+            inspect_gen: 0,
+            expect_nav: None,
         }
     }
 }
@@ -143,22 +166,30 @@ impl TuiData {
     }
 
     fn load(&mut self, client: &Client, selected: Option<&str>, initial: bool) -> Result<(), String> {
-        self.load_with_approvals(client, selected, initial, None)
+        self.load_with_approvals(client, selected, initial, None, None, None)
     }
 
     /// `global_approvals` is the interactive path: one shared `approval.list {}`
     /// read filtered by exact swarm ID, instead of a per-project read. `None`
     /// keeps the legacy selected-project read (noninteractive `--once`).
+    /// `cached_list`/`cached_detail` reuse fresh facts the attention cache
+    /// already read this pass, so a pump never issues a duplicate
+    /// `swarm.list`/`swarm.get`; `None` keeps the RPC path.
     fn load_with_approvals(
         &mut self,
         client: &Client,
         selected: Option<&str>,
         initial: bool,
         global_approvals: Option<&Value>,
+        cached_list: Option<&Value>,
+        cached_detail: Option<&Value>,
     ) -> Result<(), String> {
-        let list = client
-            .request("swarm.list", json!({}))
-            .map_err(|e| e.to_string())?;
+        let list = match cached_list {
+            Some(value) => value.clone(),
+            None => client
+                .request("swarm.list", json!({}))
+                .map_err(|e| e.to_string())?,
+        };
         self.swarms = list
             .get("swarms")
             .and_then(Value::as_array)
@@ -167,8 +198,11 @@ impl TuiData {
         self.selected_swarm = selected.and_then(|id| self.swarms.iter()
             .position(|s| s["swarmId"] == id)).unwrap_or_default();
         if let Some(swarm_id) = self.selected_swarm_id() {
-            let detail = client.request("swarm.get", json!({"swarmId":swarm_id}))
-                .map_err(|e| e.to_string())?;
+            let detail = match cached_detail {
+                Some(value) if value["swarm"]["swarmId"].as_str() == Some(swarm_id.as_str()) => value.clone(),
+                _ => client.request("swarm.get", json!({"swarmId":swarm_id}))
+                    .map_err(|e| e.to_string())?,
+            };
             self.tasks = detail["tasks"].as_array().cloned().unwrap_or_default();
             self.swarm_detail = Some(detail);
             self.approvals = match global_approvals {
@@ -208,6 +242,8 @@ impl TuiData {
     fn apply_snapshot(&mut self, snapshot: Self) {
         if self.selected_swarm_id() != snapshot.selected_swarm_id() {
             self.confirm = None;
+            self.approval_detail = None;
+            self.detail_scroll = 0;
             self.task_index = 0;
             self.approval_index = 0;
         }
@@ -220,11 +256,35 @@ impl TuiData {
         self.offline = snapshot.offline;
         clamp_index(&mut self.task_index, self.tasks.len());
         clamp_index(&mut self.approval_index, self.approvals.len());
+        if let Some((_, pinned)) = &self.confirm {
+            // A confirmation is only usable while the exact pinned request is
+            // still pending in current, online evidence. Removal, a scope or
+            // requester change, or an offline pass cancels it immediately
+            // instead of letting a later keypress send a stale decision.
+            if self.offline || !self.approvals.iter().any(|a| inspect::same_request(pinned, a)) {
+                self.confirm = None;
+                self.status = "Request changed — not sent; review again".into();
+            }
+        }
+        if let Some(s) = &self.attention {
+            self.focus.reconcile(&s.rows);
+        }
         if self.status.starts_with("runtime unavailable:") { self.status.clear(); }
     }
 
-    fn selected_approval(&self) -> Option<&Value> {
-        self.approvals.get(self.approval_index)
+    /// Apply one inspect reply. Replies from a superseded generation or a
+    /// navigation the user already cancelled are discarded, never painted.
+    fn finish_inspect(&mut self, gen: u64, detail: inspect::Detail) {
+        if self.inspecting != Some(gen) { return; }
+        self.inspecting = None;
+        match detail {
+            inspect::Detail::Owner(desk) => { self.desk = Some(*desk); }
+            inspect::Detail::Approval(approval) => {
+                self.approval_detail = Some(approval);
+                self.detail_scroll = 0;
+                self.view = 2;
+            }
+        }
     }
 }
 
@@ -247,18 +307,20 @@ fn truncate(text: &str, max: usize) -> String {
 }
 
 fn tab_bar(view: usize, width: usize) -> String {
-    let labels = if width >= 47 {
-        ["1 Swarms", "2 Tasks", "3 Approvals", "4 Activity"]
-    } else if width >= 31 {
-        ["1 Sw", "2 Task", "3 App", "4 Act"]
+    // Attention leads the row even though it lives at index 4 internally.
+    let labels: [&str; 5] = if width >= 61 {
+        ["0 Attention", "1 Swarms", "2 Tasks", "3 Approvals", "4 Activity"]
+    } else if width >= 39 {
+        ["0 Att", "1 Sw", "2 Task", "3 App", "4 Act"]
     } else {
-        ["1", "2", "3", "4"]
+        ["0", "1", "2", "3", "4"]
     };
     labels
         .iter()
         .enumerate()
         .map(|(i, label)| {
-            if i == view {
+            let tab = if i == 0 { 4 } else { i - 1 };
+            if tab == view {
                 format!("[{label}]")
             } else {
                 format!(" {label} ")
@@ -341,6 +403,27 @@ fn activity(data: &TuiData, rows: usize) -> Vec<String> {
     lines
 }
 
+/// Scrollable detail for one pinned approval: full scope, consequences and
+/// approve/deny explanation from `inspect::approval_lines`, plus a status row
+/// carrying decision outcomes ("→ approved", "Request changed", …).
+fn approval_detail_lines(data: &TuiData, pin: &Value, width: usize, height: usize) -> Vec<String> {
+    if height == 0 { return Vec::new(); }
+    let goal = data.swarms.iter()
+        .find(|s| text(s, "swarmId") == text(pin, "swarmId"))
+        .map(|s| text(s, "goal"))
+        .unwrap_or_default();
+    let decision = data.confirm.as_ref().map(|c| c.0);
+    let mut lines = inspect::approval_lines(
+        pin, &goal, decision, data.detail_scroll, width, height.saturating_sub(1),
+    );
+    if height > 1 {
+        lines.push(truncate(&data.status, width));
+    }
+    lines.truncate(height);
+    lines.resize(height, String::new());
+    lines
+}
+
 pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
     if let Some(w) = &data.wizard {
         let mut lines = vec![
@@ -359,6 +442,15 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
         return lines;
     }
     if let Some(desk) = &data.desk { return desk.render(width, height); }
+    // A pinned approval (opened with Enter, or staged with a/d) renders as a
+    // scrollable detail wherever the user is; Esc closes it, `0` returns to
+    // the Attention queue.
+    let pinned = data.approval_detail.clone()
+        .or_else(|| data.confirm.as_ref().map(|c| c.1.clone()));
+    if let Some(pin) = pinned {
+        return approval_detail_lines(data, &pin, width, height);
+    }
+    if data.view == 4 { return view::render(data, width, height); }
     let tabs = truncate(&tab_bar(data.view, width), width);
     if height < 2 { return vec![tabs; height]; }
     let mut lines: Vec<String> = Vec::new();
@@ -495,12 +587,12 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
         *row = truncate(row, width);
     }
     lines.push("─".repeat(width.min(120)));
-    if let Some((approved, id)) = &data.confirm {
+    if let Some((approved, pinned)) = &data.confirm {
         lines.push(truncate(
             &format!(
                 "Confirm {} {} — press y to confirm, any other key cancels",
                 if *approved { "APPROVE" } else { "DENY" },
-                id
+                text(pinned, "approvalId")
             ),
             width,
         ));
@@ -514,7 +606,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
     } else {
         lines.push(truncate(
             &format!(
-                "q quit · n new · h owner · Tab/1-4 · ↑↓/jk · p pause/resume · a approve · d deny · r refresh  {}",
+                "q quit · n new · h owner · Tab/0-4 · ↑↓/jk · p pause/resume · a approve · d deny · r refresh  {}",
                 data.status
             ),
             width,
@@ -663,13 +755,19 @@ enum Action {
     CreateProject { goal: String, criteria: Vec<String>, root: String, template: String, mode: String, budget: f64 },
     OpenDesk(String),
     Desk(Box<owner::Desk>, (&'static str, Value)),
+    /// Read-only navigation: re-read the exact target on the worker and
+    /// return typed evidence (approval detail or owner desk). `gen` lets the
+    /// UI discard late replies after a newer navigation or a cancel.
+    Inspect { key: attention::Key, gen: u64 },
     Refresh,
-    Decide(bool, String),
+    /// Human decision on the pinned approval object; the worker rechecks the
+    /// exact request against fresh evidence before sending.
+    Decide(bool, Value),
     Pause(bool, String),
 }
 
 impl Action {
-    fn execute(self, client: &Client, result: &mut Option<owner::Desk>) -> String {
+    fn execute(self, client: &Client, result: &mut Option<inspect::Detail>) -> String {
         match self {
             Self::CreateProject { goal, criteria, root, template, mode, budget } => {
                 let mut define = json!({
@@ -709,24 +807,23 @@ impl Action {
                 note
             }
             Self::OpenDesk(id) => {
-                *result = Some(owner::Desk::open(client, id));
+                *result = Some(inspect::Detail::Owner(Box::new(owner::Desk::open(client, id))));
                 String::new()
             }
             Self::Desk(mut desk, (method, args)) => {
                 desk.send(client, method, args);
-                *result = Some(*desk);
+                *result = Some(inspect::Detail::Owner(desk));
                 String::new()
             }
-            Self::Refresh => "refreshed".into(),
-            Self::Decide(approved, id) => {
-                let reason = if approved { "approved in swarm TUI" } else { "denied in swarm TUI" };
-                match client.request("approval.decide", json!({
-                    "approvalId": id, "approved": approved, "decidedBy": "tui-user", "reason": reason,
-                })) {
-                    Ok(result) => format!("approval {} → {}", short(&id), text(&result, "status")),
-                    Err(error) => format!("decision failed: {error}"),
+            Self::Inspect { key, .. } => match inspect::open(client, &key) {
+                Ok(detail) => {
+                    *result = Some(detail);
+                    String::new()
                 }
-            }
+                Err(error) => error,
+            },
+            Self::Refresh => "refreshed".into(),
+            Self::Decide(approved, pinned) => inspect::decide(client, approved, pinned),
             Self::Pause(pause, id) => {
                 let method = if pause { "swarm.pause" } else { "swarm.resume" };
                 let mut params = json!({"swarmId":id});
@@ -768,9 +865,33 @@ fn wizard_input(w: &Wizard) -> &str {
     }
 }
 
+/// Stage an approve/deny on the pinned approval object (never a bare id).
+/// The pin is revalidated again when `y` is pressed and once more on the
+/// worker before anything is sent.
+fn stage_decision(data: &mut TuiData, approved: bool) {
+    let pin = data.approval_detail.clone()
+        .or_else(|| data.confirm.as_ref().map(|c| c.1.clone()))
+        .or_else(|| data.approvals.get(data.approval_index).cloned());
+    let Some(pin) = pin else {
+        return;
+    };
+    if data.offline || data.attention.as_ref().is_some_and(|s| s.updated.elapsed() > Duration::from_secs(5)) {
+        data.status = "Offline or stale — refresh before deciding".into();
+    } else if pin["status"] == "pending" && data.approvals.iter().any(|a| inspect::same_request(&pin, a)) {
+        data.confirm = Some((approved, pin));
+    } else {
+        data.status = "approval is not pending".into();
+    }
+}
+
 fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, modifiers: KeyModifiers) -> bool {
     if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
         return true;
+    }
+    if data.inspecting.take().is_some() {
+        data.expect_nav = None;
+        data.status = "Inspection cancelled".into();
+        if code == KeyCode::Esc { return false; }
     }
     if let Some(wizard) = &mut data.wizard {
         match code {
@@ -821,15 +942,22 @@ fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, mo
         }
         return false;
     }
-    if let Some((approved, id)) = data.confirm.clone() {
+    if let Some((approved, pinned)) = data.confirm.clone() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 data.confirm = None;
-                *action = Some(Action::Decide(approved, id));
+                if data.offline || data.attention.as_ref().is_some_and(|s| s.updated.elapsed() > Duration::from_secs(5)) {
+                    // Never replay a human decision from stale evidence.
+                    data.status = "offline — decision not sent".into();
+                } else if data.approvals.iter().any(|a| inspect::same_request(&pinned, a)) {
+                    *action = Some(Action::Decide(approved, pinned));
+                } else {
+                    data.status = "Request changed — not sent; review again".into();
+                }
             }
             _ => {
                 data.confirm = None;
-                data.status = "decision cancelled".into();
+                data.status = "Decision cancelled".into();
             }
         }
         return false;
@@ -851,9 +979,44 @@ fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, mo
         }
         return false;
     }
+    // Scrollable approval detail: only deliberate keys act here. Esc closes
+    // (cancelling any staged decision first via the confirm block above),
+    // `0` returns to the Attention queue, a/d stage, y sends via the confirm
+    // block, arrows scroll; everything else is swallowed.
+    if data.approval_detail.is_some() {
+        match code {
+            KeyCode::Esc => {
+                data.approval_detail = None;
+                data.detail_scroll = 0;
+                data.inspecting = None;
+            }
+            KeyCode::Char('0') => {
+                data.approval_detail = None;
+                data.detail_scroll = 0;
+                data.inspecting = None;
+                data.view = 4;
+            }
+            KeyCode::Down | KeyCode::Char('j') => data.detail_scroll += 1,
+            KeyCode::Up | KeyCode::Char('k') => data.detail_scroll = data.detail_scroll.saturating_sub(1),
+            KeyCode::Char('a') => stage_decision(data, true),
+            KeyCode::Char('d') => stage_decision(data, false),
+            _ => {}
+        }
+        return false;
+    }
     match code {
         KeyCode::Char('h') => {
-            if let Some(id) = data.selected_swarm_id() {
+            if data.view == 4 {
+                // On Attention, `h` targets only the focused project and
+                // stays blocked until the selection is deliberate.
+                if let Some(key) = data.focus.key() {
+                    data.desk_busy = true;
+                    let mut desk = owner::Desk::new(json!({"swarm":{"swarmId":key.0}}), vec![]);
+                    desk.set_status("Opening · input locked · Esc hide");
+                    data.desk = Some(desk);
+                    *action = Some(Action::OpenDesk(key.0));
+                }
+            } else if let Some(id) = data.selected_swarm_id() {
                 data.desk_busy = true;
                 let mut desk = owner::Desk::new(json!({"swarm":{"swarmId":id}}), vec![]);
                 desk.set_status("Opening · input locked · Esc hide");
@@ -873,39 +1036,49 @@ fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, mo
                 return true;
             }
         }
-        KeyCode::Tab | KeyCode::Right => data.view = (data.view + 1) % 4,
-        KeyCode::BackTab | KeyCode::Left => data.view = (data.view + 3) % 4,
+        KeyCode::Tab | KeyCode::Right => data.view = (data.view + 1) % 5,
+        KeyCode::BackTab | KeyCode::Left => data.view = (data.view + 4) % 5,
+        KeyCode::Char('0') => data.view = 4,
         KeyCode::Char('1') => data.view = 0,
         KeyCode::Char('2') => data.view = 1,
         KeyCode::Char('3') => data.view = 2,
         KeyCode::Char('4') => data.view = 3,
         KeyCode::Char('v') if data.view == 3 => data.verbose = !data.verbose,
-        KeyCode::Down | KeyCode::Char('j') => move_selection(data, 1),
-        KeyCode::Up | KeyCode::Char('k') => move_selection(data, -1),
+        KeyCode::Enter if data.view == 4 => {
+            // Read-only inspect of the focused row; the worker re-reads the
+            // exact target and the reply navigates or opens the detail.
+            if let Some(key) = data.focus.key() {
+                data.inspect_gen += 1;
+                data.inspecting = Some(data.inspect_gen);
+                data.expect_nav = Some(key.0.clone());
+                data.status = "Opening evidence…".into();
+                *action = Some(Action::Inspect { key, gen: data.inspect_gen });
+            }
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if data.view == 4 {
+                let rows = data.attention.as_ref().map(|s| s.rows.clone()).unwrap_or_default();
+                data.focus.move_by(&rows, 1);
+            } else {
+                move_selection(data, 1);
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if data.view == 4 {
+                let rows = data.attention.as_ref().map(|s| s.rows.clone()).unwrap_or_default();
+                data.focus.move_by(&rows, -1);
+            } else {
+                move_selection(data, -1);
+            }
+        }
         KeyCode::Char('r') => *action = Some(Action::Refresh),
         KeyCode::Char('p') if data.view == 0 => {
             if let Some(s) = data.swarms.get(data.selected_swarm) {
                 *action = Some(Action::Pause(s["state"] != "paused", text(s, "swarmId")));
             }
         }
-        KeyCode::Char('a') if data.view == 2 => {
-            if let Some(approval) = data.selected_approval() {
-                if text(approval, "status") == "pending" {
-                    data.confirm = Some((true, text(approval, "approvalId")));
-                } else {
-                    data.status = "approval is not pending".into();
-                }
-            }
-        }
-        KeyCode::Char('d') if data.view == 2 => {
-            if let Some(approval) = data.selected_approval() {
-                if text(approval, "status") == "pending" {
-                    data.confirm = Some((false, text(approval, "approvalId")));
-                } else {
-                    data.status = "approval is not pending".into();
-                }
-            }
-        }
+        KeyCode::Char('a') if data.view == 2 => stage_decision(data, true),
+        KeyCode::Char('d') if data.view == 2 => stage_decision(data, false),
         _ => {}
     }
     false
@@ -974,15 +1147,30 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
     // The third tuple slot tells the worker to invalidate cached attention
     // facts because state-changing events arrived.
     let (jobs, work) = mpsc::sync_channel::<(Option<String>, Option<Action>, bool)>(1);
-    let (results, replies) = mpsc::channel();
+    let (results, replies) = mpsc::channel::<(
+        Option<String>,
+        Result<TuiData, String>,
+        Option<String>,
+        bool,
+        Option<inspect::Detail>,
+        Option<u64>,
+    )>();
     std::thread::spawn(move || {
         let mut client = Some(client);
         let mut attention_cache = cache::Cache::default();
         while let Ok((id, action, attention_dirty)) = work.recv() {
-            if attention_dirty { attention_cache.invalidate(); }
+            let explicit = action.is_some();
+            if attention_dirty || explicit { attention_cache.invalidate(); }
+            if explicit {
+                if let Some(selected) = id.as_deref() { attention_cache.prioritize(selected); }
+            }
             let mut note = None;
             let is_desk = matches!(action, Some(Action::OpenDesk(_) | Action::Desk(..)));
-            let mut desk = None;
+            let inspect_gen = match &action {
+                Some(Action::Inspect { gen, .. }) => Some(*gen),
+                _ => None,
+            };
+            let mut detail = None;
             let result = (|| {
                 if client.is_none() {
                     client = Some(Client::connect_local(&root).map_err(|e| e.to_string())?);
@@ -991,7 +1179,7 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
                     attention_cache.reset();
                 }
                 let c = client.as_ref().unwrap();
-                note = action.map(|a| a.execute(c, &mut desk));
+                note = action.map(|a| a.execute(c, &mut detail));
                 // Reconcile the attention queue with bounded reads before
                 // painting: one swarm.list, one global approval.list and at
                 // most the detail read budget per pass.
@@ -1004,18 +1192,33 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
                     };
                     c.request(method, params).map_err(|e| e.to_string())
                 });
-                if let Some(selected) = id.as_deref() {
-                    attention_cache.prioritize(selected);
-                }
                 let mut snapshot = TuiData::default();
                 snapshot.attention = attention_cache.snapshot(Instant::now());
                 snapshot.offline = !connected;
                 let approvals = attention_cache.approvals(Instant::now());
-                snapshot.load_with_approvals(c, id.as_deref(), false, approvals.as_ref())?;
+                // Reuse the facts this pump just read: no duplicate
+                // swarm.list/approval.list/swarm.get RPCs per paint. Only a
+                // connected sweep guarantees freshness; on a failed transport
+                // keep the RPC path so the failure surfaces and reconnects.
+                let now = Instant::now();
+                let cached_list = if connected {
+                    attention_cache.swarms().cloned()
+                } else {
+                    None
+                };
+                let cached_detail = if connected {
+                    id.as_deref().and_then(|sid| attention_cache.detail(sid, now).cloned())
+                } else {
+                    None
+                };
+                snapshot.load_with_approvals(
+                    c, id.as_deref(), false, approvals.as_ref(),
+                    cached_list.as_ref(), cached_detail.as_ref(),
+                )?;
                 Ok::<_, String>(snapshot)
             })();
             if result.is_err() { client = None; }
-            if results.send((id, result, note, is_desk, desk)).is_err() { break; }
+            if results.send((id, result, note, is_desk, detail, inspect_gen)).is_err() { break; }
         }
     });
     let mut last_refresh = Instant::now();
@@ -1030,30 +1233,58 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
             eprintln!("tango-swarm-runtime: RPC worker disconnected");
             return 1;
         }
-        if let Ok((id, result, note, is_desk, desk)) = reply {
+        if let Ok((id, result, note, is_desk, detail, inspect_gen)) = reply {
             busy = false;
+            let had_note = note.is_some();
+            let mut detail = detail;
             if is_desk {
                 data.desk_busy = false;
-                if let Some(current) = &mut data.desk {
-                    if let Some(updated) = desk { *current = updated; }
-                    else { current.set_status("Reconnect failed · not sent · retry or refresh"); }
+                match detail.take() {
+                    Some(inspect::Detail::Owner(desk)) => match &mut data.desk {
+                        Some(current) => *current = *desk,
+                        None => (), // Esc hid the request; don't reopen it on completion.
+                    },
+                    _ => if let Some(current) = &mut data.desk {
+                        current.set_status("Reconnect failed · not sent · retry or refresh");
+                    },
                 }
             }
-            if let Some(note) = note { data.status = note; }
+            let inspecting = inspect_gen.is_some() && inspect_gen == data.inspecting;
+            if inspect_gen.is_none() || inspecting {
+                if let Some(note) = note { data.status = note; }
+            }
+            let applies = match inspect_gen {
+                Some(_) => inspecting && data.expect_nav == id && detail.is_some(),
+                None => id == data.selected_swarm_id(), // includes initial None → first project
+            };
             match result {
-                Ok(snapshot) if id == data.selected_swarm_id() => data.apply_snapshot(snapshot),
+                Ok(snapshot) if applies => {
+                    let valid = !snapshot.offline && snapshot.selected_swarm_id() == id;
+                    data.apply_snapshot(snapshot);
+                    if let (Some(gen), Some(d)) = (inspect_gen, detail) {
+                        if valid { data.finish_inspect(gen, d); }
+                        else { data.status = "Request changed — inspect again".into(); }
+                    }
+                },
                 Ok(snapshot) => {
                     data.attention = snapshot.attention;
                     data.offline = snapshot.offline;
+                    if let Some(s) = &data.attention {
+                        let rows = s.rows.clone();
+                        data.focus.reconcile(&rows);
+                    }
                     dirty = true;
                 }
                 Err(e) => {
-                    data.status = format!("runtime unavailable: {e}");
+                    // Keep a decision outcome visible even when the follow-up
+                    // refresh fails; only drop the (already sent) pending
+                    // confirmation state and mark the transport down.
+                    if !had_note { data.status = format!("runtime unavailable: {e}"); }
                     data.offline = true;
-                    // Never decide from stale data: drop pending confirmations.
                     data.confirm = None;
                 }
             }
+            if inspecting { data.inspecting = None; data.expect_nav = None; }
             repaint = true;
         }
         let burst = std::mem::take(&mut *inbox.lock().unwrap());
@@ -1061,7 +1292,13 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
         repaint |= data.view == 3 && !burst.events.is_empty();
         for e in burst.events { data.push_event(e); }
         if !busy && (pending.is_some() || refresh_due(dirty, last_refresh.elapsed())) {
-            if jobs.send((data.selected_swarm_id(), pending.take(), dirty)).is_err() { return 1; }
+            // An inspect navigates: the fresh snapshot selects the inspected
+            // project, not whatever was selected when the reply arrives.
+            let target = match &pending {
+                Some(Action::Inspect {key, ..}) => Some(key.0.clone()),
+                _ => data.selected_swarm_id(),
+            };
+            if jobs.send((target, pending.take(), dirty)).is_err() { return 1; }
             last_refresh = Instant::now();
             busy = true;
             dirty = false;
@@ -1175,17 +1412,52 @@ mod tests {
     }
 
     #[test]
-    fn approval_confirmation_keeps_original_id_across_async_refresh() {
-        let mut data = TuiData { view: 2, ..Default::default() };
-        data.approvals.push(json!({"approvalId":"first","status":"pending"}));
+    fn attention_confirmation() {
+        for change in ["reorder", "removed", "scope", "offline"] {
+            let mut data = TuiData { view: 2, ..Default::default() };
+            data.swarms.push(json!({"swarmId":"s","state":"running"}));
+            let first = json!({"approvalId":"first","swarmId":"s","status":"pending","subject":{"scope":"read"}});
+            data.approvals.push(first.clone());
+            let mut action = None;
+            handle_key(&mut action, &mut data, KeyCode::Char('d'), KeyModifiers::NONE);
+            assert!(data.confirm.is_some() && action.is_none());
+            let mut next = TuiData {swarms:data.swarms.clone(),offline:change=="offline",..Default::default()};
+            next.approvals.push(json!({"approvalId":"second","swarmId":"s","status":"pending"}));
+            if change != "removed" { next.approvals.push(first.clone()); }
+            if change == "scope" { next.approvals[1]["subject"]["scope"] = json!("write"); }
+            data.apply_snapshot(next);
+            handle_key(&mut action, &mut data, KeyCode::Char('y'), KeyModifiers::NONE);
+            if change == "reorder" { assert!(action.is_some()); } else { assert!(action.is_none(),"{change}"); }
+        }
+    }
+
+    #[test]
+    fn attention_cancelled_reply_and_offline_staging() {
+        let mut data = TuiData { inspecting: Some(1), expect_nav: Some("s".into()), ..Default::default() };
         let mut action = None;
-        handle_key(&mut action, &mut data, KeyCode::Char('d'), KeyModifiers::NONE);
-        assert!(action.is_none());
-        let mut next = TuiData::default();
-        next.approvals.push(json!({"approvalId":"second","status":"pending"}));
-        data.apply_snapshot(next);
-        handle_key(&mut action, &mut data, KeyCode::Char('y'), KeyModifiers::NONE);
-        assert!(matches!(action, Some(Action::Decide(false, id)) if id == "first"));
+        handle_key(&mut action, &mut data, KeyCode::Char('1'), KeyModifiers::NONE);
+        let pin = json!({"approvalId":"a","swarmId":"s","status":"pending"});
+        data.finish_inspect(1, inspect::Detail::Approval(pin.clone()));
+        assert!(data.approval_detail.is_none());
+        data.approvals.push(pin);
+        data.offline = true;
+        stage_decision(&mut data, true);
+        assert!(data.confirm.is_none());
+    }
+
+    #[test]
+    fn attention_home() {
+        let mut d = TuiData::default();
+        assert_eq!(d.view,4);
+        for (key,want) in [(KeyCode::Tab,0),(KeyCode::BackTab,4),(KeyCode::Char('3'),2),(KeyCode::Char('0'),4)] {
+            let mut a=None;
+            handle_key(&mut a,&mut d,key,KeyModifiers::NONE);
+            assert_eq!(d.view,want); assert!(a.is_none());
+        }
+        let lines=render_lines(&d,80,9);
+        assert_eq!(lines.len(),9);
+        assert!(lines.join("\n").contains("Loading"));
+        assert!(!lines.join("\n").contains("No decisions needed"));
     }
 
     #[test]
@@ -1358,7 +1630,7 @@ mod tests {
         assert!(lines[0].contains("1 pending approval"));
         assert!(lines.iter().any(|l| l.contains("action:high_risk")));
         assert!(lines.iter().any(|l| l.contains("a approve · d deny")));
-        data.confirm = Some((true, "ap-999999999999".into()));
+        data.confirm = Some((true, data.approvals[0].clone()));
         let lines = render_lines(&data, 100, 24);
         assert!(lines.iter().any(|l| l.contains("Confirm APPROVE ap-999999999999")));
     }
