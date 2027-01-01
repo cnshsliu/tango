@@ -30,6 +30,10 @@ fn text(o: &Output) -> String {
     )
 }
 
+#[cfg(unix)]
+#[path = "cli/attention_pty.rs"]
+mod attention_pty;
+
 #[test]
 fn launch_requires_proxy_before_worker_spawn() {
     let t = TestRoot::new("launch-preflight");
