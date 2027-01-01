@@ -18,6 +18,7 @@ use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlt
 use serde_json::{json, Value};
 use tango_swarm::client::{Client, StreamItem};
 
+mod attention;
 mod owner;
 
 #[derive(Clone, Debug)]
