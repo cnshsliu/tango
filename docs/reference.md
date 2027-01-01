@@ -2282,11 +2282,13 @@ In the interactive Swarm TUI press `h` for the selected project's owner console.
 one-based numbers from the displayed member (M), task (T) and owner post (P) lists:
 `chat M text`, `supplement T text`, `steer T text`, `meeting M,M text`, `broadcast text`,
 `decision P text`, `pause T`, `resume T`, `retry T reason`, `take T`, `show T`, `finish`,
-`issue TITLE :: description :: caps`, `start`, `accept CRITERION note`, `reject CRITERION note`, or
+`issue TITLE :: description :: caps`, `plan software|research`, `start`, `accept CRITERION note`, `reject CRITERION note`, or
 `review|partial|plan|abandon T CLOSED note`. `issue` creates a real task through `task.create`
 (default capability `code`); `start` calls `swarm.launchWorkers`; `finish` runs read-only
-`swarm.finishPreview`; `accept`/`reject` record explicit user acceptance decisions with a note
-(never impersonating an independent reviewer). For example, `meeting 1,3 What is blocked?`.
+`swarm.finishPreview`; `plan software|research` submits the built-in plan through `swarm.plan`
+(F2 confirmation required); `accept`/`reject` record explicit user acceptance decisions with a note
+(never impersonating an independent reviewer). The desk lists acceptance criteria as `A id status`
+with update actor. For example, `meeting 1,3 What is blocked?`.
 Enter previews writes; F2 submits, Backspace edits, Esc exits; ↑/↓ scroll. `refresh` reloads
 receipts and indices, `show T` reloads the package. Read commands need no confirmation.
 `take` calls `task.humanTakeover`; `CLOSED` confirms all writers are stopped for a versioned

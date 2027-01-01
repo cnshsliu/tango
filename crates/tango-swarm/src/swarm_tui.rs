@@ -1000,6 +1000,8 @@ mod tests {
         assert_eq!(m, "task.create"); assert_eq!(a["title"], "Fix login");
         assert_eq!(a["requiredCapabilities"], json!(["code","test"]));
         assert_eq!(desk.parse("start").unwrap().0, "swarm.launchWorkers");
+        assert_eq!(desk.parse("plan software").unwrap().0, "swarm.plan");
+        assert_eq!(desk.parse("plan software").unwrap().1["mode"], "software");
         assert_eq!(desk.parse("finish").unwrap().0, "swarm.finishPreview");
         assert_eq!(desk.parse("retry 1 fixed cause").unwrap().0, "task.retry");
         let (m, a) = desk.parse("accept M1 checked screenshots").unwrap();

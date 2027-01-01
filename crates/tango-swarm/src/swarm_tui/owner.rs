@@ -55,6 +55,10 @@ impl Desk {
         if line == "finish" {
             return Ok(("swarm.finishPreview", json!({"swarmId":swarm["swarmId"]})));
         }
+        if line == "plan software" || line == "plan research" {
+            let mode = line.split_once(' ').unwrap().1;
+            return Ok(("swarm.plan", json!({"swarmId":swarm["swarmId"],"mode":mode})));
+        }
         if let Some(value) = line.strip_prefix("issue ") {
             let mut parts = value.split("::").map(str::trim);
             let title = parts.next().unwrap_or("");
@@ -227,8 +231,8 @@ impl Desk {
             add("chat M text | supplement T text | steer T text (interrupt & continue)".into());
             add("meeting M,M text | broadcast text | decision P text (not approval)".into());
             add("pause T | resume T | retry T reason | take T | show T | finish | refresh".into());
-            add("issue TITLE :: description :: caps | start workers".into());
-            add("accept CRITERION note | reject CRITERION note (user confirmation)".into());
+            add("issue TITLE :: description :: caps | plan software|research | start workers".into());
+            add("finish | accept CRITERION note | reject CRITERION note (user confirmation)".into());
             add("review/partial/plan/abandon T CLOSED note · stop all writers first".into());
             if !self.pack.is_null() { add(self.pack.to_string()); }
             for (i,m) in self.bundle["members"].as_array().into_iter().flatten().enumerate() {
@@ -236,6 +240,9 @@ impl Desk {
             }
             for (i,t) in self.bundle["tasks"].as_array().into_iter().flatten().enumerate() {
                 add(format!("T{} {} {} → {}", i+1, text(t,"status"), text(t,"title"), text(t,"assigneeMemberId")));
+            }
+            for a in self.bundle["acceptanceStates"].as_array().into_iter().flatten() {
+                add(format!("A {} {} · {}", text(a,"criterionId"), text(a,"status"), text(a,"updatedBy")));
             }
             for (i,m) in self.posts().enumerate() {
                 add(format!("P{} {} → {} {}", i+1, text(m,"receipt"), text(m,"recipientMemberId"), m["payload"]));
