@@ -3770,6 +3770,8 @@ impl EngineCore {
                 .collect::<Result<Vec<_>,_>>().map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
             rows
         };
+        let runtime_exe = std::env::current_exe()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("cannot locate runtime executable: {e}")))?;
         let mut started = Vec::new();
         let mut already_running = Vec::new();
         let mut failed = Vec::new();
@@ -3782,7 +3784,7 @@ impl EngineCore {
             if live { already_running.push(json!(mid)); continue; }
             let args = vec!["worker".into(),"agent-loop".into(),"--root".into(),self.root.path().display().to_string(),
                 "--swarm".into(),swarm_id.clone(),"--member".into(),mid.clone(),"--program".into(),program.display().to_string()];
-            match self.start_supervision_spawn(swarm_id.clone(), mid.clone(), program.clone(), args, self.root.path().to_path_buf()) {
+            match self.start_supervision_spawn(swarm_id.clone(), mid.clone(), runtime_exe.clone(), args, self.root.path().to_path_buf()) {
                 Ok(()) => started.push(json!(mid)),
                 Err(error) => failed.push(json!({"memberId":mid,"error":error})),
             }

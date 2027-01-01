@@ -1581,3 +1581,141 @@ fn non_git_worker_falls_back_to_meaningful_stdout_for_generic_tasks() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn tui_launch_workers_runs_real_relay_and_completes_task() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use common::wait_until;
+
+    // The test exercises the real configured modelProxy/secret/Worker/tango relay
+    // path against a local deterministic OpenAI-compatible upstream.
+    let has_tango = Command::new("sh").args(["-c", "command -v tango >/dev/null 2>&1"]).status().is_ok_and(|s| s.success());
+    if !has_tango { eprintln!("SKIP: no tango executable on PATH"); return; }
+    let t = TestRoot::new("tui-launch-real-relay");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "app.txt"]);
+    git(&repo, &["commit", "-m", "initial"]);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = requests.clone();
+    let provider = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::time::Instant::now() < deadline && Arc::strong_count(&seen) > 1 {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let mut end = None;
+                    let mut len = 0usize;
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    loop {
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 { break; }
+                        raw.extend_from_slice(&buf[..n]);
+                        if end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                end = Some(pos + 4);
+                                for line in String::from_utf8_lossy(&raw[..pos]).lines() {
+                                    if let Some((k,v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(0); }
+                                    }
+                                }
+                            }
+                        }
+                        if end.is_some_and(|e| raw.len() >= e + len) { break; }
+                    }
+                    seen.lock().unwrap().push(String::from_utf8_lossy(&raw).into_owned());
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"Done. No code changes needed.\"},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse);
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+    });
+    let var = format!("TANGO_TUI_MODEL_KEY_{}", std::process::id());
+    std::env::set_var(&var, "tui-upstream-secret");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), json!({"swarm":{"modelProxy":{
+        "url":format!("http://127.0.0.1:{port}/v1/chat/completions"),
+        "secretName":"tui-model-key","model":"tui-provider-model",
+        "inputPriceCnyPerMillionTokens":1.0,"outputPriceCnyPerMillionTokens":2.0,
+        "maxConcurrent":1,"maxRetries":0
+    }}}).to_string()).unwrap();
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let c = tango_swarm::client::ensure_runtime_with_binary(
+        &root, &SwarmConfig::default(), Some(&home), Path::new(bin()),
+    ).unwrap();
+    let defined = c.request("swarm.define", json!({
+        "goal":"TUI launch full delivery", "autonomy":"guarded", "budgetCny":10,
+        "projectRoot":repo.display().to_string(), "baseRef":"main", "templateId":"software-delivery", "autoPlan":false,
+        "acceptance":[{"text":"deliverable completed"}]
+    })).unwrap();
+    let mut args = json!({"autonomy":"guarded","budgetCny":10,"creationSource":"tui"});
+    for key in ["goal","acceptance","projectRoot","baseRef","templateId","templateVersion","topology","maxMembers","maxConcurrency","maxAttempts","autoPlan","autoTeam","mode","tasks"] {
+        if !defined["definition"][key].is_null() { args[key] = defined["definition"][key].clone(); }
+    }
+    let created = c.request("swarm.create", args).unwrap();
+    let sid = created["swarmId"].as_str().unwrap().to_string();
+    // Register the reference with the launched Swarm scope just like setup.
+    // (Secret registration normally precedes launch; project already has id.)
+    c.request("secret.register", json!({
+        "name":"tui-model-key","source":"environment","variable":var,"swarmId":sid,
+        "allowedHosts":[format!("127.0.0.1:{port}")],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
+    })).unwrap();
+    let workers = c.request("swarm.launchWorkers", json!({"swarmId":sid})).unwrap();
+    assert!(!workers["started"].as_array().unwrap().is_empty(), "{workers}");
+    assert!(wait_until(|| {
+        c.request("worker.diagnose", json!({"swarmId":sid})).map(|d| d["members"].as_array().unwrap().iter()
+            .filter(|m| matches!(m["role"].as_str(), Some("implementer"|"tester")))
+            .all(|m| m["processState"] == "running" && m["lastHeartbeatMs"].is_number())).unwrap_or(false)
+    }, Duration::from_secs(8)), "workers did not start with heartbeat: {}", c.request("worker.diagnose", json!({"swarmId":sid})).unwrap());
+    let task = c.request("task.create", json!({
+        "swarmId":sid,"title":"TUI issued task","description":"Produce the small deliverable","requiredCapabilities":["code"],"risk":"low"
+    })).unwrap()["taskId"].as_str().unwrap().to_string();
+    assert!(wait_until(|| {
+        c.request("task.get", json!({"taskId":task})).map(|d| d["task"]["status"] == "completed").unwrap_or(false)
+    }, Duration::from_secs(25)), "task did not complete: {}", c.request("task.get", json!({"taskId":task})).unwrap());
+    let detail = c.request("task.get", json!({"taskId":task})).unwrap();
+    assert!(!detail["deliverables"].as_array().unwrap().is_empty(), "{detail}");
+    // accept all criteria as trusted user; ready only after actual task completion.
+    let swarm = c.request("swarm.get", json!({"swarmId":sid})).unwrap();
+    for a in swarm["acceptanceStates"].as_array().unwrap() {
+        let criterion = a["criterionId"].as_str().unwrap();
+        c.request("acceptance.evaluate", json!({
+            "swarmId":sid,"criterionId":criterion,"status":"satisfied","evaluatedBy":"user",
+            "evidence":{"confirmedByUser":true,"acceptedBy":"tui-owner","note":"verified deliverable"}
+        })).unwrap();
+    }
+    assert!(wait_until(|| c.request("swarm.finishPreview", json!({"swarmId":sid}))
+        .map(|f| f["readyToDeliver"] == true).unwrap_or(false), Duration::from_secs(6)),
+        "delivery not ready after integration: {}", c.request("swarm.finishPreview", json!({"swarmId":sid})).unwrap());
+    assert!(requests.lock().unwrap().iter().any(|r| r.contains("Authorization: Bearer tui-upstream-secret")), "secret was not injected");
+    let events = c.request("audit.query", json!({"swarmId":sid,"limit":500})).unwrap();
+    assert!(!events.to_string().contains("tui-upstream-secret"), "secret leaked into audit");
+    for member in workers["started"].as_array().unwrap() {
+        c.request("worker.stop", json!({"memberId":member})).ok();
+    }
+    let _ = c.request("runtime.shutdown", json!({"graceMs":500}));
+    drop(c);
+    drop(requests);
+    let _ = provider.join();
+    std::env::remove_var(&var);
+}
