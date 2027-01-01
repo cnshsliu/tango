@@ -79,11 +79,12 @@ impl Cache {
         self.queue.push_back(key);
     }
 
-    /// Forget every fact and queued read; the next pump rereads current
-    /// targets. Used for state-changing events and on reconnect.
+    /// Forget every fact; the next pump rereads current targets. Used for
+    /// state-changing events and on reconnect. Queued reads survive so the
+    /// rotation keeps its position: clearing the queue here would re-enqueue
+    /// from the head on every event and starve projects past the read budget.
     pub(super) fn invalidate(&mut self) {
         self.facts.clear();
-        self.queue.clear();
         self.sweep_started = None;
     }
 
@@ -234,6 +235,23 @@ impl Cache {
     pub(super) fn approvals(&self, now: Instant) -> Option<Value> {
         let key: FactKey = ("approval.list", String::new(), String::new());
         self.fresh(&key, now).cloned()
+    }
+
+    /// Cached `swarm.list` payload for host-side reuse (e.g. opening a swarm
+    /// without a redundant list RPC). `None` before the first successful
+    /// sweep; staleness is the caller's check — the snapshot carries the
+    /// authoritative coverage notes.
+    pub(super) fn swarms(&self) -> Option<&Value> {
+        let key: FactKey = ("swarm.list", String::new(), String::new());
+        self.facts.get(&key).filter(|f| !f.value.is_null()).map(|f| &f.value)
+    }
+
+    /// Fresh `swarm.get` payload for one project, for host reuse without a
+    /// redundant detail RPC. `None` when the fact is missing, failed (null)
+    /// or stale, so a reused payload is always current evidence.
+    pub(super) fn detail(&self, id: &str, now: Instant) -> Option<&Value> {
+        let key: FactKey = ("swarm.get", id.to_string(), String::new());
+        self.fresh(&key, now)
     }
 
     /// Project current facts onto the attention queue. `None` only before the
@@ -588,5 +606,73 @@ mod tests {
         cache.prioritize("b");
         assert_eq!(cache.queue[0], ("swarm.get", "b".into(), String::new()));
         assert_eq!(cache.queue.len(), 3, "prioritizing must not duplicate or drop reads");
+    }
+
+    #[test]
+    fn attention_cache_invalidate_keeps_rotation_fair_under_frequent_events() {
+        let mut server = Server::new(10);
+        let mut cache = Cache::default();
+        // A state-changing event arrives on every pass. If invalidate dropped
+        // the queue, each pump would re-enqueue from the head and only the
+        // first READ_BUDGET projects would ever be read. Facts cannot
+        // accumulate while every pass invalidates, so coverage is tracked as
+        // the union of reads across the rotation, not one snapshot's count.
+        let mut seen: std::collections::BTreeSet<String> = Default::default();
+        let mut pumps = 0;
+        while seen.len() < 10 {
+            cache.invalidate();
+            let before = server.detail_reads;
+            let mut reads = |m: &'static str, s: &str, t: &str| {
+                let r = server.read(m, s, t);
+                if m == "swarm.get" && r.is_ok() { seen.insert(s.to_string()); }
+                r
+            };
+            assert!(cache.pump(Instant::now(), &mut reads));
+            assert!(server.detail_reads - before <= READ_BUDGET, "bounded reads per pump");
+            pumps += 1;
+            let snap = cache.snapshot(Instant::now()).expect("list loaded");
+            assert!(!snap.incomplete.is_empty() || seen.len() == 10,
+                "mid-rotation coverage is reported incomplete, not dropped: {:?}",
+                snap.incomplete);
+            assert!(pumps < 20, "later projects must not starve under frequent events");
+        }
+        assert!(pumps >= 3, "rotation across 10 projects takes several pumps, got {pumps}");
+        assert_eq!(server.writes, 0, "the cache never mutates Runtime state");
+        // Once events subside, one sweep repaints full coverage with no notes.
+        for _ in 0..4 { assert!(pump(&mut cache, &mut server)); }
+        let snap = cache.snapshot(Instant::now()).unwrap();
+        assert_eq!(snap.eligible, 10);
+        assert_eq!(snap.checked, 10);
+        assert!(snap.incomplete.is_empty(), "{:?}", snap.incomplete);
+    }
+
+    #[test]
+    fn attention_cache_host_reuse_accessors_serve_only_current_evidence() {
+        let mut server = Server::new(2);
+        let mut cache = Cache::default();
+        complete(&mut cache, &mut server);
+        let now = Instant::now();
+        let list = cache.swarms().expect("list cached after a sweep");
+        assert_eq!(list["swarms"].as_array().unwrap().len(), 3, "list payload incl. terminal");
+        assert_eq!(cache.detail("sw-00", now).unwrap()["swarm"]["goal"], json!("goal-sw-00"));
+        assert!(cache.detail("sw-99", now).is_none(), "unknown project has no payload");
+
+        // Stale facts are not served for reuse and are labelled stale.
+        cache.age(Duration::from_secs(10));
+        assert!(cache.detail("sw-00", now).is_none(), "stale detail must not be reused");
+        let snap = cache.snapshot(now).unwrap();
+        assert!(snap.incomplete.iter().any(|i| i.contains("stale")), "{:?}", snap.incomplete);
+        assert!(cache.swarms().is_some(), "raw list payload stays cached; caller judges age");
+
+        // A failed read leaves a null fact: nothing is served, nothing panics.
+        let mut server = Server::new(1);
+        server.fails_left.insert("sw-00".into(), usize::MAX);
+        let mut cache = Cache::default();
+        for _ in 0..3 { assert!(pump(&mut cache, &mut server)); }
+        assert!(cache.detail("sw-00", Instant::now()).is_none());
+        assert!(cache.swarms().is_some());
+        let snap = cache.snapshot(Instant::now()).unwrap();
+        assert!(snap.incomplete.iter().any(|i| i.contains("sw-00: swarm.get missing")),
+            "{:?}", snap.incomplete);
     }
 }
