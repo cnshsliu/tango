@@ -44,13 +44,33 @@ impl Desk {
     }
 
     pub(super) fn parse(&self, line: &str) -> Result<(&'static str, Value), &'static str> {
-        let (kind, rest) = line.trim().split_once(' ').ok_or("Missing target or text")?;
-        let rest = rest.trim();
-        let (target, body) = rest.split_once(' ').unwrap_or((rest, ""));
+        let line = line.trim();
         let swarm = &self.bundle["swarm"];
         if self.bundle["owner"]["memberId"] != format!("owner:{}", text(swarm,"swarmId")) {
             return Err("Owner unavailable; refresh first");
         }
+        if line == "start" {
+            return Ok(("swarm.launchWorkers", json!({"swarmId":swarm["swarmId"]})));
+        }
+        if line == "finish" {
+            return Ok(("swarm.finishPreview", json!({"swarmId":swarm["swarmId"]})));
+        }
+        if let Some(value) = line.strip_prefix("issue ") {
+            let mut parts = value.split("::").map(str::trim);
+            let title = parts.next().unwrap_or("");
+            if title.is_empty() { return Err("Use: issue TITLE :: description :: caps"); }
+            let description = parts.next().unwrap_or("");
+            let caps = parts.next().unwrap_or("code");
+            return Ok(("task.create", json!({
+                "swarmId": swarm["swarmId"],
+                "title": title,
+                "description": description,
+                "requiredCapabilities": caps.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+            })));
+        }
+        let (kind, rest) = line.split_once(' ').ok_or("Missing target or text")?;
+        let rest = rest.trim();
+        let (target, body) = rest.split_once(' ').unwrap_or((rest, ""));
         if matches!(kind, "chat" | "supplement" | "steer" | "meeting" | "decision") && body.trim().is_empty() {
             return Err("Missing message text");
         }
@@ -95,6 +115,25 @@ impl Desk {
                 };
                 Ok((method, args))
             }
+            "retry" => {
+                if body.trim().is_empty() { return Err("retry T reason: explain what was fixed"); }
+                args["taskId"] = task()?["taskId"].clone();
+                args["changedBy"] = json!("tui-owner");
+                args["reason"] = json!(body.trim());
+                Ok(("task.retry", args))
+            }
+            "accept" | "reject" => {
+                let criterion = target;
+                if body.trim().is_empty() { return Err("accept|reject CRITERION note: give evidence note"); }
+                args["criterionId"] = json!(criterion);
+                args["status"] = json!(if kind == "accept" { "satisfied" } else { "failed" });
+                args["evaluatedBy"] = json!("user");
+                args["evidence"] = json!({
+                    "confirmedByUser": true, "acceptedBy": "tui-owner",
+                    "note": body.trim(), "recordedVia": "swarm-tui"
+                });
+                Ok(("acceptance.evaluate", args))
+            }
             "review" | "partial" | "plan" | "abandon" => {
                 let (closed, note) = body.split_once(' ').unwrap_or((body, ""));
                 if closed != "CLOSED" || self.pack["swarmId"] != swarm["swarmId"] || self.pack["taskId"] != task()?["taskId"] || !self.pack["endedAtMs"].is_null() {
@@ -119,7 +158,7 @@ impl Desk {
                     return Some(("refresh", Value::Null));
                 }
                 match self.parse(&self.input) {
-                    Ok(request @ ("task.get", _)) => return Some(request),
+                    Ok(request @ ("task.get", _) | request @ ("swarm.finishPreview", _)) => return Some(request),
                     Ok(request) => { self.pending = Some(request); self.scroll = 0; }
                     Err(e) => self.status = e.into(),
                 }
@@ -154,6 +193,13 @@ impl Desk {
         if method == "task.get" {
             self.pack = result["humanHandoff"].clone();
             self.status = format!("Task {} · {}", result["task"]["status"], if self.pack.is_null() {"no package"} else {"package below"});
+        } else if method == "swarm.finishPreview" {
+            let actions = result["nextActions"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
+            self.status = format!("readyToDeliver={} · incomplete={} · acceptancePending={} · approvals={} · {}",
+                result["readyToDeliver"], result["incompleteTasks"].as_array().map_or(0, Vec::len),
+                result["pendingAcceptance"], result["pendingApprovalIds"].as_array().map_or(0, Vec::len),
+                if actions.is_empty() { "all clear".into() } else { actions });
         } else {
             *self = Self::open(client, text(&self.bundle["swarm"], "swarmId"));
             if method == "task.humanTakeover" { self.pack = result; }
@@ -180,7 +226,9 @@ impl Desk {
             add(format!("Owner · {} · goal v{}", self.bundle["swarm"]["swarmId"], self.bundle["swarm"]["goalVersion"]));
             add("chat M text | supplement T text | steer T text (interrupt & continue)".into());
             add("meeting M,M text | broadcast text | decision P text (not approval)".into());
-            add("pause T | resume T | take T (after exit) | show T | refresh".into());
+            add("pause T | resume T | retry T reason | take T | show T | finish | refresh".into());
+            add("issue TITLE :: description :: caps | start workers".into());
+            add("accept CRITERION note | reject CRITERION note (user confirmation)".into());
             add("review/partial/plan/abandon T CLOSED note · stop all writers first".into());
             if !self.pack.is_null() { add(self.pack.to_string()); }
             for (i,m) in self.bundle["members"].as_array().into_iter().flatten().enumerate() {

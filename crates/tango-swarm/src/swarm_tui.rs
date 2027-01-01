@@ -996,6 +996,16 @@ mod tests {
         desk.pack["swarmId"] = json!("s");
         assert!(desk.parse("review 1 done").is_err());
         assert_eq!(desk.parse("review 1 CLOSED done").unwrap().1["version"], 5);
+        let (m, a) = desk.parse("issue Fix login :: repairs form :: code,test").unwrap();
+        assert_eq!(m, "task.create"); assert_eq!(a["title"], "Fix login");
+        assert_eq!(a["requiredCapabilities"], json!(["code","test"]));
+        assert_eq!(desk.parse("start").unwrap().0, "swarm.launchWorkers");
+        assert_eq!(desk.parse("finish").unwrap().0, "swarm.finishPreview");
+        assert_eq!(desk.parse("retry 1 fixed cause").unwrap().0, "task.retry");
+        let (m, a) = desk.parse("accept M1 checked screenshots").unwrap();
+        assert_eq!(m, "acceptance.evaluate"); assert_eq!(a["status"], "satisfied");
+        assert_eq!(a["evaluatedBy"], "user");
+        assert_eq!(desk.parse("reject M2 missing evidence").unwrap().1["status"], "failed");
         assert!(desk.parse("approval.decide 1 yes").is_err());
         let mut data = TuiData { desk: Some(desk), ..Default::default() };
         let mut action = None;

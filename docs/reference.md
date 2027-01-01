@@ -1714,7 +1714,7 @@ and [organization design](swarm-organization.md). Organization roles are design 
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|setCostAlert|plan`, `delegation.decide`,
+`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|setCostAlert|launchWorkers|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|infrastructureFailure|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
@@ -2281,8 +2281,12 @@ instead of being mistaken for a successful renewal. Native supervision also watc
 In the interactive Swarm TUI press `h` for the selected project's owner console. Use bare
 one-based numbers from the displayed member (M), task (T) and owner post (P) lists:
 `chat M text`, `supplement T text`, `steer T text`, `meeting M,M text`, `broadcast text`,
-`decision P text`, `pause T`, `resume T`, `take T`, `show T`, or
-`review|partial|plan|abandon T CLOSED note`. For example, `meeting 1,3 What is blocked?`.
+`decision P text`, `pause T`, `resume T`, `retry T reason`, `take T`, `show T`, `finish`,
+`issue TITLE :: description :: caps`, `start`, `accept CRITERION note`, `reject CRITERION note`, or
+`review|partial|plan|abandon T CLOSED note`. `issue` creates a real task through `task.create`
+(default capability `code`); `start` calls `swarm.launchWorkers`; `finish` runs read-only
+`swarm.finishPreview`; `accept`/`reject` record explicit user acceptance decisions with a note
+(never impersonating an independent reviewer). For example, `meeting 1,3 What is blocked?`.
 Enter previews writes; F2 submits, Backspace edits, Esc exits; ↑/↓ scroll. `refresh` reloads
 receipts and indices, `show T` reloads the package. Read commands need no confirmation.
 `take` calls `task.humanTakeover`; `CLOSED` confirms all writers are stopped for a versioned
@@ -2326,7 +2330,7 @@ queues replacement local implementer/tester `agent-loop` processes previously st
 members or unknown orphan processes. `workersStarting` lists queued members, not confirmed
 heartbeats; `workersFailed` lists immediate scheduling failures. Check `worker.list` for a new
 process ID and heartbeat; asynchronous failures emit `member.worker_resume_failed`.
-`worker.diagnose {swarmId}` compares each member's binding against the live supervisor, checked OS pid, heartbeat age, and active lease expiry; it reports structured `issues` (`stale_process_binding`, `terminal_process_binding`, `process_not_alive`, `busy_without_process`, `worker_not_running`, `heartbeat_stale`/`missing`, `lease_expired_active`, `active_lease_without_process`) with concrete next actions and never changes state. `worker.repairStaleBindings {swarmId}` clears only bindings whose supervised process is absent or terminal, emits `member.stale_binding_repaired`, leaves active leases/writers intact, and returns whether each member still needs lease expiry/task takeover or writer verification.
+`swarm.launchWorkers {swarmId}` is the authenticated Runtime-native equivalent of `swarm launch` for TUI/HQ clients: for a running software-delivery Swarm it checks the configured model route, swarm-scoped/available secret reference and OS sandbox and `tango` on PATH, then starts supervised `worker agent-loop` processes for local implementer/tester members that are not already running, returning `started`, `alreadyRunning` and per-member `failed`. It never accepts arbitrary program paths or shell commands from the caller. `worker.diagnose {swarmId}` compares each member's binding against the live supervisor, checked OS pid, heartbeat age, and active lease expiry; it reports structured `issues` (`stale_process_binding`, `terminal_process_binding`, `process_not_alive`, `busy_without_process`, `worker_not_running`, `heartbeat_stale`/`missing`, `lease_expired_active`, `active_lease_without_process`) with concrete next actions and never changes state. `worker.repairStaleBindings {swarmId}` clears only bindings whose supervised process is absent or terminal, emits `member.stale_binding_repaired`, leaves active leases/writers intact, and returns whether each member still needs lease expiry/task takeover or writer verification.
 Managed worker
 processes receive only a minimal sanitized environment (PATH/HOME/TMP/locale/OS system keys);
 host credential variables such as API keys are never inherited. Worker commands run inside an

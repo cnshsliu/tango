@@ -623,7 +623,7 @@ pub fn is_mutating_method(method: &str) -> bool {
         || crate::remote::is_write_method(method)
         || method.starts_with("remote.")
         || crate::delivery::is_write_method(method)
-        || matches!(method, "worker.spawn" | "worker.stop")
+        || matches!(method, "worker.spawn" | "worker.stop" | "swarm.launchWorkers")
 }
 
 /// Consume pause markers in the resume transaction. Only the exact local
@@ -1932,6 +1932,10 @@ impl EngineCore {
                     }),
                 ))
             }
+            "swarm.launchWorkers" => match self.launch_team_workers(params) {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             "worker.spawn" => match self.start_worker_spawn(Some((conn, id)), params) {
                 Ok(()) => Handled::Deferred,
                 Err(error) => Handled::Response(Response::err(id, error)),
@@ -3713,6 +3717,77 @@ impl EngineCore {
                 format!("collaboration failed: {error}"),
             )),
         }
+    }
+
+    /// Start supervised local implementer/tester agent loops for an existing
+    /// software-delivery project. Equivalent to CLI `swarm launch` but usable by
+    /// the authenticated TUI/HQ clients. Never starts arbitrary custom commands.
+    fn launch_team_workers(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let swarm_id = params["swarmId"].as_str().filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("swarmId required"))?.to_string();
+        let state: Option<(String, Option<String>)> = self.store().connection().query_row(
+            "SELECT state,template_id FROM swarms WHERE id=?1", params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional().map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let Some((state, template)) = state else { return Err(RpcError::new(ErrorCode::NotFound, "swarm not found")); };
+        if template.as_deref() != Some("software-delivery") {
+            return Err(RpcError::new(ErrorCode::Conflict, "worker auto-start requires software-delivery template"));
+        }
+        if state != "running" {
+            return Err(RpcError::new(ErrorCode::Conflict, format!("cannot start workers while swarm is {state}")));
+        }
+        let route = self.model_routes.get(&swarm_id).or_else(|| self.model_routes.get(""))
+            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "model route is not configured for this swarm"))?
+            .0.clone();
+        let secret: Option<(String,String,Option<String>)> = self.store().connection().query_row(
+            "SELECT source,variable,swarm_id FROM secret_refs WHERE name=?1",
+            params![route.secret_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).optional().map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+        let Some((source, variable, scoped)) = secret else {
+            return Err(RpcError::new(ErrorCode::Conflict, format!("secret reference {} not found", route.secret_name)));
+        };
+        if scoped.as_deref().is_some_and(|s| s != swarm_id) {
+            return Err(RpcError::new(ErrorCode::Forbidden, "model secret is scoped to another swarm"));
+        }
+        if !matches!(crate::secrets::resolve_value(&source, &variable, &crate::secrets::default_env_file()), Ok(Some(_))) {
+            return Err(RpcError::new(ErrorCode::Conflict, "model secret value is unavailable"));
+        }
+        if !crate::sandbox::status().available {
+            return Err(RpcError::new(ErrorCode::Conflict, "OS sandbox unavailable"));
+        }
+        let program = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute()).map(|p| p.join(format!("tango{}", std::env::consts::EXE_SUFFIX)))
+            .find(|p| p.is_file())
+            .ok_or_else(|| RpcError::new(ErrorCode::Conflict, "tango executable not found on PATH"))?;
+        let members: Vec<(String,String)> = {
+            let mut stmt = self.store().connection().prepare(
+                "SELECT m.id,m.role FROM swarm_members m WHERE m.swarm_id=?1 \
+                 AND m.role IN ('implementer','tester') AND m.status!='stopped' AND m.node_id IS NULL \
+                 ORDER BY m.created_at_ms,m.id",
+            ).map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            let rows = stmt.query_map(params![swarm_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+                .map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?
+                .collect::<Result<Vec<_>,_>>().map_err(|e| RpcError::new(ErrorCode::Internal, e.to_string()))?;
+            rows
+        };
+        let mut started = Vec::new();
+        let mut already_running = Vec::new();
+        let mut failed = Vec::new();
+        for (mid, _role) in members {
+            let live: bool = self.store().connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM supervised_processes WHERE owner_kind='swarm_member' \
+                 AND owner_id=?1 AND state IN ('starting','running'))",
+                params![mid], |r| r.get(0),
+            ).unwrap_or(false);
+            if live { already_running.push(json!(mid)); continue; }
+            let args = vec!["worker".into(),"agent-loop".into(),"--root".into(),self.root.path().display().to_string(),
+                "--swarm".into(),swarm_id.clone(),"--member".into(),mid.clone(),"--program".into(),program.display().to_string()];
+            match self.start_supervision_spawn(swarm_id.clone(), mid.clone(), program.clone(), args, self.root.path().to_path_buf()) {
+                Ok(()) => started.push(json!(mid)),
+                Err(error) => failed.push(json!({"memberId":mid,"error":error})),
+            }
+        }
+        Ok(json!({"swarmId":swarm_id,"started":started,"alreadyRunning":already_running,"failed":failed,"model":route.model}))
     }
 
     fn start_supervision_spawn(

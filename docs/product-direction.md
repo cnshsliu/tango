@@ -149,6 +149,14 @@ Tango 下一阶段不缺更多工具。最值得投入的是：**交付可靠、
 7. **结论要有证据，证据要可复查。** 运行中、已集成、已发布、已验收是不同状态，分别报告。
 8. **专门知识放持久文件。** 用户的重要决定和方向记在本文件或相应设计记录；下轮先看这些再展开，避免长上下文稀释。
 
+## 后续增强：全流程工作入口（用户选择，TUI 优先）
+
+用户明确：**3D 只是界面，Swarm TUI/Runtime 必须先具备完整能力。**
+
+- [x] Runtime 基础：`swarm.launchWorkers {swarmId}` 在鉴权前提下校验模型路由、密钥引用/范围、OS 沙箱与 `tango` PATH，自动启动缺少的本地 implementer/tester 受监管 agent-loop（不接受调用者自定义程序/命令）；补充 Swarm TUI Owner 控制台：`issue TITLE :: description :: caps` 创建并派发任务、`start` 自动拉起 Worker、`retry T reason` 显式重试、`finish` 查看 `swarm.finishPreview` 阻塞与 ready 状态、`accept|reject CRITERION note` 以可信用户身份记录验收决定及说明。Owner 命令均为 Enter 预览、F2 正式确认。文档检查与 binary 72 项测试通过。
+- [ ] Swarm TUI 主界面表单/向导增强：从顶层直接新建项目、预览计划、编辑任务详情/依赖并以清晰的步骤确认创建+授权+启动 Worker；当前先提供 Owner 命令入口与公共 RPC，避免重复业务逻辑。
+- [ ] 3D HQ 界面绑定同一组 RPC：在 CEO/白板/结果台提供发任务、计划预览确认、Worker 启动/诊断、交付物查看与验收；需要真实隔离 Runtime + ego-browser 桌面/移动截图验收，不以 mock 代替。
+
 ## 下一步建议顺序
 
 1. 原生监督/恢复，真实浏览器与沙箱验收入口，费用阈值统一与提醒。

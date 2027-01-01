@@ -167,6 +167,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.setConcurrency"
             | "swarm.setMaxAttempts"
             | "swarm.setCostAlert"
+            | "swarm.launchWorkers"
             | "resource.setConcurrency"
             | "resource.setQuota"
             | "swarm.setGoal"
