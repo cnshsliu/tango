@@ -8,7 +8,7 @@ pub(super) struct Desk {
     mail: Vec<Value>,
     pub(super) pack: Value,
     deliverables: Vec<Value>,
-    task_detail: Option<Value>,
+    pub(super) task_detail: Option<Value>,
     input: String,
     status: String,
     scroll: usize,
@@ -227,7 +227,7 @@ impl Desk {
         self.scroll = 0;
         if method == "task.get" {
             self.pack = result["humanHandoff"].clone();
-            self.task_detail = Some(result["task"].clone());
+            self.task_detail = Some(result.clone());
             self.status = format!("Task {} · {}", result["task"]["status"], if self.pack.is_null() {"details below"} else {"package + details below"});
         } else if method == "swarm.finishPreview" {
             let actions = result["nextActions"].as_array().into_iter().flatten()
@@ -266,13 +266,24 @@ impl Desk {
             add("issue TITLE :: desc :: caps :: [T-deps] | plan software|research | start workers".into());
             add("edit T title|description|risk|priority value | finish | accept|reject CRITERION note".into());
             add("review/partial/plan/abandon T CLOSED note · stop all writers first".into());
-            if let Some(t) = &self.task_detail {
+            if let Some(view) = &self.task_detail {
+                let t = &view["task"];
                 add(format!("Task detail {} · {} · attempt {} · risk {} · priority {}",
                     text(t,"taskId"), text(t,"status"), t["attempt"], text(t,"risk"), t["priority"]));
                 add(format!("  title: {}", text(t,"title")));
                 if !text(t,"description").is_empty() { add(format!("  description: {}", text(t,"description"))); }
                 if !t["requiredCapabilities"].is_null() { add(format!("  capabilities: {}", t["requiredCapabilities"])); }
                 if !t["branch"].is_null() { add(format!("  branch: {} · worktree: {}", t["branch"], t["worktreePath"])); }
+                for (i, a) in view["attempts"].as_array().into_iter().flatten().enumerate() {
+                    add(format!("  history {}: attempt {} · {} · {} · {}", i + 1,
+                        a["attempt"], text(a,"result"), text(a,"reason"),
+                        a["evidence"].as_object().and_then(|e| e.get("reason")).and_then(Value::as_str).unwrap_or("")));
+                }
+                for (i, d) in view["deliverables"].as_array().into_iter().flatten().enumerate() {
+                    add(format!("  deliverable {}: {} · {} · {} · evidence {}",
+                        i + 1, text(d,"kind"), text(d,"summary"), text(d,"refUri"),
+                        truncate(&d["evidence"].to_string(), width.saturating_sub(20))));
+                }
             }
             if !self.pack.is_null() { add(self.pack.to_string()); }
             for (i,m) in self.bundle["members"].as_array().into_iter().flatten().enumerate() {

@@ -1160,6 +1160,15 @@ mod tests {
         assert_eq!(a["evaluatedBy"], "user");
         assert_eq!(desk.parse("reject M2 missing evidence").unwrap().1["status"], "failed");
         assert!(desk.parse("approval.decide 1 yes").is_err());
+        desk.task_detail = Some(json!({
+            "task":{"taskId":"t","title":"Fix login","status":"rework","attempt":2,"risk":"medium","priority":1,
+                "description":"full details","requiredCapabilities":["code"],"branch":"swarm/x","worktreePath":"/tmp/wt"},
+            "attempts":[{"attempt":1,"result":"failed","reason":"bad","evidence":{"reason":"tests failed"}}],
+            "deliverables":[{"kind":"test","summary":"unit passed","refUri":"git:abc","evidence":{"exitCode":0}}]
+        }));
+        let rendered = desk.render(140, 40).join("\n");
+        assert!(rendered.contains("full details") && rendered.contains("tests failed")
+            && rendered.contains("unit passed") && rendered.contains("git:abc"), "{rendered}");
         let mut data = TuiData { desk: Some(desk), ..Default::default() };
         let mut action = None;
         for c in "chat 1 hello".chars() {

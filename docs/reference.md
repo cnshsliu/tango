@@ -2284,7 +2284,7 @@ one-based numbers from the displayed member (M), task (T) and owner post (P) lis
 `decision P text`, `pause T`, `resume T`, `retry T reason`, `take T`, `show T`, `finish`,
 `issue TITLE :: description :: caps :: [T-deps]`, `plan software|research`, `start`, `edit T title|description|risk|priority value`, `accept CRITERION note`, `reject CRITERION note`, or
 `review|partial|plan|abandon T CLOSED note`. `issue` creates a real task through `task.create`
-(default capability `code`; optional fourth part accepts existing task numbers like `T1,T2` or full task IDs as dependencies); `edit` calls `task.update` for title/description/risk/priority and is refused while a lease or writer is active; `show T` displays task detail (description/capabilities/branch/worktree) plus handoff package; `start` calls `swarm.launchWorkers`; `finish` runs read-only
+(default capability `code`; optional fourth part accepts existing task numbers like `T1,T2` or full task IDs as dependencies); `edit` calls `task.update` for title/description/risk/priority and is refused while a lease or writer is active; `show T` displays task detail (description/capabilities/branch/worktree), attempt/rework history with failure reasons, deliverables with summary/refUri/evidence, plus handoff package; `start` calls `swarm.launchWorkers`; `finish` runs read-only
 `swarm.finishPreview`; `plan software|research` submits the built-in plan through `swarm.plan`
 (F2 confirmation required); `accept`/`reject` record explicit user acceptance decisions with a note
 (never impersonating an independent reviewer). The desk lists acceptance criteria as `A id status`
