@@ -450,6 +450,12 @@ impl App {
                 if n.goal_cleared == Some(true) {
                     self.goal_text = None;
                 }
+                if let Some(tokens) = n.context_tokens {
+                    self.context_tokens = tokens;
+                }
+                if let Some(window) = n.context_window {
+                    self.context_window = window;
+                }
                 if let Some(id) = n.one_shot_model.filter(|id| !id.is_empty()) {
                     self.last_one_shot_model = id;
                 }

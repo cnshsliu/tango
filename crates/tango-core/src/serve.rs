@@ -2431,6 +2431,26 @@ impl Serve {
                     sv.out.send(json!({"type": "notice", "text": text}));
                 }
             }
+            "after_compact" => {
+                let tokens = sv.token_estimate();
+                let window = sv.window();
+                sv.out.send(json!({
+                    "type": "notice",
+                    "text": sv.ui("上下文已压缩，继续执行", "Context compacted, continuing"),
+                    "contextTokens": tokens,
+                    "contextWindow": window,
+                }));
+            }
+            "compact_failed" => {
+                let why = p["error"].as_str().unwrap_or("unknown error");
+                sv.out.send(json!({
+                    "type": "notice",
+                    "text": sv.ui(
+                        &format!("上下文压缩未完成（{why}）；保留原上下文"),
+                        &format!("Context compaction failed ({why}); keeping the current context"),
+                    ),
+                }));
+            }
             "error" => sv.out.send(json!({"type": "error", "message": p["error"]})),
             "omit_images" => {
                 let text = crate::modelutil::text_only_notice(sv.ui("zh", "en") == "zh");

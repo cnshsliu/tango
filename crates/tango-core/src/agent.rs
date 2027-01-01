@@ -3023,6 +3023,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     ) -> Result<String, ModelError> {
         let req = json!({"system": system, "messages": [{"role":"user","content":[{"type":"text","text":text}]}], "tools": [], "maxTokens": max_tokens});
         let m = self.stream_model(&req, &mut |_| {})?;
+        let stop = m["stopReason"].as_str().unwrap_or("stop");
+        if stop != "stop" {
+            return Err(ModelError::Other(format!("summary incomplete (stopReason={stop})")));
+        }
         Ok(text_blocks(&m))
     }
 
@@ -3076,11 +3080,25 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             Some(p) => format!("<previous summary>\n{p}\n</previous summary>\n\n{transcript}\n\nAbove is the summary from the previous compaction, followed by the conversation since then. Write an updated summary: keep everything from the previous one that still matters, fold in the new messages, drop what is obsolete. {COMPACT_FORMAT}"),
             None => format!("{transcript}\n\nSummarize the conversation above. {COMPACT_FORMAT}"),
         };
-        let summary =
-            self.summarize("You summarize conversations for other models.", text, 4000)?;
+        let transcript_chars = transcript.chars().count();
+        let summary = match self.summarize("You summarize conversations for other models.", text, 4000) {
+            Ok(s) => s,
+            Err(e) => {
+                self.emit("compact_failed", json!({"trigger": trigger, "error": e.message()}));
+                return Err(e);
+            }
+        };
         let summary = crate::jsstr::trim(&summary).to_string();
         if summary.is_empty() {
             return Ok(false);
+        }
+        // A stream can end without an error after only a few characters. Never replace the
+        // existing context with such a stub when there was a substantial transcript to fold in.
+        let sections = summary.lines().filter(|l| l.trim_start().starts_with("## ")).count();
+        if transcript_chars > 2000 && (summary.chars().count() < 300 || sections < 2) {
+            let e = ModelError::Other("compaction summary incomplete; keeping the full context".into());
+            self.emit("compact_failed", json!({"trigger": trigger, "error": e.message()}));
+            return Err(e);
         }
         let _ = self.st().compact_with_trigger(&summary, keep, trigger);
         self.emit(
@@ -5039,6 +5057,36 @@ mod tests {
         assert!(e.message().contains("automatic compaction failed"), "{}", e.message());
         assert!(e.message().contains("invalid request"), "{}", e.message());
         assert_eq!(a.model_stream.seen.len(), 2);
+    }
+
+    #[test]
+    fn a_length_stopped_compaction_is_rejected_without_writing_a_summary() {
+        let mut a = chain_agent(vec![Ok(done(
+            json!([{"type":"text","text":"## Goal\n\n- cut off mid-sent"}]),
+            "length",
+        ))]);
+        seed(&a, 4, None);
+        let e = a.compact("manual").unwrap_err();
+        assert!(e.message().contains("stopReason=length"), "{}", e.message());
+        assert!(!a.store.lock().unwrap().visible_entries().iter().any(|e| e["kind"] == "compaction"));
+    }
+
+    #[test]
+    fn a_truncated_compaction_summary_is_not_saved_over_a_substantial_transcript() {
+        let mut a = chain_agent(vec![Ok(done(
+            json!([{"type":"text","text":"## Goal\n\n- 当前任务：做到一半就断"}]),
+            "stop",
+        ))]);
+        {
+            let mut st = a.store.lock().unwrap();
+            for i in 0..4 {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                st.append_message(json!({"role": role, "content":[{"type":"text","text": format!("turn {i} {}", "x".repeat(3000))}]}), None).unwrap();
+            }
+        }
+        let e = a.compact("manual").unwrap_err();
+        assert!(e.message().contains("incomplete"), "{}", e.message());
+        assert!(!a.store.lock().unwrap().visible_entries().iter().any(|e| e["kind"] == "compaction"));
     }
 
     #[test]

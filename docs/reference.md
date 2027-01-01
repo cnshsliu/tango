@@ -688,7 +688,7 @@ harness call on a borrowed lane — `seconds`, that model request's own wall tim
 (per command). A `turn_end`'s `seconds` and `usage.output` are what a client divides for its
 tokens-per-second readout: the speed of one main-turn request, never of the whole turn (tool time
 between requests is not the model's). `task_done` carries the same `model`. Side questions use request-id-tagged `btw_stream` frames and never enter session
-history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
+history. After automatic or manual compaction a `notice` carries fresh `contextTokens`/`contextWindow`, so the meter updates without waiting for `turn_end`. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
 `trust_request`, `secret_request`, `cwd_missing`. A `secret_request` (from the `ask_secret` tool)
 carries `request`, `name` and an optional `prompt`: the client shows a masked input and answers
 with a `secret_answer` command (`request`, plus `value` — or null when cancelled). The value never

@@ -403,6 +403,9 @@ pub struct Notice {
     pub efforts: Option<Vec<String>>,
     /// Goal reached its completion verdict and the server cleared it; clients must drop the badge.
     pub goal_cleared: Option<bool>,
+    /// Fresh context fill after compaction, so clients update the meter without waiting for turn_end.
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
 }
 
 impl Notice {
@@ -416,6 +419,8 @@ impl Notice {
             effort: text(v, "effort"),
             efforts: v["efforts"].as_array().map(|_| strings(v, "efforts")),
             goal_cleared: v["goalCleared"].as_bool(),
+            context_tokens: v["contextTokens"].as_u64(),
+            context_window: v["contextWindow"].as_u64(),
         }
     }
 }
@@ -747,6 +752,9 @@ mod tests {
         let Frame::Predict(p) = Frame::from_json(json!({"type":"predict","options":["one\ntwo","",  " three "]}) ) else { panic!() };
         assert_eq!(p.options, ["one two", " three "], "newlines flatten, empties drop");
 
+        let Frame::Notice(n) = Frame::from_json(json!({"type":"notice","text":"hi","contextTokens":1234,"contextWindow":80000})) else { panic!() };
+        assert_eq!(n.context_tokens, Some(1234));
+        assert_eq!(n.context_window, Some(80000));
         let Frame::Notice(n) = Frame::from_json(json!({"type":"notice","text":"hi"})) else { panic!() };
         assert_eq!(n.text.as_deref(), Some("hi"));
         let Frame::Notice(done) = Frame::from_json(json!({"type":"notice","text":"✓ Goal done","goalCleared":true})) else { panic!() };
@@ -828,6 +836,8 @@ mod tests {
                 effort: None,
                 efforts: None,
                 goal_cleared: None,
+                context_tokens: None,
+                context_window: None,
             })
         );
     }
