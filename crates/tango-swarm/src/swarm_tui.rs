@@ -1150,6 +1150,9 @@ mod tests {
         assert_eq!(d["dependsOn"], json!(["t"]));
         let (em, ea) = desk.parse("edit 1 description revised spec").unwrap();
         assert_eq!(em, "task.update"); assert_eq!(ea["description"], "revised spec");
+        let (dm, da) = desk.parse("deps 1 T1").unwrap();
+        assert_eq!(dm, "task.update"); assert_eq!(da["dependsOn"], json!(["t"]));
+        assert_eq!(desk.parse("deps 1 none").unwrap().1["dependsOn"], json!([]));
         assert_eq!(desk.parse("start").unwrap().0, "swarm.launchWorkers");
         assert_eq!(desk.parse("plan software").unwrap().0, "swarm.plan");
         assert_eq!(desk.parse("plan software").unwrap().1["mode"], "software");

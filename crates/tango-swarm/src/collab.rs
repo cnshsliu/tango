@@ -5866,11 +5866,14 @@ fn update_task(
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let object = obj(params)?;
     let task_id = req_str(object, "taskId")?;
-    let row: Option<(String, String, String, String, i64)> = tx.query_row(
-        "SELECT swarm_id,title,description,risk,priority FROM tasks WHERE id=?1",
-        params![task_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    let row: Option<(String, String, String, String, i64, String)> = tx.query_row(
+        "SELECT swarm_id,title,description,risk,priority,status FROM tasks WHERE id=?1",
+        params![task_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)),
     ).optional().map_err(internal)?;
-    let Some((swarm_id, old_title, old_desc, old_risk, old_priority)) = row else { return Err(not_found("task not found")); };
+    let Some((swarm_id, old_title, old_desc, old_risk, old_priority, status)) = row else { return Err(not_found("task not found")); };
+    if matches!(status.as_str(), "completed" | "cancelled" | "in_progress" | "review" | "assigned") {
+        return Err(conflict(format!("cannot edit task metadata while task is {status}")));
+    }
     let active_lease: i64 = tx.query_row(
         "SELECT COUNT(*) FROM task_leases WHERE task_id=?1 AND status='active'", params![task_id], |r| r.get(0),
     ).map_err(internal)?;
@@ -5902,18 +5905,53 @@ fn update_task(
             .ok_or_else(|| invalid("priority must be an integer in -10000..=10000"))?,
         None => old_priority,
     };
+    let old_deps: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?1 ORDER BY depends_on_task_id").map_err(internal)?;
+        let mapped = stmt.query_map(params![task_id], |r| r.get::<_, String>(0)).map_err(internal)?
+            .collect::<Result<Vec<_>, _>>().map_err(internal)?;
+        mapped
+    };
+    let deps = match object.get("dependsOn") {
+        Some(value) => {
+            let mut list = string_list(Some(value), "dependsOn")?;
+            list.sort(); list.dedup();
+            list
+        }
+        None => old_deps.clone(),
+    };
+    for dep in &deps {
+        if dep == &task_id { return Err(invalid("a task cannot depend on itself")); }
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1 AND swarm_id=?2)",
+            params![dep, swarm_id], |r| r.get(0)).map_err(internal)?;
+        if !exists { return Err(not_found(format!("dependency task {dep} not found in this swarm"))); }
+        let cycle: bool = tx.query_row(
+            "WITH RECURSIVE reach(id) AS (SELECT ?1 UNION ALL SELECT d.depends_on_task_id FROM task_dependencies d JOIN reach r ON d.task_id=r.id) SELECT EXISTS(SELECT 1 FROM reach WHERE id=?2)",
+            params![dep, task_id], |r| r.get(0),
+        ).map_err(internal)?;
+        if cycle { return Err(conflict("dependency would create a cycle")); }
+    }
+    let deps_changed = deps != old_deps;
     tx.execute(
         "UPDATE tasks SET title=?1,description=?2,risk=?3,priority=?4,updated_at_ms=?5 WHERE id=?6",
         params![title, description, risk, priority, now_ms, task_id],
     ).map_err(tx_err)?;
-    Ok((json!({"taskId":task_id,"title":title,"risk":risk,"priority":priority,"updated":true}),
+    if deps_changed {
+        tx.execute("DELETE FROM task_dependencies WHERE task_id=?1", params![task_id]).map_err(tx_err)?;
+        for dep in &deps {
+            tx.execute("INSERT INTO task_dependencies(task_id,depends_on_task_id) VALUES(?1,?2)",
+                params![task_id, dep]).map_err(tx_err)?;
+        }
+    }
+    Ok((json!({"taskId":task_id,"title":title,"risk":risk,"priority":priority,"dependsOn":deps,"updated":true}),
         vec![NewEvent::new("task.updated", json!({
             "swarmId":swarm_id,"taskId":task_id,
             "changedBy":opt_str(object,"changedBy").unwrap_or("user"),
             "fields":{
                 "title": title != old_title,"description": description != old_desc,
-                "risk": risk != old_risk,"priority": priority != old_priority
+                "risk": risk != old_risk,"priority": priority != old_priority,
+                "dependencies": deps_changed
             },
+            "dependsOn": deps,
         }))]))
 }
 
@@ -14436,7 +14474,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         conn,
         "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
          acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
-         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive,cpu,memory_mb,gpu FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json,interactive,cpu,memory_mb,gpu,(SELECT COALESCE(json_group_array(depends_on_task_id),'[]') FROM task_dependencies d WHERE d.task_id=tasks.id) FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
         &[&swarm_id],
         |r| {
             Ok(json!({
@@ -14466,6 +14504,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "cpu": r.get::<_, i64>(23)?,
                 "memoryMb": r.get::<_, i64>(24)?,
                 "gpu": r.get::<_, i64>(25)?,
+                "dependencies": parse_json(&r.get::<_, String>(26)?),
             }))
         },
     )?;
@@ -15542,6 +15581,11 @@ mod exhausted_retry_tests {
         assert!(edited.1.iter().any(|e| e.kind == "task.updated"));
         let detail = task_detail(&tx, &task);
         assert_eq!(detail["task"]["status"], "ready");
+        let second = create_task(&tx, &root, "sw-edit", "dependent", json!({}), 1150);
+        write(&tx, &root, "task.update", json!({"taskId":second,"dependsOn":[task]}), 1160).unwrap();
+        assert_eq!(task_detail(&tx, &second)["dependencies"], json!([task]));
+        let cycle = write(&tx, &root, "task.update", json!({"taskId":task,"dependsOn":[second]}), 1170).unwrap_err();
+        assert_eq!(cycle.code, ErrorCode::Conflict, "dependency cycle rejected: {cycle:?}");
         add_member(&tx, &root, "sw-edit", "coder");
         write(&tx, &root, "task.dispatch", json!({"swarmId":"sw-edit"}), 1400).unwrap();
         let leased: String = tx.query_row(

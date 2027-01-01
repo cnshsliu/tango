@@ -29,9 +29,11 @@ impl Desk {
 
     pub(super) fn open(client: &Client, id: String) -> Self {
         let args = json!({"swarmId":id});
-        match client.request("swarm.get", args.clone()).and_then(|b| {
+        match client.request("swarm.get", args.clone()).and_then(|mut b| {
             let m = client.request("message.list", args.clone())?;
-            let d = client.request("deliverable.list", args)?;
+            let d = client.request("deliverable.list", args.clone())?;
+            let list = client.request("task.list", args)?;
+            if list["tasks"].is_array() { b["tasks"] = list["tasks"].clone(); }
             let mut desk = Self::new(b, m["messages"].as_array().cloned().unwrap_or_default());
             desk.deliverables = d["deliverables"].as_array().cloned().unwrap_or_default();
             Ok(desk)
@@ -157,6 +159,23 @@ impl Desk {
                 } else { args[key] = json!(value.trim()); }
                 Ok(("task.update", args))
             }
+            "deps" => {
+                args["taskId"] = task()?["taskId"].clone();
+                args["changedBy"] = json!("tui-owner");
+                let mut deps = Vec::new();
+                if !matches!(body.trim(), "" | "-" | "none") {
+                    for token in body.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let id = if let Some(i) = index(token.trim_start_matches(['T','t'])) {
+                            self.bundle["tasks"].get(i).and_then(|t| t["taskId"].as_str())
+                                .ok_or("Unknown dependency task number")?.to_string()
+                        } else if token.starts_with("t-") { token.to_string() }
+                        else { return Err("Dependencies use task numbers like T1,T2 or full t- IDs"); };
+                        deps.push(json!(id));
+                    }
+                }
+                args["dependsOn"] = json!(deps);
+                Ok(("task.update", args))
+            }
             "accept" | "reject" => {
                 let criterion = target;
                 if body.trim().is_empty() { return Err("accept|reject CRITERION note: give evidence note"); }
@@ -264,7 +283,7 @@ impl Desk {
             add("meeting M,M text | broadcast text | decision P text (not approval)".into());
             add("pause T | resume T | retry T reason | take T | show T | finish | refresh".into());
             add("issue TITLE :: desc :: caps :: [T-deps] | plan software|research | start workers".into());
-            add("edit T title|description|risk|priority value | finish | accept|reject CRITERION note".into());
+            add("edit T title|description|risk|priority value | deps T T1,T2|none | finish | accept|reject CRITERION note".into());
             add("review/partial/plan/abandon T CLOSED note · stop all writers first".into());
             if let Some(view) = &self.task_detail {
                 let t = &view["task"];
@@ -290,7 +309,12 @@ impl Desk {
                 add(format!("M{} {} {} {}", i+1, text(m,"name"), text(m,"status"), text(m,"memberId")));
             }
             for (i,t) in self.bundle["tasks"].as_array().into_iter().flatten().enumerate() {
-                add(format!("T{} {} {} → {}", i+1, text(t,"status"), text(t,"title"), text(t,"assigneeMemberId")));
+                let deps = t["dependencies"].as_array().map(|a| a.iter().filter_map(Value::as_str)
+                    .map(|id| self.bundle["tasks"].as_array().into_iter().flatten()
+                        .position(|x| x["taskId"] == id).map(|n| format!("T{}", n+1)).unwrap_or_else(|| short(id)))
+                    .collect::<Vec<_>>().join(",")).unwrap_or_default();
+                add(format!("T{} {} {} → {}{}", i+1, text(t,"status"), text(t,"title"), text(t,"assigneeMemberId"),
+                    if deps.is_empty() { String::new() } else { format!(" · depends on {deps}") }));
             }
             for a in self.bundle["acceptanceStates"].as_array().into_iter().flatten() {
                 add(format!("A {} {} · {}", text(a,"criterionId"), text(a,"status"), text(a,"updatedBy")));
