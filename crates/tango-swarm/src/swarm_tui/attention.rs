@@ -164,11 +164,24 @@ pub(super) fn project(e: &Evidence) -> Projection {
         if swarm["state"] == "paused" && swarm["pauseDetail"].is_object() {
             let pause = &swarm["pauseDetail"];
             let at = pause["atMs"].as_i64();
+            // Runtime pauses always name `requestedBy: "runtime"` today, but a
+            // pauseDetail that demands an `actionRequired` without naming a
+            // requester is also runtime-initiated; only an explicit non-runtime
+            // requester (or a cooperative pauseId) keeps the pause out. The gate
+            // guards every pause row: a cooperative pause names exhausted tasks
+            // without wanting any attention, so no exhausted row may be emitted
+            // before it.
+            let runtime_requested = pause["requestedBy"] == "runtime"
+                || (pause["requestedBy"].is_null() && pause["actionRequired"].is_string());
+            let gate = runtime_requested && pause["pauseId"].is_null();
             if let Some(ids) = pause["exhaustedTaskIds"].as_array() {
                 for id in ids {
                     let Some(task_id) = nonempty_id(id) else { continue };
                     let Some(task) = unfinished.get(task_id) else { continue };
                     if !exhausted.insert(task_id) { continue; }
+                    // The ids still suppress stall rows even when the pause
+                    // itself stays out of the queue.
+                    if !gate { continue; }
                     let attempt = task["attempt"].as_i64().unwrap_or(0);
                     let mut r = row(Kind::Pause, swarm_id, task_id, at);
                     r.reason = match task["maxAttempts"].as_i64()
@@ -179,13 +192,7 @@ pub(super) fn project(e: &Evidence) -> Projection {
                     rows.push(r);
                 }
             }
-            // Runtime pauses always name `requestedBy: "runtime"` today, but a
-            // pauseDetail that demands an `actionRequired` without naming a
-            // requester is also runtime-initiated; only an explicit non-runtime
-            // requester (or a cooperative pauseId) keeps the pause out.
-            let runtime_requested = pause["requestedBy"] == "runtime"
-                || (pause["requestedBy"].is_null() && pause["actionRequired"].is_string());
-            if exhausted.is_empty() && runtime_requested && pause["pauseId"].is_null() {
+            if exhausted.is_empty() && gate {
                 let mut r = row(Kind::Pause, swarm_id, swarm_id, at);
                 r.reason = join_reason([
                     swarm["pauseReason"].as_str().map(str::to_string)
@@ -331,7 +338,10 @@ fn bucket(status:&str)->usize {
 /// a missing parent is never assumed to be a root.
 fn spend(all:&Value,active:&[&str])->Option<f64> {
     let mut total=0.;
+    let mut billed=std::collections::BTreeSet::new();
     for &id in active {
+        // The same root can appear twice in swarm.list; it still bills once.
+        if !billed.insert(id) { continue }
         let mut seen=std::collections::BTreeSet::new();
         let mut cursor=id;
         let mut included=false;
@@ -361,6 +371,11 @@ pub(super) fn progress(e:&Evidence)->Progress {
         let Some(detail) = e.swarm_get.get(id) else {
             p.partial_projects.push(id.into()); continue
         };
+        // A detail read naming another project is stale evidence: its tasks
+        // must not be attributed to the current one; flag partial instead.
+        if nonempty_id(&detail["swarm"]["swarmId"]).is_some_and(|d| d != id) {
+            p.partial_projects.push(id.into()); continue
+        }
         let Some(tasks) = detail["tasks"].as_array() else {
             p.partial_projects.push(id.into()); continue
         };
@@ -901,6 +916,92 @@ mod tests {
         e.swarms = json!({"swarms":"nope"});
         let p = progress(&e);
         assert_eq!(p, Progress::default());
+    }
+
+    #[test]
+    fn attention_cooperative_pause_suppresses_exhausted_rows() {
+        // A user-cooperative pause (a pauseId or a non-runtime requester)
+        // names exhausted tasks too, but every exhausted row stays out of the
+        // queue; a runtime-requested pause without a pauseId still reports its.
+        let cool = get_of(
+            json!({"swarmId":"cool-x","state":"paused","goal":"goal-cool-x","maxAttempts":3,
+                "pauseDetail":{"reason":"operator_break","requestedBy":"lucas",
+                    "pauseId":"p-9","atMs":60,"exhaustedTaskIds":["t-1"]}}),
+            vec![json!({"taskId":"t-1","status":"paused","attempt":3,"maxAttempts":3})],
+            vec![],
+        );
+        let rt = get_of(
+            json!({"swarmId":"rt-y","state":"paused","goal":"goal-rt-y","maxAttempts":2,
+                "pauseDetail":{"reason":"attempts_exhausted","requestedBy":"runtime",
+                    "pauseId":Value::Null,"atMs":70,"exhaustedTaskIds":["t-2"]}}),
+            vec![json!({"taskId":"t-2","status":"paused","attempt":2,"maxAttempts":2})],
+            vec![],
+        );
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("cool-x".into(), cool);
+        swarm_get.insert("rt-y".into(), rt);
+        let p = project(&Evidence {
+            now_ms: 100,
+            swarms: swarm_list(&[("cool-x","paused"),("rt-y","paused")]),
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get,
+            task_get: BTreeMap::new(),
+            finish_preview: BTreeMap::new(),
+        });
+        assert_eq!(keys(&p), [("rt-y",Kind::Pause,"t-2")]);
+        assert!(p.incomplete.is_empty(), "{:?}", p.incomplete);
+    }
+
+    #[test]
+    fn attention_progress_mismatched_swarm_get_is_partial() {
+        // A swarm.get whose swarm.swarmId names another project is stale
+        // evidence: its tasks must not be counted and the project is flagged
+        // partial instead of silently attributed to the current one.
+        let swarms = swarm_list(&[("mis-s","running")]);
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("mis-s".into(), get_of(
+            json!({"swarmId":"other-s","state":"running","goal":"g"}),
+            vec![
+                json!({"taskId":"t-1","status":"in_progress"}),
+                json!({"taskId":"t-2","status":"completed"}),
+            ], vec![]));
+        let p = progress(&Evidence {
+            now_ms: 100,
+            swarms,
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get,
+            task_get: BTreeMap::new(),
+            finish_preview: BTreeMap::new(),
+        });
+        assert_eq!(p.tasks, [0,0,0,0]);
+        assert_eq!(p.partial_projects, ["mis-s"]);
+    }
+
+    #[test]
+    fn attention_duplicate_active_roots_spend_once() {
+        // The same active root appearing twice in swarm.list (a duplicate
+        // row) bills its spend exactly once.
+        let all = json!({"dup-r":{"spentCny":5.0,"parentSwarmId":null}});
+        assert_eq!(spend(&all,&["dup-r","dup-r"]),Some(5.0));
+        let swarms = json!({"swarms":[
+            {"swarmId":"dup-r","state":"running","goal":"g","parentSwarmId":null,"spentCny":5.0},
+            {"swarmId":"dup-r","state":"running","goal":"g","parentSwarmId":null,"spentCny":5.0},
+        ]});
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("dup-r".into(), get_of(
+            json!({"swarmId":"dup-r","state":"running","goal":"g"}),
+            vec![json!({"taskId":"t-1","status":"in_progress"})], vec![]));
+        let p = progress(&Evidence {
+            now_ms: 100,
+            swarms,
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get,
+            task_get: BTreeMap::new(),
+            finish_preview: BTreeMap::new(),
+        });
+        assert_eq!(p.spend_cny, Some(5.0));
+        assert_eq!(p.tasks, [1,0,0,0]);
+        assert!(p.unknown_spend.is_empty());
     }
 
     #[test]
