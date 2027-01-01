@@ -301,6 +301,92 @@ pub(super) fn project(e: &Evidence) -> Projection {
     Projection { rows: ordered(rows), incomplete }
 }
 
+/// Live progress totals for the summary line, derived from the same Evidence
+/// as the queue so the view renders without extra Runtime reads.
+#[derive(Clone,Debug,Default,PartialEq)]
+pub(super) struct Progress {
+    /// Sum of `spentCny` over distinct active root projects; an active child
+    /// bills into its active root instead of double counting. `None` while
+    /// any required spend figure is missing or malformed.
+    pub spend_cny: Option<f64>,
+    /// Current task counts by [`bucket`] for active (running/paused) projects.
+    pub tasks: [usize; 4],
+    /// Active projects whose task totals are partial because the current
+    /// `swarm.get` read is missing, malformed or names a task without an ID.
+    pub partial_projects: Vec<String>,
+    /// Active projects whose `spentCny` figure is missing or non-numeric.
+    pub unknown_spend: Vec<String>,
+}
+
+/// Task status → progress bucket: 0 in progress, 1 blocked/paused/failed,
+/// 2 completed, 3 everything else (assigned, review, unknown).
+fn bucket(status:&str)->usize {
+    match status { "in_progress"=>0,"blocked"|"paused"|"failed"=>1,"completed"=>2,_=>3 }
+}
+
+/// Sum `spentCny` over the distinct roots of `active` IDs without double
+/// billing nested children. An active ID whose ancestor chain contains
+/// another active ID is billed to that root instead of adding its own spend.
+/// Returns `None` when any required spend figure or parent link is missing:
+/// a missing parent is never assumed to be a root.
+fn spend(all:&Value,active:&[&str])->Option<f64> {
+    let mut total=0.;
+    for &id in active {
+        let mut seen=std::collections::BTreeSet::new();
+        let mut cursor=id;
+        let mut included=false;
+        loop {
+            if !seen.insert(cursor) { return None }
+            let p=all.get(cursor)?.get("parentSwarmId")?;
+            if p.is_null() { break }
+            cursor=p.as_str()?;
+            included |= active.contains(&cursor);
+        }
+        if !included { total+=all[id]["spentCny"].as_f64()?; }
+    }
+    total.is_finite().then_some(total)
+}
+
+/// Project the same Evidence onto scoped progress totals for the view.
+pub(super) fn progress(e:&Evidence)->Progress {
+    let mut p = Progress::default();
+    let Some(swarms) = e.swarms["swarms"].as_array() else { return p };
+    let active: Vec<&str> = swarms.iter().filter_map(|s| {
+        let state = nonempty_id(&s["state"]).unwrap_or("");
+        (matches!(state,"running"|"paused")).then(|| nonempty_id(&s["swarmId"])).flatten()
+    }).collect();
+    // Count once by (swarmId,taskId) from current swarm.get reads, not attempts.
+    let mut seen: BTreeSet<(&str,&str)> = BTreeSet::new();
+    for &id in &active {
+        let Some(detail) = e.swarm_get.get(id) else {
+            p.partial_projects.push(id.into()); continue
+        };
+        let Some(tasks) = detail["tasks"].as_array() else {
+            p.partial_projects.push(id.into()); continue
+        };
+        let mut partial = false;
+        for t in tasks {
+            let Some(task_id) = nonempty_id(&t["taskId"]) else { partial=true; continue };
+            if !seen.insert((id,task_id)) { continue }
+            p.tasks[bucket(nonempty_id(&t["status"]).unwrap_or(""))]+=1;
+        }
+        if partial { p.partial_projects.push(id.into()); }
+    }
+    p.partial_projects.sort(); p.partial_projects.dedup();
+    p.unknown_spend = active.iter().filter(|id| {
+        swarms.iter().find(|s| nonempty_id(&s["swarmId"])==Some(**id))
+            .is_some_and(|s| s["spentCny"].as_f64().is_none())
+    }).map(|id| (*id).to_string()).collect();
+    // Index the entire list by swarm ID before charging spend, so parent
+    // links resolve against every project, not just the active ones.
+    let mut by_id = serde_json::Map::new();
+    for s in swarms {
+        if let Some(id) = nonempty_id(&s["swarmId"]) { by_id.insert(id.into(), s.clone()); }
+    }
+    p.spend_cny = spend(&Value::Object(by_id), &active);
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,6 +827,80 @@ mod tests {
         assert!(p.rows[0].reason.contains("scope unknown"), "{}", p.rows[0].reason);
         assert_eq!(p.rows[1].at, Some(65));
         assert!(p.incomplete.is_empty());
+    }
+
+    #[test]
+    fn attention_spend() {
+        let mut all=json!({"p":{"spentCny":7.5,"parentSwarmId":null},
+            "c":{"spentCny":4.0,"parentSwarmId":"p"}});
+        assert_eq!(spend(&all,&["c","p"]),Some(7.5));
+        assert_eq!(spend(&all,&["c"]),Some(4.0));
+        all["p"]["spentCny"]=Value::Null;
+        assert_eq!(spend(&all,&["p"]),None);
+        assert_eq!(["assigned","in_progress","blocked","completed","review"].map(bucket),[3,0,1,2,3]);
+    }
+
+    #[test]
+    fn attention_progress_nested_billing_and_missing_data() {
+        // Nested billing: the paused child bills into the running root once;
+        // a project without a spend figure and a project without a current
+        // swarm.get are reported separately instead of distorting totals.
+        let swarms=json!({"swarms":[
+            {"swarmId":"root-a","state":"running","goal":"g","parentSwarmId":null,"spentCny":7.5},
+            {"swarmId":"child-a","state":"paused","goal":"g","parentSwarmId":"root-a","spentCny":4.0},
+            {"swarmId":"orphan-b","state":"running","goal":"g","parentSwarmId":null},
+            {"swarmId":"part-c","state":"paused","goal":"g","parentSwarmId":null,"spentCny":1.0},
+            {"swarmId":"dead-d","state":"completed","goal":"g","parentSwarmId":null,"spentCny":99.0},
+        ]});
+        let mut swarm_get = BTreeMap::new();
+        // t-1 appears twice: counted once, by first current status.
+        swarm_get.insert("root-a".into(), get_of(
+            json!({"swarmId":"root-a","state":"running","goal":"g"}),
+            vec![
+                json!({"taskId":"t-1","status":"in_progress"}),
+                json!({"taskId":"t-1","status":"completed"}),
+                json!({"taskId":"t-2","status":"blocked"}),
+            ], vec![]));
+        // One malformed task row marks the project's totals partial.
+        swarm_get.insert("child-a".into(), get_of(
+            json!({"swarmId":"child-a","state":"paused","goal":"g"}),
+            vec![
+                json!({"taskId":"t-3","status":"review"}),
+                json!({"taskId":"","status":"in_progress"}),
+            ], vec![]));
+        swarm_get.insert("orphan-b".into(), get_of(
+            json!({"swarmId":"orphan-b","state":"running","goal":"g"}),
+            vec![], vec![]));
+        // part-c has no swarm.get at all; dead-d is terminal and out of scope.
+        let evidence=|| Evidence {
+            now_ms: 100, swarms: swarms.clone(),
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get: swarm_get.clone(),
+            task_get: BTreeMap::new(),
+            finish_preview: BTreeMap::new(),
+        };
+        let p = progress(&evidence());
+        // orphan-b's missing spend poisons the total; it is named, and the
+        // nested child never double bills its active root.
+        assert_eq!(p.spend_cny, None);
+        assert_eq!(p.unknown_spend, ["orphan-b"]);
+        assert_eq!(p.tasks, [1,1,0,1]);
+        assert_eq!(p.partial_projects, ["child-a","part-c"]);
+        // Fill the spend figure: distinct active roots bill exactly once.
+        let mut swarms2 = swarms.clone();
+        swarms2["swarms"][2]["spentCny"] = json!(2.0);
+        let mut e = evidence();
+        e.swarms = swarms2;
+        let p = progress(&e);
+        assert_eq!(p.spend_cny, Some(10.5));
+        assert!(p.unknown_spend.is_empty());
+        assert_eq!(p.tasks, [1,1,0,1]);
+        assert_eq!(p.partial_projects, ["child-a","part-c"]);
+        // A malformed swarm.list yields an empty, not invented, summary.
+        let mut e = evidence();
+        e.swarms = json!({"swarms":"nope"});
+        let p = progress(&e);
+        assert_eq!(p, Progress::default());
     }
 
     #[test]
