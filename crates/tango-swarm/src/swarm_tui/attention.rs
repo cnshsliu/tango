@@ -67,6 +67,23 @@ fn needs_owner(p:&Value,status:&str,explicit:bool)->bool {
         && (status=="failed" || (status=="pending" && explicit))
 }
 
+/// Whether a project is a settled delivery candidate that needs a
+/// `swarm.finishPreview` read at all: running, no unfinished tasks and at
+/// least one acceptance criterion in the current definition. Paused projects,
+/// projects with ordinary work in flight and malformed `swarm.get` payloads
+/// never queue a preview read. The Task 4 background cache uses this to bound
+/// detail reads.
+pub(super) fn needs_finish_preview(detail:&Value)->bool {
+    let swarm = &detail["swarm"];
+    if swarm["state"]!="running" { return false }
+    let Some(tasks) = detail["tasks"].as_array() else { return false };
+    if tasks.iter().any(|t| !matches!(nonempty_id(&t["status"]),Some("completed"|"cancelled"))) {
+        return false;
+    }
+    swarm["acceptance"].as_array().is_some_and(|a| a.iter()
+        .any(|d| nonempty_id(&d["id"]).is_some()))
+}
+
 fn join_reason(parts: impl IntoIterator<Item = Option<String>>) -> String {
     parts.into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
@@ -217,10 +234,13 @@ pub(super) fn project(e: &Evidence) -> Projection {
             }
         }
 
-        // Acceptance: the current definition, the acceptance states and the
-        // finish preview must agree on the criterion and its status for the
-        // same goal; `requiresUserConfirmation` only counts from the current
-        // definition.
+        // Acceptance: only a settled delivery candidate needs a finish
+        // preview at all. The definition, the acceptance states and the
+        // preview must agree on every criterion for the same goal; a missing
+        // or malformed state/preview criterion is incomplete coverage, never
+        // silently dropped. `requiresUserConfirmation` only counts from the
+        // current definition.
+        if !needs_finish_preview(detail) { continue }
         let Some(preview) = e.finish_preview.get(swarm_id) else {
             incomplete.push(format!("{swarm_id}: swarm.finishPreview missing"));
             continue;
@@ -229,6 +249,13 @@ pub(super) fn project(e: &Evidence) -> Projection {
             || preview["goal"] != swarm["goal"] {
             incomplete.push(format!("{swarm_id}: mismatched finishPreview scope"));
             continue;
+        }
+        if detail["acceptanceStates"].is_array() == false
+            && detail.get("acceptanceStates").is_some() {
+            incomplete.push(format!("{swarm_id}: acceptanceStates malformed"));
+        }
+        if preview["acceptance"].is_array() == false && preview.get("acceptance").is_some() {
+            incomplete.push(format!("{swarm_id}: finishPreview acceptance malformed"));
         }
         let defs: BTreeMap<&str, &Value> = swarm["acceptance"].as_array().map(|a| a.iter()
             .filter_map(|d| nonempty_id(&d["id"]).map(|id| (id, d))).collect())
@@ -242,14 +269,26 @@ pub(super) fn project(e: &Evidence) -> Projection {
                 .filter_map(|s| nonempty_id(&s["criterionId"]).map(|id| (id, s))).collect())
             .unwrap_or_default();
         for (criterion_id, def) in defs {
-            let (Some(state), Some(pv)) = (states.get(criterion_id), preview_rows.get(criterion_id))
-                else { continue };
+            let Some(state) = states.get(criterion_id) else {
+                incomplete.push(format!(
+                    "{swarm_id}/{criterion_id}: acceptance state missing"));
+                continue;
+            };
+            let Some(pv) = preview_rows.get(criterion_id) else {
+                incomplete.push(format!(
+                    "{swarm_id}/{criterion_id}: finishPreview acceptance missing"));
+                continue;
+            };
             if state["status"] != pv["status"] {
                 incomplete.push(format!(
                     "{swarm_id}/{criterion_id}: mismatched acceptance status"));
                 continue;
             }
-            let Some(status) = nonempty_id(&state["status"]) else { continue };
+            let Some(status) = nonempty_id(&state["status"]) else {
+                incomplete.push(format!(
+                    "{swarm_id}/{criterion_id}: acceptance status missing"));
+                continue;
+            };
             let explicit = def["requiresUserConfirmation"].as_bool() == Some(true);
             if !needs_owner(preview, status, explicit) { continue; }
             let mut r = row(Kind::Acceptance, swarm_id, criterion_id,
@@ -459,6 +498,114 @@ mod tests {
     }
 
     #[test]
+    fn attention_finish_preview_required_only_for_candidates() {
+        // Only a running project with no unfinished tasks and at least one
+        // acceptance criterion needs a swarm.finishPreview read; paused
+        // projects and projects with ordinary work in flight never require
+        // it. Exported for the Task 4 background read cache.
+        let settled = get_of(
+            json!({"swarmId":"set-s","state":"running","goal":"goal-set-s",
+                "acceptance":[{"id":"c-1","text":"ships","requiresUserConfirmation":true}]}),
+            vec![],
+            vec![json!({"criterionId":"c-1","status":"pending","updatedAtMs":80})],
+        );
+        assert!(needs_finish_preview(&settled));
+        let paused = get_of(
+            json!({"swarmId":"pa-s","state":"paused","goal":"goal-pa-s",
+                "acceptance":[{"id":"c-1","text":"ships","requiresUserConfirmation":true}]}),
+            vec![],
+            vec![],
+        );
+        assert!(!needs_finish_preview(&paused));
+        let busy = get_of(
+            json!({"swarmId":"busy-s","state":"running","goal":"goal-busy-s",
+                "acceptance":[{"id":"c-1","text":"ships","requiresUserConfirmation":true}]}),
+            vec![json!({"taskId":"t-1","status":"in_progress"})],
+            vec![],
+        );
+        assert!(!needs_finish_preview(&busy));
+        let no_criteria = get_of(
+            json!({"swarmId":"none-s","state":"running","goal":"goal-none-s"}),
+            vec![],
+            vec![],
+        );
+        assert!(!needs_finish_preview(&no_criteria));
+        // Missing or malformed swarm.get payloads cannot promise a settled
+        // delivery, so no preview is queued for them.
+        assert!(!needs_finish_preview(&json!({"swarm":{"swarmId":"x","state":"running"},"tasks":"nope"})));
+        assert!(!needs_finish_preview(&Value::Null));
+
+        // Projection: a paused project and a busy project without previews
+        // produce no incomplete coverage; a settled candidate without a
+        // preview does.
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("set-s".into(), settled);
+        swarm_get.insert("pa-s".into(), paused);
+        swarm_get.insert("busy-s".into(), busy);
+        let p = project(&Evidence {
+            now_ms: 100,
+            swarms: swarm_list(&[("set-s","running"),("pa-s","paused"),("busy-s","running")]),
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get,
+            task_get: BTreeMap::new(),
+            finish_preview: BTreeMap::new(),
+        });
+        let notes = p.incomplete.join("\n");
+        assert!(notes.contains("set-s: swarm.finishPreview missing"), "{notes}");
+        assert!(!notes.contains("pa-s"), "{notes}");
+        assert!(!notes.contains("busy-s"), "{notes}");
+    }
+
+    #[test]
+    fn attention_acceptance_gaps_flagged_incomplete() {
+        // Every criterion in the current definition must appear in both the
+        // acceptance states and the finish preview with matching status;
+        // a missing state, a missing preview row, an empty status or a
+        // malformed container is incomplete coverage, never a silent drop.
+        let gap = get_of(
+            json!({"swarmId":"gap-s","state":"running","goal":"goal-gap-s",
+                "acceptance":[
+                    {"id":"c-ok","text":"fine","requiresUserConfirmation":true},
+                    {"id":"c-nostate","text":"no state","requiresUserConfirmation":true},
+                    {"id":"c-nopreview","text":"no preview","requiresUserConfirmation":true},
+                    {"id":"c-badstatus","text":"bad status","requiresUserConfirmation":true},
+                    {"id":"c-mismatch","text":"mismatch","requiresUserConfirmation":true},
+                ]}),
+            vec![],
+            vec![
+                json!({"criterionId":"c-ok","status":"pending","updatedAtMs":80}),
+                json!({"criterionId":"c-nopreview","status":"pending","updatedAtMs":81}),
+                json!({"criterionId":"c-badstatus","status":"","updatedAtMs":82}),
+                json!({"criterionId":"c-mismatch","status":"failed","updatedAtMs":83}),
+            ],
+        );
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("gap-s".into(), gap);
+        let mut finish_preview = BTreeMap::new();
+        finish_preview.insert("gap-s".into(), settled_preview("gap-s","goal-gap-s", vec![
+            json!({"criterionId":"c-ok","status":"pending","updatedAtMs":80}),
+            json!({"criterionId":"c-nostate","status":"pending","updatedAtMs":84}),
+            json!({"criterionId":"c-badstatus","status":"","updatedAtMs":82}),
+            json!({"criterionId":"c-mismatch","status":"pending","updatedAtMs":83}),
+        ]));
+        let p = project(&Evidence {
+            now_ms: 100,
+            swarms: swarm_list(&[("gap-s","running")]),
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get,
+            task_get: BTreeMap::new(),
+            finish_preview,
+        });
+        // Only the fully agreed pending+explicit criterion reaches the queue.
+        assert_eq!(keys(&p), [("gap-s",Kind::Acceptance,"c-ok")]);
+        let notes = p.incomplete.join("\n");
+        assert!(notes.contains("gap-s/c-nostate") && notes.contains("acceptance state missing"), "{notes}");
+        assert!(notes.contains("gap-s/c-nopreview") && notes.contains("finishPreview acceptance missing"), "{notes}");
+        assert!(notes.contains("gap-s/c-badstatus") && notes.contains("acceptance status missing"), "{notes}");
+        assert!(notes.contains("gap-s/c-mismatch: mismatched acceptance status"), "{notes}");
+    }
+
+    #[test]
     fn attention_incomplete_and_mismatched_scope() {
         let run_a = get_of(
             json!({"swarmId":"run-a","state":"running","goal":"goal-run-a",
@@ -466,10 +613,19 @@ mod tests {
             vec![json!({"taskId":"t-lease","status":"in_progress","leaseId":"L1"})],
             vec![json!({"criterionId":"c-1","status":"pending","updatedAtMs":80})],
         );
-        let wrong_goal = settled_preview("run-a","other-goal",
-            vec![json!({"criterionId":"c-1","status":"pending","updatedAtMs":80})]);
+        // A settled delivery candidate whose finish preview names another
+        // goal is rejected by scope.
+        let acc_b = get_of(
+            json!({"swarmId":"acc-b","state":"running","goal":"goal-acc-b",
+                "acceptance":[{"id":"c-2","text":"ships","requiresUserConfirmation":true}]}),
+            vec![],
+            vec![json!({"criterionId":"c-2","status":"pending","updatedAtMs":85})],
+        );
+        let wrong_goal = settled_preview("acc-b","other-goal",
+            vec![json!({"criterionId":"c-2","status":"pending","updatedAtMs":85})]);
         let mut swarm_get = BTreeMap::new();
         swarm_get.insert("run-a".into(), run_a);
+        swarm_get.insert("acc-b".into(), acc_b);
         // Stale lease facts: task.get claims a different swarm and task.
         let mut task_get = BTreeMap::new();
         task_get.insert(("run-a".into(), "t-lease".into()), json!({
@@ -477,11 +633,11 @@ mod tests {
             "leases":[{"leaseId":"L1","status":"active","expiresAtMs":1000,
                 "lastProgressAtMs":10,"stalledEscalatedAtMs":50}]}));
         let mut finish_preview = BTreeMap::new();
-        finish_preview.insert("run-a".into(), wrong_goal);
+        finish_preview.insert("acc-b".into(), wrong_goal);
         // Missing approval.list and a malformed approval never become rows.
         let p = project(&Evidence {
             now_ms: 100,
-            swarms: swarm_list(&[("run-a","running")]),
+            swarms: swarm_list(&[("run-a","running"),("acc-b","running")]),
             approvals: Some(json!({"approvals":[
                 {"swarmId":"run-a","approvalId":"","status":"pending"},
                 {"swarmId":"ghost","approvalId":"ap-g","status":"pending"},
@@ -495,10 +651,11 @@ mod tests {
         // Malformed and unknown-scope approvals never create empty keys or rows.
         assert!(notes.contains("approvalId") || notes.contains("approval without"), "{notes}");
         assert!(notes.contains("unknown swarm ghost"), "{notes}");
-        // The lease facts and the finish preview were rejected by scope, so no
-        // stall or acceptance row appears.
+        // The lease facts were rejected by scope; run-a still has ordinary
+        // work in flight, so it never needed a finish preview.
         assert!(notes.contains("run-a/t-lease"), "{notes}");
-        assert!(notes.contains("mismatched finishPreview"), "{notes}");
+        assert!(!notes.contains("run-a: swarm.finishPreview"), "{notes}");
+        assert!(notes.contains("acc-b: mismatched finishPreview"), "{notes}");
         assert!(!notes.contains("swarm.get missing"), "{notes}");
     }
 
