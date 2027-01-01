@@ -285,6 +285,56 @@ fn native_supervision_restarts_unexpectedly_exited_agent_loop() {
 }
 
 #[test]
+fn tui_workflow_rpc_preview_create_issue_edit_worker_failure_finish_accept() {
+    let t = TestRoot::new("tui-workflow");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let defined = c.request("swarm.define", json!({
+        "goal":"TUI workflow verification","autonomy":"guarded","budgetCny":10,
+        "acceptance":[{"text":"deliverable reviewed"}]
+    })).unwrap();
+    assert_eq!(defined["budgetProposal"]["confirmed"], true);
+    assert_eq!(defined["permissionBoundary"]["granted"], false);
+    let mut args = json!({"autonomy":"guarded","budgetCny":10,"creationSource":"tui"});
+    for key in ["goal","acceptance","topology","maxMembers","maxConcurrency","maxAttempts","autoPlan","autoTeam","mode","tasks"] {
+        if !defined["definition"][key].is_null() { args[key] = defined["definition"][key].clone(); }
+    }
+    let created = c.request("swarm.create", args).unwrap();
+    let sid = created["swarmId"].as_str().unwrap();
+    // Failure path must be explicit, not a fake running Worker.
+    let failed = c.request("swarm.launchWorkers", json!({"swarmId":sid})).unwrap_err();
+    assert!(failed.message.contains("software-delivery") || failed.message.contains("model route"), "{failed:?}");
+    // `issue` path: real task + capability requirements, editable metadata.
+    let task = c.request("task.create", json!({
+        "swarmId":sid,"title":"First task","description":"from TUI","requiredCapabilities":["code"]
+    })).unwrap()["taskId"].as_str().unwrap().to_string();
+    let edited = c.request("task.update", json!({
+        "taskId":task,"title":"First task revised","description":"edited in TUI","changedBy":"tui-owner"
+    })).unwrap();
+    assert_eq!(edited["title"], "First task revised");
+    let view = c.request("task.get", json!({"taskId":task})).unwrap();
+    assert_eq!(view["task"]["description"], "edited in TUI");
+    let before = c.request("swarm.finishPreview", json!({"swarmId":sid})).unwrap();
+    assert_eq!(before["readyToDeliver"], false);
+    assert_eq!(before["incompleteTasks"].as_array().unwrap().len(), 1);
+    // `accept` path records a trusted user decision and evidence.
+    let criterion = defined["definition"]["acceptance"][0]["id"].as_str().unwrap().to_string();
+    c.request("acceptance.evaluate", json!({
+        "swarmId":sid,"criterionId":criterion,"status":"satisfied","evaluatedBy":"user",
+        "evidence":{"confirmedByUser":true,"acceptedBy":"tui-owner","note":"checked output"}
+    })).unwrap();
+    let after = c.request("swarm.finishPreview", json!({"swarmId":sid})).unwrap();
+    assert_eq!(after["pendingAcceptance"], 0);
+    assert_eq!(after["readyToDeliver"], false, "unfinished task still blocks delivery");
+    assert!(after["nextActions"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().contains("continue tasks")));
+    let _ = c.request("runtime.shutdown", json!({"graceMs":200}));
+    drop(c);
+    let _ = srv.wait();
+}
+
+#[test]
 fn runtime_status_reports_started_binary_identity() {
     let t = TestRoot::new("identity-upgrade");
     let root = SwarmRoot::at(t.path.join("runtime"));
