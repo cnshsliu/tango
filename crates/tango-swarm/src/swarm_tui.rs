@@ -20,7 +20,36 @@ use tango_swarm::client::{Client, StreamItem};
 
 mod owner;
 
+#[derive(Clone, Debug)]
+struct Wizard {
+    step: usize,
+    goal: String,
+    criteria: String,
+    root: String,
+    template: String,
+    mode: String,
+    budget: String,
+}
+
+impl Default for Wizard {
+    fn default() -> Self {
+        Self { step: 0, goal: String::new(), criteria: String::new(), root: String::new(),
+            template: String::new(), mode: "guarded".into(), budget: String::new() }
+    }
+}
+
+const WIZARD_PROMPTS: [&str; 7] = [
+    "目标（一句/一段话）",
+    "验收标准（用 ; 分隔多项）",
+    "项目根目录（可空；Git 仓库用于代码交付）",
+    "模板 ID（可空自动推荐，如 software-delivery）",
+    "权限模式 guarded / supervised / autonomous（默认 guarded）",
+    "硬预算人民币（0 表示无上限；软提醒另配）",
+    "确认：Enter 创建并自动启动 Workers，Esc 取消",
+];
+
 pub struct TuiData {
+    wizard: Option<Wizard>,
     desk: Option<owner::Desk>,
     desk_busy: bool,
     pub swarms: Vec<Value>,
@@ -41,6 +70,7 @@ pub struct TuiData {
 impl Default for TuiData {
     fn default() -> Self {
         Self {
+            wizard: None,
             desk: None,
             desk_busy: false,
             swarms: Vec::new(),
@@ -280,6 +310,22 @@ fn activity(data: &TuiData, rows: usize) -> Vec<String> {
 }
 
 pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
+    if let Some(w) = &data.wizard {
+        let mut lines = vec![
+            truncate("新建 Swarm 项目 · Enter 下一步 · Backspace 删除 · Esc 取消", width),
+            "─".repeat(width.min(120)),
+            truncate(&format!("目标：{}", w.goal), width),
+            truncate(&format!("验收：{}", criteria_list(&w.criteria).join(" | ")), width),
+            truncate(&format!("目录：{}  模板：{}  模式：{}  预算：{}", w.root, w.template, w.mode, w.budget), width),
+            truncate(&format!("[步骤 {}/7] {}：{}_", w.step + 1, WIZARD_PROMPTS[w.step], wizard_input(w)), width),
+        ];
+        lines.push(String::new());
+        lines.push(truncate("创建将调用 swarm.define 预览、显式确认后 swarm.create，并尝试 swarm.launchWorkers 自动启动 Worker。", width));
+        if !data.status.is_empty() { lines.push(truncate(&data.status, width)); }
+        lines.truncate(height);
+        while lines.len() < height { lines.push(String::new()); }
+        return lines;
+    }
     if let Some(desk) = &data.desk { return desk.render(width, height); }
     let tabs = truncate(&tab_bar(data.view, width), width);
     if height < 2 { return vec![tabs; height]; }
@@ -436,7 +482,7 @@ pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> 
     } else {
         lines.push(truncate(
             &format!(
-                "q quit · h owner · Tab/1-4 · ↑↓/jk · p pause/resume · a approve · d deny · r refresh  {}",
+                "q quit · n new · h owner · Tab/1-4 · ↑↓/jk · p pause/resume · a approve · d deny · r refresh  {}",
                 data.status
             ),
             width,
@@ -581,6 +627,7 @@ fn event_changes_state(kind: &str) -> bool {
 
 #[derive(Debug)]
 enum Action {
+    CreateProject { goal: String, criteria: Vec<String>, root: String, template: String, mode: String, budget: f64 },
     OpenDesk(String),
     Desk(Box<owner::Desk>, (&'static str, Value)),
     Refresh,
@@ -591,6 +638,43 @@ enum Action {
 impl Action {
     fn execute(self, client: &Client, result: &mut Option<owner::Desk>) -> String {
         match self {
+            Self::CreateProject { goal, criteria, root, template, mode, budget } => {
+                let mut define = json!({
+                    "goal": goal,
+                    "acceptance": criteria.iter().map(|s| json!({"text": s})).collect::<Vec<_>>(),
+                    "autonomy": mode,
+                });
+                if !root.trim().is_empty() { define["projectRoot"] = json!(root.trim()); }
+                if !template.trim().is_empty() { define["templateId"] = json!(template.trim()); }
+                let preview = match client.request("swarm.define", define) {
+                    Ok(v) => v,
+                    Err(e) => return format!("create preview failed: {e}"),
+                };
+                let mut params = json!({
+                    "autonomy": mode, "budgetCny": budget, "creationSource": "tui"
+                });
+                for key in ["goal","acceptance","projectRoot","baseRef","templateId","templateVersion",
+                    "topology","maxMembers","maxConcurrency","maxAttempts","autoPlan","autoTeam","mode","tasks"] {
+                    if !preview["definition"][key].is_null() { params[key] = preview["definition"][key].clone(); }
+                }
+                let created = match client.request("swarm.create", params) {
+                    Ok(v) => v,
+                    Err(e) => return format!("create failed: {e}"),
+                };
+                let id = text(&created, "swarmId");
+                let mut note = format!("created {} · {}", short(&id), text(&created, "state"));
+                if let Some(warnings) = preview["warnings"].as_array().filter(|w| !w.is_empty()) {
+                    note.push_str(&format!(" · {} warning(s)", warnings.len()));
+                }
+                match client.request("swarm.launchWorkers", json!({"swarmId": id})) {
+                    Ok(workers) => note.push_str(&format!(" · workers started {} already {} failed {}",
+                        workers["started"].as_array().map_or(0, Vec::len),
+                        workers["alreadyRunning"].as_array().map_or(0, Vec::len),
+                        workers["failed"].as_array().map_or(0, Vec::len))),
+                    Err(e) => note.push_str(&format!(" · workers not started: {e}")),
+                }
+                note
+            }
             Self::OpenDesk(id) => {
                 *result = Some(owner::Desk::open(client, id));
                 String::new()
@@ -641,9 +725,68 @@ fn move_selection(data: &mut TuiData, delta: isize) {
     *index = next;
 }
 
+fn criteria_list(raw: &str) -> Vec<String> {
+    raw.split([';', '；', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+fn wizard_input(w: &Wizard) -> &str {
+    match w.step {
+        0 => &w.goal, 1 => &w.criteria, 2 => &w.root, 3 => &w.template, 4 => &w.mode, _ => &w.budget,
+    }
+}
+
 fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, modifiers: KeyModifiers) -> bool {
     if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
         return true;
+    }
+    if let Some(wizard) = &mut data.wizard {
+        match code {
+            KeyCode::Esc => { data.wizard = None; data.status = "create cancelled".into(); }
+            KeyCode::Backspace => {
+                let target = match wizard.step {
+                    0 => &mut wizard.goal, 1 => &mut wizard.criteria, 2 => &mut wizard.root,
+                    3 => &mut wizard.template, 4 => &mut wizard.mode, _ => &mut wizard.budget,
+                };
+                target.pop();
+            }
+            KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT) => {
+                let target = match wizard.step {
+                    0 => &mut wizard.goal, 1 => &mut wizard.criteria, 2 => &mut wizard.root,
+                    3 => &mut wizard.template, 4 => &mut wizard.mode, _ => &mut wizard.budget,
+                };
+                if target.chars().count() < 1024 { target.push(c); }
+            }
+            KeyCode::Enter if wizard.step < 6 => {
+                if matches!(wizard.step, 0 | 1) && wizard_input(wizard).trim().is_empty() {
+                    data.status = "this field is required".into();
+                } else if wizard.step == 1 && criteria_list(&wizard.criteria).is_empty() {
+                    data.status = "add at least one acceptance criterion".into();
+                } else {
+                    wizard.step += 1;
+                    if wizard.step == 4 && wizard.mode.trim().is_empty() { wizard.mode = "guarded".into(); }
+                }
+            }
+            KeyCode::Enter => {
+                let mode = wizard.mode.trim().to_string();
+                let budget = wizard.budget.trim().parse::<f64>().ok().filter(|b| b.is_finite() && *b >= 0.0);
+                if !matches!(mode.as_str(), "guarded" | "supervised" | "autonomous") {
+                    data.status = "mode must be guarded, supervised or autonomous".into();
+                } else if budget.is_none() {
+                    data.status = "budget must be a non-negative number (0 = unlimited)".into();
+                } else {
+                    *action = Some(Action::CreateProject {
+                        goal: wizard.goal.trim().into(),
+                        criteria: criteria_list(&wizard.criteria),
+                        root: wizard.root.clone(), template: wizard.template.clone(),
+                        mode, budget: budget.unwrap(),
+                    });
+                    data.wizard = None;
+                    data.status = "creating project and starting workers…".into();
+                }
+            }
+            _ => {}
+        }
+        return false;
     }
     if let Some((approved, id)) = data.confirm.clone() {
         match code {
@@ -684,6 +827,10 @@ fn handle_key(action: &mut Option<Action>, data: &mut TuiData, code: KeyCode, mo
                 data.desk = Some(desk);
                 *action = Some(Action::OpenDesk(id));
             }
+        }
+        KeyCode::Char('n') => {
+            data.wizard = Some(Wizard::default());
+            data.status = "新建项目：填写目标、验收、目录、模板、权限和预算".into();
         }
         KeyCode::Char('q') | KeyCode::Char('Q') => return true,
         KeyCode::Esc => {
@@ -1131,5 +1278,34 @@ mod tests {
         data.confirm = Some((true, "ap-999999999999".into()));
         let lines = render_lines(&data, 100, 24);
         assert!(lines.iter().any(|l| l.contains("Confirm APPROVE ap-999999999999")));
+    }
+
+    #[test]
+    fn new_project_wizard_collects_fields_and_requires_explicit_submit() {
+        let mut data = TuiData::default();
+        let mut action = None;
+        handle_key(&mut action, &mut data, KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(data.wizard.is_some());
+        for c in "build app".chars() { handle_key(&mut action, &mut data, KeyCode::Char(c), KeyModifiers::NONE); }
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        for c in "tests pass; docs updated".chars() { handle_key(&mut action, &mut data, KeyCode::Char(c), KeyModifiers::NONE); }
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        // empty root and template are allowed
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        for c in "0".chars() { handle_key(&mut action, &mut data, KeyCode::Char(c), KeyModifiers::NONE); }
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(action.is_none(), "budget step only advances to the explicit confirmation step");
+        handle_key(&mut action, &mut data, KeyCode::Enter, KeyModifiers::NONE);
+        match action {
+            Some(Action::CreateProject { goal, criteria, mode, budget, .. }) => {
+                assert_eq!(goal, "build app");
+                assert_eq!(criteria, vec!["tests pass", "docs updated"]);
+                assert_eq!(mode, "guarded");
+                assert_eq!(budget, 0.0, "zero means explicit unlimited, not rejected");
+            }
+            other => panic!("expected explicit create action, got {:?}", other),
+        }
     }
 }

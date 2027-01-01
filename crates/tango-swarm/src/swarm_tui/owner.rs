@@ -7,6 +7,7 @@ pub(super) struct Desk {
     bundle: Value,
     mail: Vec<Value>,
     pub(super) pack: Value,
+    deliverables: Vec<Value>,
     input: String,
     status: String,
     scroll: usize,
@@ -21,14 +22,18 @@ fn index(s: &str) -> Option<usize> {
 impl Desk {
     pub(super) fn new(bundle: Value, mut mail: Vec<Value>) -> Self {
         mail.sort_by_key(|m| std::cmp::Reverse(m["createdAtMs"].as_i64()));
-        Self { bundle, mail, pack: Value::Null, input: String::new(), status: String::new(),
+        Self { bundle, mail, pack: Value::Null, deliverables: vec![], input: String::new(), status: String::new(),
             scroll: 0, retry: None, pending: None }
     }
 
     pub(super) fn open(client: &Client, id: String) -> Self {
         let args = json!({"swarmId":id});
         match client.request("swarm.get", args.clone()).and_then(|b| {
-            client.request("message.list", args).map(|m| Self::new(b, m["messages"].as_array().cloned().unwrap_or_default()))
+            let m = client.request("message.list", args.clone())?;
+            let d = client.request("deliverable.list", args)?;
+            let mut desk = Self::new(b, m["messages"].as_array().cloned().unwrap_or_default());
+            desk.deliverables = d["deliverables"].as_array().cloned().unwrap_or_default();
+            Ok(desk)
         }) {
             Ok(desk) => desk,
             Err(e) => {
@@ -243,6 +248,10 @@ impl Desk {
             }
             for a in self.bundle["acceptanceStates"].as_array().into_iter().flatten() {
                 add(format!("A {} {} · {}", text(a,"criterionId"), text(a,"status"), text(a,"updatedBy")));
+            }
+            for (i, d) in self.deliverables.iter().enumerate() {
+                add(format!("D{} {} {} · {} · {}", i + 1, text(d,"kind"), text(d,"summary"),
+                    text(d,"refUri"), text(d,"deliverableId")));
             }
             for (i,m) in self.posts().enumerate() {
                 add(format!("P{} {} → {} {}", i+1, text(m,"receipt"), text(m,"recipientMemberId"), m["payload"]));

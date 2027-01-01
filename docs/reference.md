@@ -2288,7 +2288,8 @@ one-based numbers from the displayed member (M), task (T) and owner post (P) lis
 `swarm.finishPreview`; `plan software|research` submits the built-in plan through `swarm.plan`
 (F2 confirmation required); `accept`/`reject` record explicit user acceptance decisions with a note
 (never impersonating an independent reviewer). The desk lists acceptance criteria as `A id status`
-with update actor. For example, `meeting 1,3 What is blocked?`.
+with update actor and deliverables as `D n kind · summary · refUri · deliverableId` for result
+inspection. For example, `meeting 1,3 What is blocked?`.
 Enter previews writes; F2 submits, Backspace edits, Esc exits; ↑/↓ scroll. `refresh` reloads
 receipts and indices, `show T` reloads the package. Read commands need no confirmation.
 `take` calls `task.humanTakeover`; `CLOSED` confirms all writers are stopped for a versioned
@@ -2303,7 +2304,11 @@ The Swarm TUI is a first-class Runtime client using the same IPC protocol and ev
 pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates
 the labels on narrow terminals, keeps the selected row visible (`↑↓`/`j k`), and supports
 Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (`a` approve, `d`
-deny), refresh (`r`) and quit (`q`). In Activity only, `v` switches between the selected Swarm's
+deny), a new-project wizard (`n`: goal → acceptance criteria separated by `;` → optional project
+root → optional template → autonomy → non-negative budget where 0 means unlimited → explicit
+confirmation; it calls `swarm.define`, creates with `creationSource:"tui"` and attempts
+`swarm.launchWorkers`, reporting worker failures instead of hiding them), refresh (`r`) and quit
+(`q`). In Activity only, `v` switches between the selected Swarm's
 progress summary (UTC, member roles, task milestones, latest successful model call per task,
 failures and costs) and the raw Runtime event stream across Swarms. The summary hides routine
 renewals, not lease expirations. Both views share the latest 500 events; `--once` stays raw.
