@@ -20,6 +20,10 @@ use tango_swarm::client::{Client, StreamItem};
 
 mod attention;
 mod owner;
+// Attention cache is declared here (not inside `attention`) so Task 4 owns it
+// without overlapping the attention.rs workstream.
+#[path = "swarm_tui/attention/cache.rs"]
+mod cache;
 
 #[derive(Clone, Debug)]
 struct Wizard {
@@ -66,6 +70,10 @@ pub struct TuiData {
     pub verbose: bool,
     pub status: String,
     pub confirm: Option<(bool, String)>,
+    /// Last reconciled attention queue; `None` while the initial scan loads.
+    pub attention: Option<cache::Snapshot>,
+    /// The last worker pass could not reach the Runtime (stale data only).
+    pub offline: bool,
 }
 
 impl Default for TuiData {
@@ -87,6 +95,8 @@ impl Default for TuiData {
             verbose: false,
             status: String::new(),
             confirm: None,
+            attention: None,
+            offline: false,
         }
     }
 }
@@ -133,6 +143,19 @@ impl TuiData {
     }
 
     fn load(&mut self, client: &Client, selected: Option<&str>, initial: bool) -> Result<(), String> {
+        self.load_with_approvals(client, selected, initial, None)
+    }
+
+    /// `global_approvals` is the interactive path: one shared `approval.list {}`
+    /// read filtered by exact swarm ID, instead of a per-project read. `None`
+    /// keeps the legacy selected-project read (noninteractive `--once`).
+    fn load_with_approvals(
+        &mut self,
+        client: &Client,
+        selected: Option<&str>,
+        initial: bool,
+        global_approvals: Option<&Value>,
+    ) -> Result<(), String> {
         let list = client
             .request("swarm.list", json!({}))
             .map_err(|e| e.to_string())?;
@@ -148,8 +171,14 @@ impl TuiData {
                 .map_err(|e| e.to_string())?;
             self.tasks = detail["tasks"].as_array().cloned().unwrap_or_default();
             self.swarm_detail = Some(detail);
-            self.approvals = client.request("approval.list", json!({"swarmId":swarm_id}))
-                .map_err(|e| e.to_string())?["approvals"].as_array().cloned().unwrap_or_default();
+            self.approvals = match global_approvals {
+                Some(global) => global["approvals"].as_array().cloned().unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| a["swarmId"] == json!(swarm_id))
+                    .collect(),
+                None => client.request("approval.list", json!({"swarmId":swarm_id}))
+                    .map_err(|e| e.to_string())?["approvals"].as_array().cloned().unwrap_or_default(),
+            };
             if initial {
                 // Read the tail, not the oldest page of a long-running swarm.
                 let latest = client.request("runtime.status", json!({})).ok()
@@ -187,6 +216,8 @@ impl TuiData {
         self.swarm_detail = snapshot.swarm_detail;
         self.tasks = snapshot.tasks;
         self.approvals = snapshot.approvals;
+        self.attention = snapshot.attention;
+        self.offline = snapshot.offline;
         clamp_index(&mut self.task_index, self.tasks.len());
         clamp_index(&mut self.approval_index, self.approvals.len());
         if self.status.starts_with("runtime unavailable:") { self.status.clear(); }
@@ -621,6 +652,7 @@ fn event_changes_state(kind: &str) -> bool {
         "acceptance.",
         "integration.",
         "worktree.",
+        "cost.",
     ]
     .iter()
     .any(|prefix| kind.starts_with(prefix))
@@ -939,22 +971,47 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
     });
     // Only one snapshot can be in flight. A slow Runtime cannot block input or
     // build a backlog of redundant RPCs. Never replay a mutation on reconnect.
-    let (jobs, work) = mpsc::sync_channel::<(Option<String>, Option<Action>)>(1);
+    // The third tuple slot tells the worker to invalidate cached attention
+    // facts because state-changing events arrived.
+    let (jobs, work) = mpsc::sync_channel::<(Option<String>, Option<Action>, bool)>(1);
     let (results, replies) = mpsc::channel();
     std::thread::spawn(move || {
         let mut client = Some(client);
-        while let Ok((id, action)) = work.recv() {
+        let mut attention_cache = cache::Cache::default();
+        while let Ok((id, action, attention_dirty)) = work.recv() {
+            if attention_dirty { attention_cache.invalidate(); }
             let mut note = None;
             let is_desk = matches!(action, Some(Action::OpenDesk(_) | Action::Desk(..)));
             let mut desk = None;
             let result = (|| {
                 if client.is_none() {
                     client = Some(Client::connect_local(&root).map_err(|e| e.to_string())?);
+                    // Reconnect: stale facts are cleared and current targets
+                    // are reread; confirmations were discarded by the UI side.
+                    attention_cache.reset();
                 }
                 let c = client.as_ref().unwrap();
                 note = action.map(|a| a.execute(c, &mut desk));
+                // Reconcile the attention queue with bounded reads before
+                // painting: one swarm.list, one global approval.list and at
+                // most the detail read budget per pass.
+                let connected = attention_cache.pump(Instant::now(), |method, swarm, task| {
+                    let params = match method {
+                        "swarm.list" | "approval.list" => json!({}),
+                        "swarm.get" | "swarm.finishPreview" => json!({"swarmId": swarm}),
+                        "task.get" => json!({"taskId": task}),
+                        other => return Err(format!("unknown attention read {other}")),
+                    };
+                    c.request(method, params).map_err(|e| e.to_string())
+                });
+                if let Some(selected) = id.as_deref() {
+                    attention_cache.prioritize(selected);
+                }
                 let mut snapshot = TuiData::default();
-                snapshot.load(c, id.as_deref(), false)?;
+                snapshot.attention = attention_cache.snapshot(Instant::now());
+                snapshot.offline = !connected;
+                let approvals = attention_cache.approvals(Instant::now());
+                snapshot.load_with_approvals(c, id.as_deref(), false, approvals.as_ref())?;
                 Ok::<_, String>(snapshot)
             })();
             if result.is_err() { client = None; }
@@ -985,8 +1042,17 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
             if let Some(note) = note { data.status = note; }
             match result {
                 Ok(snapshot) if id == data.selected_swarm_id() => data.apply_snapshot(snapshot),
-                Ok(_) => dirty = true,
-                Err(e) => data.status = format!("runtime unavailable: {e}"),
+                Ok(snapshot) => {
+                    data.attention = snapshot.attention;
+                    data.offline = snapshot.offline;
+                    dirty = true;
+                }
+                Err(e) => {
+                    data.status = format!("runtime unavailable: {e}");
+                    data.offline = true;
+                    // Never decide from stale data: drop pending confirmations.
+                    data.confirm = None;
+                }
             }
             repaint = true;
         }
@@ -995,7 +1061,7 @@ pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::S
         repaint |= data.view == 3 && !burst.events.is_empty();
         for e in burst.events { data.push_event(e); }
         if !busy && (pending.is_some() || refresh_due(dirty, last_refresh.elapsed())) {
-            if jobs.send((data.selected_swarm_id(), pending.take())).is_err() { return 1; }
+            if jobs.send((data.selected_swarm_id(), pending.take(), dirty)).is_err() { return 1; }
             last_refresh = Instant::now();
             busy = true;
             dirty = false;
