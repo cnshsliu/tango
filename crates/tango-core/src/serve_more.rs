@@ -569,7 +569,7 @@ impl Serve {
             let Some(resources) = self.finish_goal_completed(gen) else {
                 return;
             };
-            self.notice(self.ui(
+            self.goal_cleared_notice(self.ui(
                 &format!("✓ 目标完成：{text}"),
                 &format!("✓ Goal done: {text}"),
             ));

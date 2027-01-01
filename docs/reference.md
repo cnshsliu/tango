@@ -483,7 +483,7 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   with the cap at 0; `/goal resume` carries on. Anything else (NO) enqueues an auto-continuation that carries a
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
   the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
-  ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
+  ●goal badge while active; on an explicit YES/DONE completion verdict the server clears the goal and sends a `notice` with `goalCleared: true`, so every connected TUI drops its cached badge immediately without waiting for `/goal` or a restart. The goal also lives in `TANGO_HOME/goal/<session>.json`
   (`{text,maxRounds,paused,rounds,supervisor}`): text, cap, round state, supervisor state and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail). A queued
   auto-continuation is retired by `/goal off`, `pause`, a new goal or an external adopt: it carries the

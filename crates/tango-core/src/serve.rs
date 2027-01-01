@@ -1052,6 +1052,11 @@ impl Serve {
         self.out.send(json!({"type": "notice", "text": text}));
     }
 
+    /// A goal-completion notice also tells every client to drop its cached goal badge.
+    fn goal_cleared_notice(&self, text: String) {
+        self.out.send(json!({"type": "notice", "text": text, "goalCleared": true}));
+    }
+
     /// A notice that also names the model the session now runs on, so every client's status
     /// bar tells the truth about the turns it is about to show.
     fn model_notice(&self, text: String, model: &str) {

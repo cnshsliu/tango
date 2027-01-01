@@ -675,3 +675,12 @@ fn the_worktree_dialog_lists_columns_and_acts_on_the_highlighted_one() {
         );
     });
 }
+
+#[test]
+fn goal_completion_notice_clears_the_cached_badge_without_a_status_reply() {
+    let mut app = App::new();
+    let mut serve = Serve::mock();
+    app.goal_text = Some("完成示例".into());
+    app.frame(json!({"type":"notice","text":"✓ 目标完成：完成示例","goalCleared":true}), &mut serve);
+    assert!(app.goal_text.is_none(), "server-confirmed completion must drop the ●goal badge");
+}

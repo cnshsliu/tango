@@ -447,6 +447,9 @@ impl App {
                 self.show_predictions(p.options);
             }
             ServeFrame::Notice(n) => {
+                if n.goal_cleared == Some(true) {
+                    self.goal_text = None;
+                }
                 if let Some(id) = n.one_shot_model.filter(|id| !id.is_empty()) {
                     self.last_one_shot_model = id;
                 }

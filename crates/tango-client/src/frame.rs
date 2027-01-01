@@ -401,6 +401,8 @@ pub struct Notice {
     pub discuss: Option<bool>,
     pub effort: Option<String>,
     pub efforts: Option<Vec<String>>,
+    /// Goal reached its completion verdict and the server cleared it; clients must drop the badge.
+    pub goal_cleared: Option<bool>,
 }
 
 impl Notice {
@@ -413,6 +415,7 @@ impl Notice {
             discuss: v["discuss"].as_bool(),
             effort: text(v, "effort"),
             efforts: v["efforts"].as_array().map(|_| strings(v, "efforts")),
+            goal_cleared: v["goalCleared"].as_bool(),
         }
     }
 }
@@ -746,6 +749,8 @@ mod tests {
 
         let Frame::Notice(n) = Frame::from_json(json!({"type":"notice","text":"hi"})) else { panic!() };
         assert_eq!(n.text.as_deref(), Some("hi"));
+        let Frame::Notice(done) = Frame::from_json(json!({"type":"notice","text":"✓ Goal done","goalCleared":true})) else { panic!() };
+        assert_eq!(done.goal_cleared, Some(true));
 
         let Frame::ToolResult(tr) = Frame::from_json(json!({"type":"tool_result","call":{"id":"c1","name":"bash","input":{"command":"ls"}},"ms":12,"isError":true,"output":"no"})) else { panic!() };
         assert_eq!(tr.call.name.as_deref(), Some("bash"));
@@ -822,6 +827,7 @@ mod tests {
                 discuss: None,
                 effort: None,
                 efforts: None,
+                goal_cleared: None,
             })
         );
     }
