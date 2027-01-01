@@ -108,7 +108,8 @@ pub(super) fn project(e: &Evidence) -> Projection {
                 let mut r = row(Kind::Approval, swarm_id, approval_id,
                     a["createdAtMs"].as_i64());
                 r.reason = join_reason([
-                    nonempty_id(&a["kind"]).map(str::to_string),
+                    nonempty_id(&a["kind"]).map(str::to_string)
+                        .or_else(|| Some("kind unknown".into())),
                     a["subject"]["decisionBrief"]["scope"].as_str().map(str::to_string)
                         .or_else(|| Some("scope unknown".into())),
                 ]);
@@ -161,9 +162,13 @@ pub(super) fn project(e: &Evidence) -> Projection {
                     rows.push(r);
                 }
             }
-            if exhausted.is_empty() && pause["requestedBy"] == "runtime"
-                && pause["pauseId"].is_null()
-            {
+            // Runtime pauses always name `requestedBy: "runtime"` today, but a
+            // pauseDetail that demands an `actionRequired` without naming a
+            // requester is also runtime-initiated; only an explicit non-runtime
+            // requester (or a cooperative pauseId) keeps the pause out.
+            let runtime_requested = pause["requestedBy"] == "runtime"
+                || (pause["requestedBy"].is_null() && pause["actionRequired"].is_string());
+            if exhausted.is_empty() && runtime_requested && pause["pauseId"].is_null() {
                 let mut r = row(Kind::Pause, swarm_id, swarm_id, at);
                 r.reason = join_reason([
                     swarm["pauseReason"].as_str().map(str::to_string)
@@ -177,17 +182,24 @@ pub(super) fn project(e: &Evidence) -> Projection {
 
         // Stalls: a current lease with an unresolved escalation and no later
         // progress. An exhausted pause row for the same task suppresses this.
-        for t in tasks {
-            let (Some(task_id), Some(lease_id)) =
-                (nonempty_id(&t["taskId"]), nonempty_id(&t["leaseId"])) else { continue };
+        // Completed/cancelled tasks are out of scope; when the fuller task.get
+        // read names a status or lease, it must still match the current
+        // swarm.get row, otherwise the lease facts are stale.
+        for (task_id, t) in &unfinished {
+            let Some(lease_id) = nonempty_id(&t["leaseId"]) else { continue };
             if exhausted.contains(task_id) { continue; }
             let Some(task) = e.task_get.get(&(swarm_id.to_string(), task_id.to_string())) else {
                 incomplete.push(format!("{swarm_id}/{task_id}: task.get missing"));
                 continue;
             };
-            if nonempty_id(&task["task"]["taskId"]) != Some(task_id)
+            if nonempty_id(&task["task"]["taskId"]) != Some(*task_id)
                 || nonempty_id(&task["task"]["swarmId"]) != Some(swarm_id) {
                 incomplete.push(format!("{swarm_id}/{task_id}: mismatched task.get scope"));
+                continue;
+            }
+            if nonempty_id(&task["task"]["status"]).is_some_and(|s| nonempty_id(&t["status"]) != Some(s))
+                || nonempty_id(&task["task"]["leaseId"]).is_some_and(|l| Some(l) != Some(lease_id)) {
+                incomplete.push(format!("{swarm_id}/{task_id}: stale task.get vs swarm.get"));
                 continue;
             }
             let Some(leases) = task["leases"].as_array() else {
@@ -195,7 +207,7 @@ pub(super) fn project(e: &Evidence) -> Projection {
                 continue;
             };
             if let Some(l) = leases.iter().find(|l| stalled(l, lease_id, e.now_ms)) {
-                let mut r = row(Kind::Stall, swarm_id, task_id,
+                let mut r = row(Kind::Stall, swarm_id, *task_id,
                     l["stalledEscalatedAtMs"].as_i64());
                 r.reason = match l["lastProgressAtMs"].as_i64() {
                     Some(p) => format!("No progress since {p}"),
@@ -321,7 +333,7 @@ mod tests {
                     "pauseId":Value::Null,"atMs":70,
                     "exhaustedTaskIds":["t-x","t-x","t-done"]}}),
             vec![
-                json!({"taskId":"t-x","status":"paused","attempt":3,"maxAttempts":3}),
+                json!({"taskId":"t-x","status":"paused","attempt":3,"maxAttempts":3,"leaseId":"L9"}),
                 json!({"taskId":"t-done","status":"completed"}),
             ],
             vec![],
@@ -488,6 +500,90 @@ mod tests {
         assert!(notes.contains("run-a/t-lease"), "{notes}");
         assert!(notes.contains("mismatched finishPreview"), "{notes}");
         assert!(!notes.contains("swarm.get missing"), "{notes}");
+    }
+
+    #[test]
+    fn attention_stale_task_get_never_stalls() {
+        // run-a finished t-done (its old lease facts are still active in
+        // task.get) and still leases t-now, but t-now's fuller task.get read
+        // names a different status than the current swarm.get row.
+        let run_a = get_of(
+            json!({"swarmId":"run-a","state":"running","goal":"goal-run-a"}),
+            vec![
+                json!({"taskId":"t-done","status":"completed","leaseId":"L9"}),
+                json!({"taskId":"t-now","status":"in_progress","leaseId":"L1"}),
+            ],
+            vec![],
+        );
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("run-a".into(), run_a);
+        // Stale active stalled lease on an already completed task.
+        let mut task_get = BTreeMap::new();
+        task_get.insert(("run-a".into(), "t-done".into()), json!({
+            "task":{"taskId":"t-done","swarmId":"run-a"},
+            "leases":[{"leaseId":"L9","status":"active","expiresAtMs":1000,
+                "lastProgressAtMs":10,"stalledEscalatedAtMs":50}]}));
+        // Current lease id, but the task.get status no longer matches swarm.get.
+        task_get.insert(("run-a".into(), "t-now".into()), json!({
+            "task":{"taskId":"t-now","swarmId":"run-a","status":"review","leaseId":"L1"},
+            "leases":[{"leaseId":"L1","status":"active","expiresAtMs":1000,
+                "lastProgressAtMs":10,"stalledEscalatedAtMs":50}]}));
+        let mut finish_preview = BTreeMap::new();
+        finish_preview.insert("run-a".into(), json!({"swarmId":"run-a","state":"running",
+            "goal":"goal-run-a","incompleteTasks":["t-now"],"pendingApprovalIds":[],
+            "activeLeases":1,"activeWriters":0,"queuedIntegration":0,"acceptance":[]}));
+        let p = project(&Evidence {
+            now_ms: 100,
+            swarms: swarm_list(&[("run-a","running")]),
+            approvals: Some(json!({"approvals":[]})),
+            swarm_get,
+            task_get,
+            finish_preview,
+        });
+        assert!(p.rows.is_empty());
+        let notes = p.incomplete.join("\n");
+        assert!(notes.contains("run-a/t-now: stale task.get vs swarm.get"), "{notes}");
+        // A resolved task is out of scope entirely: its stale lease is not
+        // flagged and never becomes a stall row.
+        assert!(!notes.contains("t-done"), "{notes}");
+    }
+
+    #[test]
+    fn attention_action_required_pause_without_requester() {
+        // Runtime pauseDetail that demands an actionRequired without naming a
+        // requester is still a runtime pause; a missing approval kind is
+        // labelled instead of dropped.
+        let act = get_of(
+            json!({"swarmId":"act-c","state":"paused","goal":"goal-act-c",
+                "pauseDetail":{"reason":"worker_unreachable","actionRequired":"task.retry","atMs":65}}),
+            vec![],
+            vec![],
+        );
+        let mut swarm_get = BTreeMap::new();
+        swarm_get.insert("act-c".into(), act);
+        let mut finish_preview = BTreeMap::new();
+        finish_preview.insert("act-c".into(), json!({"swarmId":"act-c","state":"paused",
+            "goal":"goal-act-c","incompleteTasks":[],"pendingApprovalIds":[],"activeLeases":0,
+            "activeWriters":0,"queuedIntegration":0,"acceptance":[]}));
+        let p = project(&Evidence {
+            now_ms: 100,
+            swarms: swarm_list(&[("act-c","paused")]),
+            approvals: Some(json!({"approvals":[
+                {"swarmId":"act-c","approvalId":"ap-k","status":"pending",
+                    "createdAtMs":7,"subject":{"decisionBrief":{}}},
+            ]})),
+            swarm_get,
+            task_get: BTreeMap::new(),
+            finish_preview,
+        });
+        assert_eq!(keys(&p), [
+            ("act-c",Kind::Approval,"ap-k"),
+            ("act-c",Kind::Pause,"act-c"),
+        ]);
+        assert!(p.rows[0].reason.contains("kind unknown"), "{}", p.rows[0].reason);
+        assert!(p.rows[0].reason.contains("scope unknown"), "{}", p.rows[0].reason);
+        assert_eq!(p.rows[1].at, Some(65));
+        assert!(p.incomplete.is_empty());
     }
 
     #[test]
