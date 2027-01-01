@@ -2304,7 +2304,9 @@ The interactive Swarm TUI opens on **Needs your attention** (`0`). `Tab` / Shift
 Attention → Swarms → Tasks → Approvals → Activity and back, or in reverse. Attention spans
 local nonterminal projects. It prioritizes pending approvals, intervention pauses, unresolved
 active-lease escalations and settled delivery requiring human review, oldest known first
-within each class. `Enter` inspects the exact target without writing. Selection follows full
+within each class. Acceptance alerts are deferred while a project is paused. They resume
+when the project is running, execution and integration have settled, and a criterion has
+failed or explicitly requires user confirmation. `Enter` inspects the exact target without writing. Selection follows full
 IDs across refreshes; a removed selection requires a new choice. `h` opens the focused Owner
 console. Approval confirmation and Owner F2 remain separate from inspection. Stale decisions
 must be reviewed again; reconnect does not replay writes.
