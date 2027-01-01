@@ -30,6 +30,15 @@ struct Focus {
     goal_version: Value,
 }
 
+/// Pinned baseline for `validate_fresh`: the goal version every write is
+/// checked against, plus the task row / acceptance row for the write's own
+/// target when one is pinned. Produced by `Desk::baseline_for`.
+struct Baseline<'a> {
+    goal_version: &'a Value,
+    task: Option<&'a Value>,
+    criterion: Option<&'a Value>,
+}
+
 fn index(s: &str) -> Option<usize> {
     s.parse::<usize>().ok()?.checked_sub(1)
 }
@@ -51,15 +60,23 @@ impl Desk {
     }
 
     fn try_open(client: &Client, id: String) -> Result<Self, RpcError> {
-        let args = json!({"swarmId":id});
+        let b = Self::read_bundle(client, &id)?;
+        let args = json!({"swarmId": id});
+        let m = client.request("message.list", args.clone())?;
+        let d = client.request("deliverable.list", args)?;
+        let mut desk = Self::new(b, m["messages"].as_array().cloned().unwrap_or_default());
+        desk.deliverables = d["deliverables"].as_array().cloned().unwrap_or_default();
+        Ok(desk)
+    }
+
+    /// Fresh authoritative bundle for one swarm: the `swarm.get` payload with
+    /// the `task.list` rows merged in, exactly what the desk renders.
+    fn read_bundle(client: &Client, id: &str) -> Result<Value, RpcError> {
+        let args = json!({"swarmId": id});
         client.request("swarm.get", args.clone()).and_then(|mut b| {
-            let m = client.request("message.list", args.clone())?;
-            let d = client.request("deliverable.list", args.clone())?;
             let list = client.request("task.list", args)?;
             if list["tasks"].is_array() { b["tasks"] = list["tasks"].clone(); }
-            let mut desk = Self::new(b, m["messages"].as_array().cloned().unwrap_or_default());
-            desk.deliverables = d["deliverables"].as_array().cloned().unwrap_or_default();
-            Ok(desk)
+            Ok(b)
         })
     }
 
@@ -101,10 +118,22 @@ impl Desk {
             && fact["task"]["taskId"].as_str() == Some(task_id)
     }
 
+    /// A pinned criterion row still matches a current one when the status is
+    /// unchanged and, when the pinned row carries evidence (bundle rows from
+    /// `swarm.get` do; `swarm.finishPreview` rows never do), the evidence is
+    /// unchanged too.
+    fn criterion_matches(pinned: &Value, current: &Value) -> bool {
+        pinned["status"] == current["status"]
+            && (!pinned.as_object().is_some_and(|o| o.contains_key("evidence"))
+                || pinned["evidence"] == current["evidence"])
+    }
+
     /// Revalidate a parsed write against the pinned evidence and the current
     /// desk bundle. Reads never fail here; a write fails closed when the goal
     /// version moved, the pinned task's status/attempt/lease no longer agrees
-    /// with the current bundle, or the pinned criterion's status moved.
+    /// with the current bundle, or the pinned criterion's status/evidence
+    /// moved. This is the cheap cached-bundle check; `send` additionally
+    /// re-reads the runtime and applies `validate_fresh` before dispatch.
     fn guard(&self, method: &str, args: &Value) -> Result<(), String> {
         if matches!(method, "task.get" | "swarm.finishPreview" | "refresh") { return Ok(()); }
         let Some(f) = &self.focus else { return Ok(()); };
@@ -115,8 +144,7 @@ impl Desk {
         match kind {
             attention::Kind::Stall | attention::Kind::Pause if target != swarm_id => {
                 if args["taskId"].as_str() == Some(target) {
-                    let Some(current) = self.bundle["tasks"].as_array().into_iter().flatten()
-                        .find(|t| t["taskId"].as_str() == Some(target)) else {
+                    let Some(current) = Self::bundle_task(&self.bundle, target) else {
                         return Err(format!("task {target} no longer exists · refresh first"));
                     };
                     let pinned = &f.fact["task"];
@@ -131,14 +159,77 @@ impl Desk {
                 && args["criterionId"].as_str() == Some(target) => {
                 let pinned = f.fact["acceptance"].as_array().into_iter().flatten()
                     .find(|c| c["criterionId"].as_str() == Some(target));
-                let current = self.bundle["acceptanceStates"].as_array().into_iter().flatten()
-                    .find(|c| c["criterionId"].as_str() == Some(target));
+                let current = Self::bundle_criterion(&self.bundle, target);
                 match (pinned, current) {
-                    (Some(p), Some(c)) if p["status"] == c["status"] => {}
+                    (Some(p), Some(c)) if Self::criterion_matches(p, c) => {}
                     _ => return Err(format!("criterion {target} changed since inspection · refresh first")),
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn bundle_task<'v>(bundle: &'v Value, task_id: &str) -> Option<&'v Value> {
+        bundle["tasks"].as_array().into_iter().flatten()
+            .find(|t| t["taskId"].as_str() == Some(task_id))
+    }
+
+    fn bundle_criterion<'v>(bundle: &'v Value, criterion_id: &str) -> Option<&'v Value> {
+        bundle["acceptanceStates"].as_array().into_iter().flatten()
+            .find(|c| c["criterionId"].as_str() == Some(criterion_id))
+    }
+
+    /// Pinned baseline for the pre-dispatch revalidation. The pinned
+    /// inspection fact wins for the write's own target; otherwise the desk
+    /// bundle as last refreshed is the pinned state, so every check still
+    /// applies even when no fact is focused.
+    fn baseline_for(&self, method: &str, args: &Value) -> Baseline<'_> {
+        let goal_version = self.focus.as_ref().map(|f| &f.goal_version)
+            .unwrap_or(&self.bundle["swarm"]["goalVersion"]);
+        let task = args["taskId"].as_str().and_then(|id| {
+            self.focus.as_ref()
+                .filter(|f| f.fact["task"]["taskId"].as_str() == Some(id))
+                .map(|f| &f.fact["task"])
+                .or_else(|| Self::bundle_task(&self.bundle, id))
+        });
+        let criterion = if method == "acceptance.evaluate" {
+            // The focus guard already checks preview status. Only the displayed
+            // swarm.get bundle contains the evidence we must compare before F2.
+            args["criterionId"].as_str().and_then(|id| Self::bundle_criterion(&self.bundle, id))
+        } else { None };
+        Baseline { goal_version, task, criterion }
+    }
+
+    /// Compare a freshly read bundle against the pinned baseline for the
+    /// write about to be dispatched. Runs entirely on caller-supplied data so
+    /// the rules are unit-testable without a runtime: the fresh `swarm.get`
+    /// must still carry the pinned goal version; a write naming a task must
+    /// find that task's status/attempt/lease unchanged; an
+    /// `acceptance.evaluate` must find the criterion's status — and evidence,
+    /// when the baseline carries it — unchanged. Any mismatch fails closed.
+    fn validate_fresh(method: &str, args: &Value, fresh: &Value, base: &Baseline) -> Result<(), String> {
+        if fresh["swarm"]["goalVersion"] != *base.goal_version {
+            return Err("goal changed since inspection · refresh first".into());
+        }
+        if let (Some(task_id), Some(pinned)) = (args["taskId"].as_str(), base.task) {
+            let Some(current) = Self::bundle_task(fresh, task_id) else {
+                return Err(format!("task {task_id} no longer exists · refresh first"));
+            };
+            for key in ["status", "attempt", "leaseId"] {
+                if current[key] != pinned[key] {
+                    return Err(format!("task {task_id} changed since inspection ({key}) · refresh first"));
+                }
+            }
+        }
+        if method == "acceptance.evaluate" {
+            if let (Some(cid), Some(pinned)) = (args["criterionId"].as_str(), base.criterion) {
+                match Self::bundle_criterion(fresh, cid) {
+                    Some(c) if Self::criterion_matches(pinned, c) => {}
+                    Some(_) => return Err(format!("criterion {cid} changed since inspection (status/evidence) · refresh first")),
+                    None => return Err(format!("criterion {cid} no longer exists · refresh first")),
+                }
+            }
         }
         Ok(())
     }
@@ -353,11 +444,32 @@ impl Desk {
             self.retry = retry;
             return;
         }
-        // Final fail-closed recheck on the worker, right before the RPC: the
-        // pinned context is compared against the freshest desk bundle.
+        // Staged fail-closed recheck against the cached bundle (cheap; also
+        // runs at Enter and F2). The authoritative gate is below.
         if let Err(e) = self.guard(method, &args) {
             self.status = format!("Blocked · {e}");
             return;
+        }
+        // Pre-dispatch revalidation against the runtime, not the cached
+        // bundle: a fresh `swarm.get` must still match the pinned goal
+        // version and the write's task/criterion evidence before any mutation
+        // is sent. A failed read fails closed too — nothing is dispatched
+        // while the truth is unreachable. Reads skip this: they change
+        // nothing, and `swarm.finishPreview` is explicitly a preview.
+        if !matches!(method, "task.get" | "swarm.finishPreview") {
+            let verdict = Self::read_bundle(client, &text(&self.bundle["swarm"], "swarmId"))
+                .map(|fresh| {
+                    let base = self.baseline_for(method, &args);
+                    Self::validate_fresh(method, &args, &fresh, &base)
+                });
+            match verdict {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => { self.status = format!("Blocked · {e}"); return; }
+                Err(e) => {
+                    self.status = format!("Blocked · pre-write read failed · write not sent · refresh first ({e})");
+                    return;
+                }
+            }
         }
         if method.starts_with("message.") {
             if self.retry.as_ref().map(|r| &r.0) != Some(&args) {
@@ -591,7 +703,7 @@ mod tests {
             "members":[{"memberId":"m"}],
             "tasks":[{"taskId":"t-1","status":"in_progress","attempt":2,"leaseId":"L1","title":"Fix login"},
                      {"taskId":"t-2","status":"pending","attempt":0,"title":"Other"}],
-            "acceptanceStates":[{"criterionId":"c-1","status":"pending","evaluatedBy":null,"updatedAtMs":10}]}),
+            "acceptanceStates":[{"criterionId":"c-1","status":"pending","evidence":null,"evaluatedBy":null,"updatedAtMs":10}]}),
             vec![json!({"senderMemberId":"owner:s","recipientMemberId":"m","receipt":"queued",
                 "payload":{"text":"earlier note"},"messageId":"mm"})])
     }
@@ -617,6 +729,16 @@ mod tests {
     fn type_and_enter(desk: &mut Desk, line: &str) {
         for c in line.chars() { assert!(desk.key(KeyCode::Char(c)).is_none()); }
         assert!(desk.key(KeyCode::Enter).is_none());
+    }
+
+    /// A fresh `swarm.get` + `task.list` bundle as the runtime would return
+    /// it at pre-dispatch revalidation time (acceptance rows carry evidence,
+    /// matching `collab::swarm_get`).
+    fn fresh_bundle() -> Value {
+        json!({"swarm":{"swarmId":"s","goalVersion":3,"state":"running"},
+            "tasks":[{"taskId":"t-1","status":"in_progress","attempt":2,"leaseId":"L1","title":"Fix login"},
+                     {"taskId":"t-2","status":"pending","attempt":0,"title":"Other"}],
+            "acceptanceStates":[{"criterionId":"c-1","status":"pending","evidence":null,"updatedBy":null,"updatedAtMs":10}]})
     }
 
     #[test]
@@ -773,6 +895,102 @@ mod tests {
         assert_eq!(args["criterionId"], "c-1");
         assert_eq!(args["status"], "satisfied");
         assert_eq!(args["evidence"]["recordedVia"], "swarm-tui");
+    }
+
+    #[test]
+    fn owner_validate_fresh_blocks_goal_change_even_without_focus() {
+        // No focused fact: the desk bundle itself is the pinned baseline, and
+        // a fresh read showing a moved goal version blocks the write.
+        let d = desk();
+        let args = json!({"taskId":"t-1"});
+        let mut fresh = fresh_bundle();
+        fresh["swarm"]["goalVersion"] = json!(4);
+        let base = d.baseline_for("task.pause", &args);
+        assert!(Desk::validate_fresh("task.pause", &args, &fresh, &base)
+            .unwrap_err().contains("goal changed"));
+        // With a focused fact the pinned goal version is the one from
+        // inspection, not the cached bundle.
+        let mut d = desk();
+        d.focus(&stall_key(), task_fact()).unwrap();
+        let fresh = fresh_bundle();
+        let base = d.baseline_for("task.pause", &args);
+        assert!(Desk::validate_fresh("task.pause", &args, &fresh, &base).is_ok());
+    }
+
+    #[test]
+    fn owner_validate_fresh_blocks_task_change_against_pinned_fact() {
+        let mut d = desk();
+        d.focus(&stall_key(), task_fact()).unwrap();
+        let args = json!({"taskId":"t-1"});
+        for (key, val) in [("status", json!("completed")), ("attempt", json!(3)), ("leaseId", json!("L2"))] {
+            let mut fresh = fresh_bundle();
+            fresh["tasks"][0][key] = val;
+            let base = d.baseline_for("task.pause", &args);
+            assert!(Desk::validate_fresh("task.pause", &args, &fresh, &base)
+                .unwrap_err().contains(&format!("({key})")), "{key}");
+        }
+        // The pinned task vanishing from the fresh read fails closed.
+        let mut fresh = fresh_bundle();
+        fresh["tasks"] = json!([]);
+        let base = d.baseline_for("task.pause", &args);
+        assert!(Desk::validate_fresh("task.pause", &args, &fresh, &base)
+            .unwrap_err().contains("no longer exists"));
+        // An unchanged fresh read matches the pinned fact and dispatches.
+        let base = d.baseline_for("task.pause", &args);
+        assert!(Desk::validate_fresh("task.pause", &args, &fresh_bundle(), &base).is_ok());
+    }
+
+    #[test]
+    fn owner_validate_fresh_prefers_pinned_fact_and_falls_back_to_bundle() {
+        let mut d = desk();
+        d.focus(&stall_key(), task_fact()).unwrap();
+        // The cached bundle advanced without the desk refreshing; the pinned
+        // fact is still the baseline for the pinned task's write.
+        d.bundle["tasks"][0]["attempt"] = json!(5);
+        let args = json!({"taskId":"t-1"});
+        let base = d.baseline_for("task.pause", &args);
+        assert!(Desk::validate_fresh("task.pause", &args, &fresh_bundle(), &base).is_ok());
+        // A write with no pinned fact for its target falls back to the cached
+        // bundle row, so a fresh move on that task is caught.
+        let args = json!({"taskId":"t-2"});
+        let base = d.baseline_for("task.pause", &args);
+        let mut fresh = fresh_bundle();
+        fresh["tasks"][1]["status"] = json!("running");
+        assert!(Desk::validate_fresh("task.pause", &args, &fresh, &base)
+            .unwrap_err().contains("(status)"));
+    }
+
+    #[test]
+    fn owner_validate_fresh_blocks_acceptance_status_and_evidence_change() {
+        let args = json!({"criterionId":"c-1","status":"satisfied"});
+        // With the finishPreview pinned: a fresh status move blocks.
+        let mut d = desk();
+        let key = ("s".into(), attention::Kind::Acceptance, "c-1".into());
+        d.focus(&key, preview_fact()).unwrap();
+        let mut fresh = fresh_bundle();
+        fresh["acceptanceStates"][0]["status"] = json!("satisfied");
+        let base = d.baseline_for("acceptance.evaluate", &args);
+        assert!(Desk::validate_fresh("acceptance.evaluate", &args, &fresh, &base)
+            .unwrap_err().contains("criterion c-1 changed"));
+        // Unchanged: the fresh read still shows the pinned pending status.
+        let base = d.baseline_for("acceptance.evaluate", &args);
+        assert!(Desk::validate_fresh("acceptance.evaluate", &args, &fresh_bundle(), &base).is_ok());
+        let mut changed = fresh_bundle();
+        changed["acceptanceStates"][0]["evidence"] = json!({"note":"new evidence"});
+        assert!(Desk::validate_fresh("acceptance.evaluate", &args, &changed, &base).is_err());
+        // No focused fact: the bundle row is the baseline and carries
+        // evidence, so a status-equal evidence move still blocks.
+        let mut d = desk();
+        d.bundle["acceptanceStates"][0]["evidence"] = json!({"note":"checked"});
+        let base = d.baseline_for("acceptance.evaluate", &args);
+        let mut fresh = fresh_bundle();
+        fresh["acceptanceStates"][0]["evidence"] = json!({"note":"checked by someone else"});
+        assert!(Desk::validate_fresh("acceptance.evaluate", &args, &fresh, &base)
+            .unwrap_err().contains("status/evidence"));
+        // Evidence untouched → dispatch.
+        let mut fresh = fresh_bundle();
+        fresh["acceptanceStates"][0]["evidence"] = json!({"note":"checked"});
+        assert!(Desk::validate_fresh("acceptance.evaluate", &args, &fresh, &base).is_ok());
     }
 
     #[test]
