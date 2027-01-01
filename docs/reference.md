@@ -1717,7 +1717,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|setCostAlert|launchWorkers|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
-`task.create|dispatch|progress|complete|fail|infrastructureFailure|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`task.create|dispatch|progress|complete|fail|update|infrastructureFailure|review|release|takeover|pause|resume|humanTakeover|handback|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
 `worker.writerBegin|writerCheck|writerEnd`, `worker.repairStaleBindings`,
 `deliverable.add`, `acceptance.evaluate`, `message.direct|discuss|send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
@@ -2282,9 +2282,9 @@ In the interactive Swarm TUI press `h` for the selected project's owner console.
 one-based numbers from the displayed member (M), task (T) and owner post (P) lists:
 `chat M text`, `supplement T text`, `steer T text`, `meeting M,M text`, `broadcast text`,
 `decision P text`, `pause T`, `resume T`, `retry T reason`, `take T`, `show T`, `finish`,
-`issue TITLE :: description :: caps`, `plan software|research`, `start`, `accept CRITERION note`, `reject CRITERION note`, or
+`issue TITLE :: description :: caps :: [T-deps]`, `plan software|research`, `start`, `edit T title|description|risk|priority value`, `accept CRITERION note`, `reject CRITERION note`, or
 `review|partial|plan|abandon T CLOSED note`. `issue` creates a real task through `task.create`
-(default capability `code`); `start` calls `swarm.launchWorkers`; `finish` runs read-only
+(default capability `code`; optional fourth part accepts existing task numbers like `T1,T2` or full task IDs as dependencies); `edit` calls `task.update` for title/description/risk/priority and is refused while a lease or writer is active; `show T` displays task detail (description/capabilities/branch/worktree) plus handoff package; `start` calls `swarm.launchWorkers`; `finish` runs read-only
 `swarm.finishPreview`; `plan software|research` submits the built-in plan through `swarm.plan`
 (F2 confirmation required); `accept`/`reject` record explicit user acceptance decisions with a note
 (never impersonating an independent reviewer). The desk lists acceptance criteria as `A id status`

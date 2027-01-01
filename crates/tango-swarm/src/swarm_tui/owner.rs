@@ -8,6 +8,7 @@ pub(super) struct Desk {
     mail: Vec<Value>,
     pub(super) pack: Value,
     deliverables: Vec<Value>,
+    task_detail: Option<Value>,
     input: String,
     status: String,
     scroll: usize,
@@ -22,7 +23,7 @@ fn index(s: &str) -> Option<usize> {
 impl Desk {
     pub(super) fn new(bundle: Value, mut mail: Vec<Value>) -> Self {
         mail.sort_by_key(|m| std::cmp::Reverse(m["createdAtMs"].as_i64()));
-        Self { bundle, mail, pack: Value::Null, deliverables: vec![], input: String::new(), status: String::new(),
+        Self { bundle, mail, pack: Value::Null, deliverables: vec![], task_detail: None, input: String::new(), status: String::new(),
             scroll: 0, retry: None, pending: None }
     }
 
@@ -70,11 +71,22 @@ impl Desk {
             if title.is_empty() { return Err("Use: issue TITLE :: description :: caps"); }
             let description = parts.next().unwrap_or("");
             let caps = parts.next().unwrap_or("code");
+            let deps_raw = parts.next().unwrap_or("");
+            let mut deps = Vec::new();
+            for dep in deps_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let id = if let Some(i) = index(dep.trim_start_matches(['T','t'])) {
+                    self.bundle["tasks"].get(i).and_then(|t| t["taskId"].as_str())
+                        .ok_or("Unknown dependency task number")?.to_string()
+                } else if dep.starts_with("t-") { dep.to_string() }
+                else { return Err("Dependencies use task numbers like T1,T2 or full t- IDs"); };
+                deps.push(json!(id));
+            }
             return Ok(("task.create", json!({
                 "swarmId": swarm["swarmId"],
                 "title": title,
                 "description": description,
                 "requiredCapabilities": caps.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+                "dependsOn": deps,
             })));
         }
         let (kind, rest) = line.split_once(' ').ok_or("Missing target or text")?;
@@ -130,6 +142,20 @@ impl Desk {
                 args["changedBy"] = json!("tui-owner");
                 args["reason"] = json!(body.trim());
                 Ok(("task.retry", args))
+            }
+            "edit" => {
+                let (field, value) = body.trim().split_once(' ').ok_or("Use: edit T field value")?;
+                let key = match field {
+                    "title" | "description" | "risk" => field,
+                    "priority" => field,
+                    _ => return Err("editable fields: title, description, risk, priority"),
+                };
+                args["taskId"] = task()?["taskId"].clone();
+                args["changedBy"] = json!("tui-owner");
+                if key == "priority" {
+                    args[key] = json!(value.trim().parse::<i64>().map_err(|_| "priority must be an integer")?);
+                } else { args[key] = json!(value.trim()); }
+                Ok(("task.update", args))
             }
             "accept" | "reject" => {
                 let criterion = target;
@@ -201,7 +227,8 @@ impl Desk {
         self.scroll = 0;
         if method == "task.get" {
             self.pack = result["humanHandoff"].clone();
-            self.status = format!("Task {} · {}", result["task"]["status"], if self.pack.is_null() {"no package"} else {"package below"});
+            self.task_detail = Some(result["task"].clone());
+            self.status = format!("Task {} · {}", result["task"]["status"], if self.pack.is_null() {"details below"} else {"package + details below"});
         } else if method == "swarm.finishPreview" {
             let actions = result["nextActions"].as_array().into_iter().flatten()
                 .filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
@@ -236,9 +263,17 @@ impl Desk {
             add("chat M text | supplement T text | steer T text (interrupt & continue)".into());
             add("meeting M,M text | broadcast text | decision P text (not approval)".into());
             add("pause T | resume T | retry T reason | take T | show T | finish | refresh".into());
-            add("issue TITLE :: description :: caps | plan software|research | start workers".into());
-            add("finish | accept CRITERION note | reject CRITERION note (user confirmation)".into());
+            add("issue TITLE :: desc :: caps :: [T-deps] | plan software|research | start workers".into());
+            add("edit T title|description|risk|priority value | finish | accept|reject CRITERION note".into());
             add("review/partial/plan/abandon T CLOSED note · stop all writers first".into());
+            if let Some(t) = &self.task_detail {
+                add(format!("Task detail {} · {} · attempt {} · risk {} · priority {}",
+                    text(t,"taskId"), text(t,"status"), t["attempt"], text(t,"risk"), t["priority"]));
+                add(format!("  title: {}", text(t,"title")));
+                if !text(t,"description").is_empty() { add(format!("  description: {}", text(t,"description"))); }
+                if !t["requiredCapabilities"].is_null() { add(format!("  capabilities: {}", t["requiredCapabilities"])); }
+                if !t["branch"].is_null() { add(format!("  branch: {} · worktree: {}", t["branch"], t["worktreePath"])); }
+            }
             if !self.pack.is_null() { add(self.pack.to_string()); }
             for (i,m) in self.bundle["members"].as_array().into_iter().flatten().enumerate() {
                 add(format!("M{} {} {} {}", i+1, text(m,"name"), text(m,"status"), text(m,"memberId")));

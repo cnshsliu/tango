@@ -1146,6 +1146,10 @@ mod tests {
         let (m, a) = desk.parse("issue Fix login :: repairs form :: code,test").unwrap();
         assert_eq!(m, "task.create"); assert_eq!(a["title"], "Fix login");
         assert_eq!(a["requiredCapabilities"], json!(["code","test"]));
+        let (_, d) = desk.parse("issue Next step :: after :: code :: T1").unwrap();
+        assert_eq!(d["dependsOn"], json!(["t"]));
+        let (em, ea) = desk.parse("edit 1 description revised spec").unwrap();
+        assert_eq!(em, "task.update"); assert_eq!(ea["description"], "revised spec");
         assert_eq!(desk.parse("start").unwrap().0, "swarm.launchWorkers");
         assert_eq!(desk.parse("plan software").unwrap().0, "swarm.plan");
         assert_eq!(desk.parse("plan software").unwrap().1["mode"], "software");

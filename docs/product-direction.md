@@ -154,7 +154,7 @@ Tango 下一阶段不缺更多工具。最值得投入的是：**交付可靠、
 用户明确：**3D 只是界面，Swarm TUI/Runtime 必须先具备完整能力。**
 
 - [x] Runtime 基础：`swarm.launchWorkers {swarmId}` 在鉴权前提下校验模型路由、密钥引用/范围、OS 沙箱与 `tango` PATH，自动启动缺少的本地 implementer/tester 受监管 agent-loop（不接受调用者自定义程序/命令）；补充 Swarm TUI Owner 控制台：`issue TITLE :: description :: caps` 创建并派发任务、`start` 自动拉起 Worker、`retry T reason` 显式重试、`finish` 查看 `swarm.finishPreview` 阻塞与 ready 状态、`accept|reject CRITERION note` 以可信用户身份记录验收决定及说明。Owner 命令均为 Enter 预览、F2 正式确认。文档检查与 binary 72 项测试通过。
-- [ ] Swarm TUI 主界面表单/向导增强（进行中）：已新增顶层 `n` 新建项目分步向导（目标→分号分隔验收→可选目录→可选模板→权限模式→非负预算/0无上限→明确确认；调用 `swarm.define` 预览、`swarm.create` with `creationSource:"tui"`，随即 `swarm.launchWorkers` 并报告启动/已运行/失败数量）及 Owner 控制台交付物列表 `D n kind · summary · refUri · deliverableId`，配合 `finish` 与 `accept/reject` 查看结果/人工验收。剩余：任务详情/依赖编辑、可视化计划编辑、在 TUI 内浏览完整产物内容与返工记录，以及用隔离 Runtime 做真实端到端验收。
+- [ ] Swarm TUI 主界面表单/向导增强（进行中）：已新增顶层 `n` 新建项目分步向导（目标→分号分隔验收→可选目录→可选模板→权限模式→非负预算/0无上限→明确确认；调用 `swarm.define` 预览、`swarm.create` with `creationSource:"tui"`，随即 `swarm.launchWorkers` 并报告启动/已运行/失败数量）及 Owner 控制台交付物列表 `D n kind · summary · refUri · deliverableId`，配合 `finish` 与 `accept/reject` 查看结果/人工验收。已补：`issue ... :: caps :: T-deps` 声明任务依赖（支持任务编号或完整 ID）、`show T` 展示详情/能力/分支工作树、`edit T title|description|risk|priority value` 经 `task.update` 审计修改且活跃 lease/writer 时拒绝、Owner 控制台交付物列表。剩余：可视化计划编辑、TUI 内浏览完整产物内容与返工记录，以及用隔离 Runtime 做真实端到端验收。
 - [ ] 3D HQ 界面绑定同一组 RPC：在 CEO/白板/结果台提供发任务、计划预览确认、Worker 启动/诊断、交付物查看与验收；需要真实隔离 Runtime + ego-browser 桌面/移动截图验收，不以 mock 代替。
 
 ## 下一步建议顺序

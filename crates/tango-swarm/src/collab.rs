@@ -204,6 +204,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.progress"
             | "task.complete"
             | "task.fail"
+            | "task.update"
             | "task.infrastructureFailure"
             | "task.review"
             | "task.release"
@@ -695,6 +696,7 @@ pub fn handle(
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
         "task.fail" => fail_task(tx, params, now_ms),
+        "task.update" => update_task(tx, params, now_ms),
         "task.infrastructureFailure" => infrastructure_failure(tx, params, now_ms),
         "task.review" => review_task(tx, params, now_ms),
         "task.release" => release_task(tx, params, now_ms),
@@ -5853,6 +5855,66 @@ pub(crate) fn sweep_infrastructure_blocks(
         store_infra_state(tx, &task_id, &state)?;
     }
     Ok(())
+}
+
+/// Edit a task's planning metadata only before anyone is writing it. Running
+/// leases/writers are never changed underneath an active Worker.
+fn update_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let row: Option<(String, String, String, String, i64)> = tx.query_row(
+        "SELECT swarm_id,title,description,risk,priority FROM tasks WHERE id=?1",
+        params![task_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+    ).optional().map_err(internal)?;
+    let Some((swarm_id, old_title, old_desc, old_risk, old_priority)) = row else { return Err(not_found("task not found")); };
+    let active_lease: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM task_leases WHERE task_id=?1 AND status='active'", params![task_id], |r| r.get(0),
+    ).map_err(internal)?;
+    let active_writer: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM task_writers WHERE task_id=?1 AND ended_at_ms IS NULL", params![task_id], |r| r.get(0),
+    ).map_err(internal)?;
+    if active_lease > 0 || active_writer > 0 {
+        return Err(conflict("cannot edit task while a lease or writer is active"));
+    }
+    let title = match object.get("title") {
+        Some(v) => v.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= 512)
+            .ok_or_else(|| invalid("title must be a non-empty string up to 512 bytes"))?.to_string(),
+        None => old_title.clone(),
+    };
+    let description = match object.get("description") {
+        Some(v) => v.as_str().filter(|s| s.len() <= 64 * 1024)
+            .ok_or_else(|| invalid("description must be a string up to 64 KiB"))?.to_string(),
+        None => old_desc.clone(),
+    };
+    let risk = match object.get("risk") {
+        Some(v) => match v.as_str() {
+            Some(r @ ("low" | "medium" | "high")) => r.to_string(),
+            _ => return Err(invalid("risk must be low, medium or high")),
+        },
+        None => old_risk.clone(),
+    };
+    let priority = match object.get("priority") {
+        Some(v) => v.as_i64().filter(|p| (-10_000..=10_000).contains(p))
+            .ok_or_else(|| invalid("priority must be an integer in -10000..=10000"))?,
+        None => old_priority,
+    };
+    tx.execute(
+        "UPDATE tasks SET title=?1,description=?2,risk=?3,priority=?4,updated_at_ms=?5 WHERE id=?6",
+        params![title, description, risk, priority, now_ms, task_id],
+    ).map_err(tx_err)?;
+    Ok((json!({"taskId":task_id,"title":title,"risk":risk,"priority":priority,"updated":true}),
+        vec![NewEvent::new("task.updated", json!({
+            "swarmId":swarm_id,"taskId":task_id,
+            "changedBy":opt_str(object,"changedBy").unwrap_or("user"),
+            "fields":{
+                "title": title != old_title,"description": description != old_desc,
+                "risk": risk != old_risk,"priority": priority != old_priority
+            },
+        }))]))
 }
 
 fn fail_task(
@@ -15465,6 +15527,31 @@ mod exhausted_retry_tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         (conn, SwarmRoot::at(&dir), dir)
+    }
+
+    #[test]
+    fn task_edit_is_audited_and_refuses_active_writer_or_lease() {
+        let (mut conn, root, dir) = setup();
+        let tx = conn.transaction().unwrap();
+        seed_swarm(&tx, "sw-edit", 3);
+        let task = create_task(&tx, &root, "sw-edit", "old", json!({}), 1000);
+        let edited = write(&tx, &root, "task.update", json!({
+            "taskId":task,"title":"new title","description":"clearer scope","risk":"medium","priority":7,"changedBy":"tui-owner"
+        }), 1100).unwrap();
+        assert_eq!(edited.0["title"], "new title");
+        assert!(edited.1.iter().any(|e| e.kind == "task.updated"));
+        let detail = task_detail(&tx, &task);
+        assert_eq!(detail["task"]["status"], "ready");
+        add_member(&tx, &root, "sw-edit", "coder");
+        write(&tx, &root, "task.dispatch", json!({"swarmId":"sw-edit"}), 1400).unwrap();
+        let leased: String = tx.query_row(
+            "SELECT id FROM tasks WHERE swarm_id='sw-edit' AND lease_id IS NOT NULL LIMIT 1",
+            [], |r| r.get(0),
+        ).unwrap();
+        let err = write(&tx, &root, "task.update", json!({"taskId":leased,"title":"racy"}), 1500).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        assert_eq!(detail["task"]["title"], "new title");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
