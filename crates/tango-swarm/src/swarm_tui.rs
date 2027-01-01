@@ -277,9 +277,23 @@ impl TuiData {
     fn finish_inspect(&mut self, gen: u64, detail: inspect::Detail) {
         if self.inspecting != Some(gen) { return; }
         self.inspecting = None;
+        let target = self.expect_nav.as_deref();
+        let project_current = target.is_some_and(|id| self.swarms.iter().any(|s| {
+            text(s,"swarmId")==id && !matches!(text(s,"state").as_str(),"completed"|"cancelled"|"failed")
+        }));
+        if !project_current {
+            self.approval_detail=None;
+            self.status="Project changed or closed — inspect again".into();
+            return;
+        }
         match detail {
             inspect::Detail::Owner(desk) => { self.desk = Some(*desk); }
             inspect::Detail::Approval(approval) => {
+                let Some(index) = self.approvals.iter().position(|a| inspect::same_request(&approval, a)) else {
+                    self.status = "Request changed — inspect again".into();
+                    return;
+                };
+                self.approval_index = index;
                 self.approval_detail = Some(approval);
                 self.detail_scroll = 0;
                 self.view = 2;
@@ -1443,6 +1457,17 @@ mod tests {
         data.offline = true;
         stage_decision(&mut data, true);
         assert!(data.confirm.is_none());
+    }
+
+    #[test]
+    fn attention_rejects_project_closed_during_inspection() {
+        let mut data = TuiData { inspecting: Some(1), expect_nav: Some("s".into()), ..Default::default() };
+        data.swarms.push(json!({"swarmId":"s", "state":"cancelled"}));
+        let pin = json!({"approvalId":"a","swarmId":"s","status":"pending"});
+        data.approvals.push(pin.clone());
+        data.finish_inspect(1, inspect::Detail::Approval(pin));
+        assert!(data.approval_detail.is_none());
+        assert_eq!(data.view,4);
     }
 
     #[test]

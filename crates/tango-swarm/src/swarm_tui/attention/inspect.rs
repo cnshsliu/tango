@@ -80,10 +80,19 @@ pub(super) fn open(client:&Client,key:&Key)->Result<Detail,String> {
     let (sid,kind,target)=key;
     let read=|method:&str,args| client.request(method,args).map_err(|e|e.to_string());
     let args=json!({"swarmId":sid});
+    let list=read("swarm.list",json!({}))?;
+    let current=list["swarms"].as_array().into_iter().flatten().find(|s|s["swarmId"]==*sid)
+        .ok_or_else(||"Project changed — inspect again".to_string())?;
+    if matches!(current["state"].as_str(),Some("completed"|"cancelled"|"failed")) {
+        return Err("Project closed — inspect again".into());
+    }
     let bundle=read("swarm.get",args.clone())?;
+    if bundle["swarm"]["swarmId"]!=*sid || bundle["swarm"]["state"]!=current["state"] {
+        return Err("Project changed — inspect again".into());
+    }
     let approvals=read("approval.list",args.clone())?;
     let mut evidence=attention::Evidence { now_ms:tango_swarm::util::now_ms(),
-        swarms:json!({"swarms":[bundle["swarm"]]}),approvals:Some(approvals.clone()),
+        swarms:list,approvals:Some(approvals.clone()),
         swarm_get:[(sid.clone(),bundle.clone())].into(),task_get:Default::default(),finish_preview:Default::default() };
     let fact=match kind {
         Kind::Approval=>Value::Null,
