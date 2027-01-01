@@ -1023,8 +1023,21 @@ floor map also offer **人工工位** and **会议桌**. These controls are abse
   `report.md` for review. Close all writers and explicitly confirm before handing back.
   Partial work or a plan requests continuation; abandon leaves the task paused. Closing the
   panel alone does not release ownership. Use **Approvals** separately for approval decisions.
-- In the Swarm TUI press `h`, then try `chat 1 What is blocked?` or `show 1`. Enter previews
-  writes; verify the target before F2. Type `refresh` for updated receipts and task numbers.
+- In the Swarm TUI start on **Needs your attention** (`0`). Review the first item with Enter,
+  or use `↑↓` / `j k` to pick another project’s decision. Pending approvals come before
+  exhausted attempts and other Runtime pauses, escalated stalls, then acceptance decisions.
+  Routine review, dependency waits and automatic retries are not requests for you to act.
+- Enter only inspects. For an approval, check who asked, the scope, reason, impact and duration.
+  Press `a` or `d`, then `y` to confirm; Esc cancels. For a task, inspect the attempt history
+  and deliverables before granting another attempt. For acceptance, check the criterion and
+  evidence; readiness alone does not mean a release was published.
+- `h` opens Owner for the focused project. Try `chat 1 What is blocked?` or `show 1`.
+  Enter previews writes; verify the target before F2. Type `refresh` for updated receipts and
+  task numbers. Esc closes the console; press `0` outside text input to return to Attention.
+- The live summary counts work once per task in running and paused projects, not per attempt.
+  CNY spend includes nested projects only once. Partial or stale coverage is not an all-clear:
+  refresh with `r` and recheck the target. If a request lost its connection, check the current
+  decision before trying again. Use `1`–`4` for Swarms, Tasks, Approvals and Activity.
 
 In HQ, click **进入漫游** to capture the mouse, or drag to look around. Walk with `WASD`, hold
 `Shift` to move faster, and press `E`/`F` or click a monitor, board or door. `Esc` dismisses a

@@ -2300,8 +2300,20 @@ retry key for identical arguments. If the connection drops, reload the package w
 `review` (for example, uncommitted changes on the Git task branch) leaves the human hold
 in place. `abandon` releases the hold but keeps the task paused until an explicit `resume T`.
 
-The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
-pins Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`) above the scrolling list, abbreviates
+The interactive Swarm TUI opens on **Needs your attention** (`0`). `Tab` / Shift-Tab cycle
+Attention → Swarms → Tasks → Approvals → Activity and back, or in reverse. Attention spans
+local nonterminal projects. It prioritizes pending approvals, intervention pauses, unresolved
+active-lease escalations and settled delivery requiring human review, oldest known first
+within each class. `Enter` inspects the exact target without writing. Selection follows full
+IDs across refreshes; a removed selection requires a new choice. `h` opens the focused Owner
+console. Approval confirmation and Owner F2 remain separate from inspection. Stale decisions
+must be reviewed again; reconnect does not replay writes.
+
+The live summary covers running and paused projects. Task counts reflect current states, not
+attempts. Cumulative CNY spend excludes amounts already included by an active ancestor.
+Loading, incomplete coverage and disconnected data must not be read as an empty queue.
+The TUI uses the same IPC protocol and event stream as the CLI. It
+pins Swarms, Tasks, Approvals and Activity (`1`–`4`) above the scrolling list, abbreviates
 the labels on narrow terminals, keeps the selected row visible (`↑↓`/`j k`), and supports
 Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (`a` approve, `d`
 deny), a new-project wizard (`n`: goal → acceptance criteria separated by `;` → optional project
